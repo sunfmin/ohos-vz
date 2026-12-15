@@ -1,0 +1,53 @@
+import AppKit
+import OpenHarmonyKit
+
+@main
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let machine = Machine()
+    private var window: NSWindow?
+
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if NSClassFromString("XCTestCase") != nil || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
+        let screen = DesktopController(machine: machine)
+        let window = NSWindow(contentViewController: screen)
+        window.title = "OpenHarmony"
+        window.contentMinSize = DesktopController.minimumSize
+        let area = window.screen?.visibleFrame.size ?? CGSize(width: 1280, height: 900)
+        window.setContentSize(CGSize(width: min(920, area.width - 80), height: min(738, area.height - 90)))
+        window.center()
+        window.setFrameAutosaveName("OpenHarmonyAdaptiveDesktop")
+        self.window = window
+        NSApp.mainMenu = menu(screen)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        do { try machine.boot(into: screen.display) }
+        catch { machine.onStatus(error.localizedDescription) }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { machine.shutdown() }
+
+    private func menu(_ screen: DesktopController) -> NSMenu {
+        let app = NSMenu(title: "OpenHarmony")
+        app.addItem(withTitle: "退出 OpenHarmony", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let device = NSMenu(title: "设备")
+        device.addItem(withTitle: "返回", action: #selector(DesktopController.back), keyEquivalent: "[").target = screen
+        device.addItem(withTitle: "桌面", action: #selector(DesktopController.home), keyEquivalent: "1").target = screen
+        device.addItem(withTitle: "Ghostty", action: #selector(DesktopController.terminal), keyEquivalent: "2").target = screen
+        let bar = NSMenu()
+        for submenu in [app, device] {
+            let item = NSMenuItem(title: submenu.title, action: nil, keyEquivalent: "")
+            item.submenu = submenu
+            bar.addItem(item)
+        }
+        return bar
+    }
+}

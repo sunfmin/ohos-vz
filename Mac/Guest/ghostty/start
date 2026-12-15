@@ -1,0 +1,7 @@
+#!/system/bin/sh
+set -e
+cd /data/tools/ghostty
+umask 077
+if [ -s root/desktop.pid ] && kill -0 "$(cat root/desktop.pid)" 2>/dev/null && pidof ghostty >/dev/null; then exit 0; fi
+unshare -m sh enter /bin/sh /root/launch >ghost.log 2>&1 </dev/null &
+echo $! >root/desktop.pid

@@ -1,0 +1,66 @@
+# What OpenHarmony's targets, settings, schemes and packages are, and their one
+# home: `xcodegen generate` makes OpenHarmony.xcodeproj from it, never committed
+# (`agent-xcode help shape`). The deployment targets here are the ones
+# Packages/OpenHarmonyKit/Package.swift names (`agent-xcode help platforms`).
+name: OpenHarmony
+options:
+  bundleIdPrefix: com.sunfmin
+  deploymentTarget:
+    iOS: "18.0"
+    macOS: "15.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    GENERATE_INFOPLIST_FILE: YES
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+packages:
+  OpenHarmonyKit:
+    path: Packages/OpenHarmonyKit
+  # The render harness, pinned to a commit of agent-xcode (`agent-xcode help render`).
+  AgentXcodeRuntime:
+    url: https://github.com/sunfmin/agent-xcode
+    revision: 7535b934cdd1bc79334acc3abf0275c152567bc5
+targets:
+# Each app target's icon is Apps/Icon/AppIcon.icon, an Icon Composer file
+# Xcode compiles into the icons and CFBundleIconName App Store Connect asks for.
+  OpenHarmonyMac:
+    type: application
+    platform: macOS
+    sources:
+      - Apps/macOS
+      - Apps/Icon
+    dependencies:
+      - package: OpenHarmonyKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.sunfmin.openharmony
+        ENABLE_APP_SANDBOX: NO
+        CODE_SIGN_ENTITLEMENTS: ../ohvz.entitlements
+        INFOPLIST_KEY_CFBundleDisplayName: OpenHarmony
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  OpenHarmonyMacRenderTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests/Render/macOS, Tests/Render/Layout]
+    dependencies:
+      - target: OpenHarmonyMac
+      - package: OpenHarmonyKit
+      - package: AgentXcodeRuntime
+        product: AgentXcodeRenderTesting
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.sunfmin.openharmony.mac-render-tests
+# One scheme per platform, its test action every test target the gate runs,
+# the package's too (`agent-xcode help shape`).
+schemes:
+  OpenHarmonyMac:
+    build:
+      targets:
+        OpenHarmonyMac: all
+    test:
+      targets:
+        - OpenHarmonyMacRenderTests
+        - package: OpenHarmonyKit/OpenHarmonyKitTests

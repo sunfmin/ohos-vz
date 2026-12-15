@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+here=/data/tools/ghostty
+cd "$here"
+mount -o rprivate none /
+mount -t tmpfs -o size=32m,mode=1777 tmpfs "$here/tmp"
+mount -t tmpfs -o size=8m,mode=755 tmpfs "$here/run"
+mkdir -p "$here/run/user/0"
+chmod 700 "$here/run/user/0"
+for fs in dev proc sys; do mount -o bind "/$fs" "$here/$fs"; done
+mount -o bind /dev/pts "$here/dev/pts"
+mount -o bind / "$here/oh"
+for fs in dev proc sys data vendor; do mount -o bind "/$fs" "$here/oh/$fs"; done
+mount -o bind /dev/pts "$here/oh/dev/pts"
+exec chroot "$here" /bin/busybox env -i HOME=/root USER=root LANG=C.UTF-8 SHELL=/bin/sh PATH=/bin:/usr/bin:/sbin:/usr/sbin DISPLAY=:8 XDG_RUNTIME_DIR=/run/user/0 XDG_DATA_DIRS=/usr/share:/usr/local/share LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo GSETTINGS_BACKEND=memory "$@"
