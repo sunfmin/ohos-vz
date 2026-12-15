@@ -1,0 +1,21 @@
+# What truefit holds here: each promise a decision makes, tied to the test
+# that keeps it (`truefit --help`, "truefit promise"). A decision lives in an
+# ADR, docs/adr/<number>-<title>.md. CLAUDE.md is not a source: it tells the
+# app's agents what to do, and promises nothing of the app.
+#
+# The gate runs `truefit check`, which also holds every stand-in of a program
+# the app drives to the cases of its contract, a [[standin]] here: one goes
+# in tests/standins/ (on a Mac's disk the same directory as Tests/standins/),
+# named in its `run` as `tests/standins/<name>`; one kept elsewhere has its
+# directory declared, `[contract] standins = ["<dir>"]` (`truefit check
+# --help`, "Where stand-ins are looked for").
+[promises]
+sources = ["docs/adr/*.md"]
+# `swift test list` prints `<module>.<test>()` or `<module>.<suite>/<test>()`,
+# and a promise names its test as listed, `test <test>()`. Nothing is piped
+# after it, so a listing that fails (a package that does not build) fails
+# `truefit check` as a fault, never reads as tests missing.
+tests = "swift test list --package-path Packages/OpenHarmonyKit"
+# Listing builds the package: 37 s measured cold for an app made with every
+# capability, at load 10; the bound leaves room for a loaded host.
+tests_limit = 300

@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+umask 077
+export XAUTHORITY=/root/.Xauthority
+xauth add "$DISPLAY" MIT-MAGIC-COOKIE-1 "$(mcookie)"
+Xvnc "$DISPLAY" -geometry 720x1080 -depth 24 -dpi 96 -nolisten tcp -localhost -rfbport -1 -rfbunixpath /run/desktop.sock -rfbunixmode 0600 -SecurityTypes None -AlwaysShared -auth "$XAUTHORITY" -desktop Ghostty >/root/x.log 2>&1 &
+xpid=$!
+echo "$xpid" >/root/x.pid
+for n in $(seq 1 45); do xset q >/dev/null 2>&1 && break; sleep .2; done
+xset s off
+openbox >/root/wm.log 2>&1 &
+/root/frames > /root/frames.log 2>&1 &
+exec /bin/sh /root/startghost
