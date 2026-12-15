@@ -1,0 +1,118 @@
+// ohvz: boot an arm64 Linux kernel (OpenHarmony's) with Apple's Virtualization.framework.
+// The serial console is wired to this process's stdin/stdout.
+import Foundation
+import Virtualization
+
+struct Options {
+    var kernel = ""
+    var initrd: String?
+    var disk: String?
+    var share: String?
+    var cmdline = "console=hvc0 rdinit=/init"
+    var cpus = 4
+    var memoryMiB: UInt64 = 2048
+}
+
+func usage() -> Never {
+    FileHandle.standardError.write("""
+    usage: ohvz --kernel Image [--initrd file] [--disk raw.img] [--share host_dir]
+                [--cmdline "..."] [--cpus N] [--mem MiB]
+    --share mounts host_dir in the guest as virtiofs tag "host".
+
+    """.data(using: .utf8)!)
+    exit(2)
+}
+
+func parse() -> Options {
+    var o = Options()
+    var it = CommandLine.arguments.dropFirst().makeIterator()
+    func next() -> String { guard let v = it.next() else { usage() }; return v }
+    while let a = it.next() {
+        switch a {
+        case "--kernel": o.kernel = next()
+        case "--initrd": o.initrd = next()
+        case "--disk": o.disk = next()
+        case "--share": o.share = next()
+        case "--cmdline": o.cmdline = next()
+        case "--cpus": o.cpus = Int(next()) ?? o.cpus
+        case "--mem": o.memoryMiB = UInt64(next()) ?? o.memoryMiB
+        default: usage()
+        }
+    }
+    if o.kernel.isEmpty { usage() }
+    return o
+}
+
+func configuration(_ o: Options) throws -> VZVirtualMachineConfiguration {
+    let boot = VZLinuxBootLoader(kernelURL: URL(fileURLWithPath: o.kernel))
+    boot.commandLine = o.cmdline
+    if let i = o.initrd { boot.initialRamdiskURL = URL(fileURLWithPath: i) }
+
+    let c = VZVirtualMachineConfiguration()
+    c.bootLoader = boot
+    c.cpuCount = o.cpus
+    c.memorySize = o.memoryMiB * 1024 * 1024
+
+    let console = VZVirtioConsoleDeviceSerialPortConfiguration()
+    console.attachment = VZFileHandleSerialPortAttachment(
+        fileHandleForReading: FileHandle.standardInput,
+        fileHandleForWriting: FileHandle.standardOutput)
+    c.serialPorts = [console]
+
+    let net = VZVirtioNetworkDeviceConfiguration()
+    net.attachment = VZNATNetworkDeviceAttachment()
+    c.networkDevices = [net]
+
+    if let d = o.disk {
+        let att = try VZDiskImageStorageDeviceAttachment(url: URL(fileURLWithPath: d), readOnly: false)
+        c.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: att)]
+    }
+    if let s = o.share {
+        let fs = VZVirtioFileSystemDeviceConfiguration(tag: "host")
+        fs.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: URL(fileURLWithPath: s), readOnly: false))
+        c.directorySharingDevices = [fs]
+    }
+    c.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+    c.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
+    try c.validate()
+    return c
+}
+
+// Raw terminal so keystrokes (Ctrl-C etc.) go to the guest; restored on exit.
+var saved = termios()
+let isTTY = isatty(STDIN_FILENO) == 1
+if isTTY {
+    tcgetattr(STDIN_FILENO, &saved)
+    var raw = saved
+    cfmakeraw(&raw)
+    raw.c_oflag |= tcflag_t(OPOST | ONLCR)
+    tcsetattr(STDIN_FILENO, TCSANOW, &raw)
+}
+func finish(_ code: Int32) -> Never {
+    if isTTY { tcsetattr(STDIN_FILENO, TCSANOW, &saved) }
+    exit(code)
+}
+
+final class Delegate: NSObject, VZVirtualMachineDelegate {
+    func guestDidStop(_ vm: VZVirtualMachine) { finish(0) }
+    func virtualMachine(_ vm: VZVirtualMachine, didStopWithError error: Error) {
+        FileHandle.standardError.write("vm stopped: \(error)\n".data(using: .utf8)!)
+        finish(1)
+    }
+}
+
+let opts = parse()
+let vm: VZVirtualMachine
+do { vm = VZVirtualMachine(configuration: try configuration(opts)) } catch {
+    FileHandle.standardError.write("config error: \(error)\n".data(using: .utf8)!)
+    finish(1)
+}
+let delegate = Delegate()
+vm.delegate = delegate
+vm.start { result in
+    if case .failure(let e) = result {
+        FileHandle.standardError.write("start failed: \(e)\n".data(using: .utf8)!)
+        finish(1)
+    }
+}
+RunLoop.main.run()

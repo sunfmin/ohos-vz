@@ -1,0 +1,14 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mkdir -p /proc /sys /dev /tmp /mnt/host
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mount -t tmpfs tmpfs /tmp
+mount -t virtiofs host /mnt/host 2>/dev/null && echo "host share at /mnt/host"
+ip link set lo up; ip link set eth0 up && udhcpc -q -i eth0 >/dev/null 2>&1
+echo; echo "== $(uname -sr) | $(nproc) cpus | $(awk '/MemTotal/{print $2/1024 " MiB"}' /proc/meminfo)"
+cat /proc/version
+for a in $(cat /proc/cmdline); do case $a in ohvz.run=*) cmd=${a#ohvz.run=};; esac; done
+if [ -n "$cmd" ]; then sh -c "$cmd"; poweroff -f; fi
+exec setsid cttyhack sh -l
