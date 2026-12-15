@@ -6,7 +6,7 @@ import Virtualization
 struct Options {
     var kernel = ""
     var initrd: String?
-    var disk: String?
+    var disks: [(path: String, readOnly: Bool)] = []
     var share: String?
     var cmdline = "console=hvc0 rdinit=/init"
     var cpus = 4
@@ -15,7 +15,7 @@ struct Options {
 
 func usage() -> Never {
     FileHandle.standardError.write("""
-    usage: ohvz --kernel Image [--initrd file] [--disk raw.img] [--share host_dir]
+    usage: ohvz --kernel Image [--initrd file] [--disk raw.img]... [--disk-ro raw.img]... [--share host_dir]
                 [--cmdline "..."] [--cpus N] [--mem MiB]
     --share mounts host_dir in the guest as virtiofs tag "host".
 
@@ -31,7 +31,8 @@ func parse() -> Options {
         switch a {
         case "--kernel": o.kernel = next()
         case "--initrd": o.initrd = next()
-        case "--disk": o.disk = next()
+        case "--disk": o.disks.append((next(), false))
+        case "--disk-ro": o.disks.append((next(), true))
         case "--share": o.share = next()
         case "--cmdline": o.cmdline = next()
         case "--cpus": o.cpus = Int(next()) ?? o.cpus
@@ -63,9 +64,10 @@ func configuration(_ o: Options) throws -> VZVirtualMachineConfiguration {
     net.attachment = VZNATNetworkDeviceAttachment()
     c.networkDevices = [net]
 
-    if let d = o.disk {
-        let att = try VZDiskImageStorageDeviceAttachment(url: URL(fileURLWithPath: d), readOnly: false)
-        c.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: att)]
+    // Order matters: the guest sees them as vda, vdb, ... in this order.
+    c.storageDevices = try o.disks.map { d in
+        VZVirtioBlockDeviceConfiguration(attachment: try VZDiskImageStorageDeviceAttachment(
+            url: URL(fileURLWithPath: d.path), readOnly: d.readOnly))
     }
     if let s = o.share {
         let fs = VZVirtioFileSystemDeviceConfiguration(tag: "host")

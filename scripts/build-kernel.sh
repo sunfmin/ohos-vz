@@ -1,11 +1,16 @@
 #!/bin/sh
-# Build OpenHarmony's arm64 Linux kernel for Virtualization.framework.
-# Source lives in a docker volume (case-sensitive ext4); out/Image lands in the repo.
+# Build OpenHarmony's arm64 Linux kernel for Virtualization.framework, inside an
+# Apple `container`. Source lives in the named volume ohos-vz-kernel (case-sensitive
+# ext4); out/Image and out/busybox land in the repo.
 set -eu
 cd "$(dirname "$0")/.."
 REF=${OH_REF:-OpenHarmony-v7.0-Release}
-docker build -q -t ohos-vz-builder scripts >/dev/null
-docker run --rm -v ohos-vz-kernel:/src -v "$PWD/out:/out" -e REF="$REF" ohos-vz-builder sh -euc '
+container system status >/dev/null 2>&1 || container system start
+# Not -q: in container 1.7.1 quiet mode hung for minutes with no output.
+container build --progress plain -t ohos-vz-builder scripts > out/image-build.log 2>&1 || { tail -20 out/image-build.log; exit 1; }
+container volume inspect ohos-vz-kernel >/dev/null 2>&1 || container volume create ohos-vz-kernel >/dev/null
+container run --rm --cpus "${CPUS:-12}" --memory "${MEM:-16g}" \
+  -v ohos-vz-kernel:/src -v "$PWD/out:/out" -e REF="$REF" ohos-vz-builder sh -euc '
   cd /src
   [ -d linux/.git ] || git clone --depth 1 -b "$REF" https://gitcode.com/openharmony/kernel_linux_6.6.git linux
   cd linux
