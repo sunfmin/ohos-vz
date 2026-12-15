@@ -1,11 +1,18 @@
 // Same source, built for macOS and for the guest, to compare host vs VM.
+// Each test runs REPS times and reports the best run, which filters out
+// macOS putting a run on an efficiency core. Results feed a checksum that is
+// printed, so the compiler cannot drop the work.
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#define REPS 5
+static uint64_t checksum;
 
 static double now(void) {
     struct timespec t;
@@ -13,27 +20,24 @@ static double now(void) {
     return t.tv_sec + t.tv_nsec / 1e9;
 }
 
-// Integer work: sieve of Eratosthenes, repeated.
+// Integer work: sieve of Eratosthenes to 20M. Seconds.
 static double sieve(void) {
     const int n = 20000000;
     char *s = malloc(n);
     double t0 = now();
-    volatile int count = 0;
-    for (int rep = 0; rep < 5; rep++) {
-        memset(s, 1, n);
-        int c = 0;
-        for (int i = 2; i < n; i++)
-            if (s[i]) { c++; for (long j = (long)i * i; j < n; j += i) s[j] = 0; }
-        count = c;
-    }
+    memset(s, 1, n);
+    int c = 0;
+    for (int i = 2; i < n; i++)
+        if (s[i]) { c++; for (long j = (long)i * i; j < n; j += i) s[j] = 0; }
     double dt = now() - t0;
+    checksum += c;
     free(s);
     return dt;
 }
 
-// Floating point: naive matrix multiply.
+// Floating point: 512x512 matrix multiply. Seconds.
 static double matmul(void) {
-    const int n = 384;
+    const int n = 512;
     double *a = malloc(sizeof(double) * n * n), *b = malloc(sizeof(double) * n * n),
            *c = calloc(n * n, sizeof(double));
     for (int i = 0; i < n * n; i++) { a[i] = i % 7; b[i] = i % 5; }
@@ -44,36 +48,41 @@ static double matmul(void) {
             for (int j = 0; j < n; j++) c[i * n + j] += x * b[k * n + j];
         }
     double dt = now() - t0;
-    volatile double sink = c[n + 1];
-    (void)sink;
+    double s = 0;
+    for (int i = 0; i < n * n; i += 97) s += c[i];
+    checksum += (uint64_t)s;
     free(a); free(b); free(c);
     return dt;
 }
 
-// Memory bandwidth: copy 256 MiB 10 times; returns GB/s.
+// Memory bandwidth: copy 256 MiB back and forth 8 times. GB/s.
 static double membw(void) {
     const size_t sz = 256u << 20;
     char *a = malloc(sz), *b = malloc(sz);
     memset(a, 1, sz); memset(b, 2, sz);
     double t0 = now();
-    for (int i = 0; i < 10; i++) memcpy(i & 1 ? a : b, i & 1 ? b : a, sz);
+    for (int i = 0; i < 8; i++) {
+        char *dst = i & 1 ? a : b, *src = i & 1 ? b : a;
+        memcpy(dst, src, sz);
+        dst[(size_t)i * 4099 % sz] = (char)i; // a write the next copy must carry
+    }
     double dt = now() - t0;
+    for (size_t i = 0; i < sz; i += 1 << 20) checksum += (unsigned char)a[i] + (unsigned char)b[i];
     free(a); free(b);
-    return 10.0 * sz / dt / 1e9;
+    return 8.0 * sz / dt / 1e9;
 }
 
-// Syscall round trip: getppid, ns per call.
+// Syscall round trip: getppid. ns per call.
 static double syscall_ns(void) {
-    const int n = 2000000;
+    const int n = 1000000;
     double t0 = now();
-    for (int i = 0; i < n; i++) (void)getppid();
+    for (int i = 0; i < n; i++) checksum += (uint64_t)getppid();
     return (now() - t0) / n * 1e9;
 }
 
-// Process creation: fork+exit+wait, us per round.
-#include <sys/wait.h>
+// Process creation: fork + _exit + waitpid. us per round.
 static double fork_us(void) {
-    const int n = 2000;
+    const int n = 500;
     double t0 = now();
     for (int i = 0; i < n; i++) {
         pid_t p = fork();
@@ -83,11 +92,22 @@ static double fork_us(void) {
     return (now() - t0) / n * 1e6;
 }
 
+typedef double (*test)(void);
+static double best(test f, int higher_is_better) {
+    double b = f();
+    for (int i = 1; i < REPS; i++) {
+        double v = f();
+        if (higher_is_better ? v > b : v < b) b = v;
+    }
+    return b;
+}
+
 int main(void) {
-    printf("sieve    %.3f s\n", sieve());
-    printf("matmul   %.3f s\n", matmul());
-    printf("memcpy   %.2f GB/s\n", membw());
-    printf("getppid  %.1f ns\n", syscall_ns());
-    printf("fork     %.1f us\n", fork_us());
+    printf("sieve    %.3f s\n", best(sieve, 0));
+    printf("matmul   %.3f s\n", best(matmul, 0));
+    printf("memcpy   %.2f GB/s\n", best(membw, 1));
+    printf("getppid  %.1f ns\n", best(syscall_ns, 0));
+    printf("fork     %.1f us\n", best(fork_us, 0));
+    printf("checksum %llu\n", (unsigned long long)checksum);
     return 0;
 }

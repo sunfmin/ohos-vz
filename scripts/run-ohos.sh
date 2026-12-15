@@ -25,6 +25,6 @@ size=$(( ${DATA_GB:-8} * 1024 * 1024 * 1024 ))
 # in place of the PL011 serial port that VZ does not have.
 # Disks: vda=updater(misc) vdb=system vdc=vendor vdd=userdata.
 exec .build/release/ohvz --kernel "$img/Image" --initrd "$img/ramdisk.img" \
-  --disk "$vm/updater.img" --disk-ro "$img/system.img" --disk-ro "$img/vendor.img" --disk "$vm/userdata.img" \
+  --disk "$vm/updater.img" --disk-ro "$img/system.img" --disk-ro "$img/vendor.img" --disk "$vm/userdata.img" ${EXTRA_DISK:+--disk-ro "$EXTRA_DISK"} \
   --cpus "${CPUS:-4}" --mem "${MEM:-4096}" \
   --cmdline "ip=dhcp loglevel=${LOGLEVEL:-4} console=hvc0 panic=5 init=init root=/dev/ram0 rw ohos.boot.hardware=emulator ohos.boot.timeout_ratio=1 ohos.boot.appfreeze_ratio=1000 ohos.required_mount.system=/dev/block/vdb@/usr@ext4@ro,barrier=1@wait,required ohos.required_mount.vendor=/dev/block/vdc@/vendor@ext4@ro,barrier=1@wait,required ohos.required_mount.misc=/dev/block/vda@/misc@none@none=@wait,required"

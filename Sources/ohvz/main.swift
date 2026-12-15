@@ -44,6 +44,8 @@ func parse() -> Options {
     return o
 }
 
+var keepAlive: [AnyObject] = []
+
 func configuration(_ o: Options) throws -> VZVirtualMachineConfiguration {
     let boot = VZLinuxBootLoader(kernelURL: URL(fileURLWithPath: o.kernel))
     boot.commandLine = o.cmdline
@@ -54,9 +56,18 @@ func configuration(_ o: Options) throws -> VZVirtualMachineConfiguration {
     c.cpuCount = o.cpus
     c.memorySize = o.memoryMiB * 1024 * 1024
 
+    // The guest reads from our own pipe, never stdin directly: when stdin hits EOF
+    // (e.g. </dev/null) VZ stops the whole VM with "Internal Virtualization error".
+    // So copy stdin into the pipe and keep the pipe open after stdin ends.
     let console = VZVirtioConsoleDeviceSerialPortConfiguration()
+    let input = Pipe()
+    keepAlive.append(input)
+    FileHandle.standardInput.readabilityHandler = { h in
+        let d = h.availableData
+        if d.isEmpty { h.readabilityHandler = nil } else { input.fileHandleForWriting.write(d) }
+    }
     console.attachment = VZFileHandleSerialPortAttachment(
-        fileHandleForReading: FileHandle.standardInput,
+        fileHandleForReading: input.fileHandleForReading,
         fileHandleForWriting: FileHandle.standardOutput)
     c.serialPorts = [console]
 
@@ -98,11 +109,12 @@ func finish(_ code: Int32) -> Never {
 final class Delegate: NSObject, VZVirtualMachineDelegate {
     func guestDidStop(_ vm: VZVirtualMachine) { finish(0) }
     func virtualMachine(_ vm: VZVirtualMachine, didStopWithError error: Error) {
-        FileHandle.standardError.write("vm stopped: \(error)\n".data(using: .utf8)!)
+        FileHandle.standardError.write("vm stopped after \(String(format: "%.1f", Date().timeIntervalSince(started)))s: \(error)\n".data(using: .utf8)!)
         finish(1)
     }
 }
 
+let started = Date()
 let opts = parse()
 let vm: VZVirtualMachine
 do { vm = VZVirtualMachine(configuration: try configuration(opts)) } catch {
