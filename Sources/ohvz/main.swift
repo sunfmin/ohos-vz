@@ -86,7 +86,8 @@ func configuration(_ o: Options) throws -> VZVirtualMachineConfiguration {
         c.directorySharingDevices = [fs]
     }
     c.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
-    c.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
+    // No memory balloon: nothing drives it, and it is a suspect for the
+    // "Internal Virtualization error" stops under guest memory pressure.
     try c.validate()
     return c
 }

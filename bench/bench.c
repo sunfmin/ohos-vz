@@ -14,6 +14,27 @@
 #define REPS 5
 static uint64_t checksum;
 
+#include <sys/mman.h>
+#ifndef MAP_HUGETLB
+#define MAP_HUGETLB 0x40000
+#endif
+// BENCH_HUGE=1: back big buffers with 2 MiB huge pages (Linux hugetlb), to test
+// whether the VM slowdown is address translation.
+static void *big(size_t n) {
+    if (getenv("BENCH_HUGE")) {
+        size_t r = (n + (2u << 20) - 1) & ~((size_t)(2u << 20) - 1);
+        void *p = mmap(0, r, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
+        if (p != MAP_FAILED) return p;
+        perror("mmap MAP_HUGETLB");
+        exit(1);
+    }
+    return malloc(n);
+}
+static void unbig(void *p, size_t n) {
+    if (getenv("BENCH_HUGE")) munmap(p, (n + (2u << 20) - 1) & ~((size_t)(2u << 20) - 1));
+    else free(p);
+}
+
 static double now(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -23,7 +44,7 @@ static double now(void) {
 // Integer work: sieve of Eratosthenes to 20M. Seconds.
 static double sieve(void) {
     const int n = 20000000;
-    char *s = malloc(n);
+    char *s = big(n);
     double t0 = now();
     memset(s, 1, n);
     int c = 0;
@@ -31,7 +52,7 @@ static double sieve(void) {
         if (s[i]) { c++; for (long j = (long)i * i; j < n; j += i) s[j] = 0; }
     double dt = now() - t0;
     checksum += c;
-    free(s);
+    unbig(s, n);
     return dt;
 }
 
@@ -58,7 +79,7 @@ static double matmul(void) {
 // Memory bandwidth: copy 256 MiB back and forth 8 times. GB/s.
 static double membw(void) {
     const size_t sz = 256u << 20;
-    char *a = malloc(sz), *b = malloc(sz);
+    char *a = big(sz), *b = big(sz);
     memset(a, 1, sz); memset(b, 2, sz);
     double t0 = now();
     for (int i = 0; i < 8; i++) {
@@ -68,7 +89,7 @@ static double membw(void) {
     }
     double dt = now() - t0;
     for (size_t i = 0; i < sz; i += 1 << 20) checksum += (unsigned char)a[i] + (unsigned char)b[i];
-    free(a); free(b);
+    unbig(a, sz); unbig(b, sz);
     return 8.0 * sz / dt / 1e9;
 }
 
