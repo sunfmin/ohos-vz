@@ -123,12 +123,16 @@ static double best(test f, int higher_is_better) {
     return b;
 }
 
-int main(void) {
-    printf("sieve    %.3f s\n", best(sieve, 0));
-    printf("matmul   %.3f s\n", best(matmul, 0));
-    printf("memcpy   %.2f GB/s\n", best(membw, 1));
-    printf("getppid  %.1f ns\n", best(syscall_ns, 0));
-    printf("fork     %.1f us\n", best(fork_us, 0));
+// bench [TEST]: run one test (sieve matmul memcpy getppid fork) or all.
+int main(int argc, char **argv) {
+    setvbuf(stdout, 0, _IOLBF, 0); // line by line, so a VM crash shows where it was
+    const char *only = argc > 1 ? argv[1] : 0;
+#define RUN(name) (!only || !strcmp(only, name))
+    if (RUN("sieve")) printf("sieve    %.3f s\n", best(sieve, 0));
+    if (RUN("matmul")) printf("matmul   %.3f s\n", best(matmul, 0));
+    if (RUN("memcpy")) printf("memcpy   %.2f GB/s\n", best(membw, 1));
+    if (RUN("getppid")) printf("getppid  %.1f ns\n", best(syscall_ns, 0));
+    if (RUN("fork")) printf("fork     %.1f us\n", best(fork_us, 0));
     printf("checksum %llu\n", (unsigned long long)checksum);
     return 0;
 }

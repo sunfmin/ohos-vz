@@ -1,0 +1,17 @@
+-- 4K #1
+sieve    0.111 s
+matmul   0.015 s
+memcpy   55.13 GB/s
+-- 2M #1
+sieve    0.038 s
+matmul   0.016 s
+memcpy   57.08 GB/s
+-- 4K #2
+sieve    0.209 s
+matmul   0.016 s
+memcpy   53.40 GB/s
+-- 2M #2
+sieve    0.044 s
+matmul   0.016 s
+memcpy   49.28 GB/s
+-- 4K #3

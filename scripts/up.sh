@@ -20,8 +20,8 @@ rm -f out/console.in; mkfifo out/console.in
 nohup sh -c 'sleep 86400 > out/console.in' >/dev/null 2>&1 &
 EXTRA_DISK=out/tools.tar nohup scripts/run-ohos.sh < out/console.in > out/console.log 2>&1 &
 echo $! > out/vm.pid
-until grep -aq 'console' out/console.log 2>/dev/null && [ "$(grep -ac . out/console.log)" -gt 50 ]; do sleep 1; done
-sleep 8
+# Ready when the console shell echoes a marker back.
+until grep -aq '^UP-READY' out/console.log 2>/dev/null; do printf '\necho UP-READY\n' > out/console.in; sleep 2; done
 printf '\nmkdir -p /data/tools && cd /data/tools && tar -xf /dev/block/vde && chmod 755 revtun bench-linux && (./revtun %s 58601 55555 >/dev/null 2>&1 &)\n' "$HOST_IP" > out/console.in
 for i in $(seq 20); do
   build/sdk/toolchains/hdc tconn 127.0.0.1:58555 2>/dev/null | grep -q 'Connect OK' && { echo "hdc connected"; exit 0; }

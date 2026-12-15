@@ -23,7 +23,9 @@ async def pipe(r, w):
 
 async def main():
     client_port, agent_port = int(sys.argv[1]), int(sys.argv[2])
-    idle: asyncio.Queue = asyncio.Queue()
+    # Newest first: an agent left over from a VM that has since stopped stays
+    # queued (nothing reads idle connections), so never prefer the oldest.
+    idle: asyncio.LifoQueue = asyncio.LifoQueue()
 
     async def on_agent(r, w):
         print(f"agent connected from {w.get_extra_info('peername')}", flush=True)
