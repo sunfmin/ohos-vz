@@ -24,6 +24,8 @@ The gate checks the host package and renders light and dark windows without boot
 For a live check, resize across portrait and landscape, open Calculator and try Ghostty.
 Compare the guest's `snapshot_display` dimensions and `hidumper -s 3101 -a '-c'`
 cursor coordinates with the window content excluding its title and footer.
+For an automated check, copy Guest/check-pointer.sh to an idle test VM and run it
+with sh. It checks two aspect ratios across an idle period and restores the viewport.
 
 ## Prepare the guest
 

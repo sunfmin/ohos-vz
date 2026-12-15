@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <string.h>
 #include <errno.h>
+#include <time.h>
 
 namespace OHOS::MMI {
 class InputManager {
@@ -23,7 +24,19 @@ static int logicalWidth, logicalHeight;
 static void move(int x, int y) {
     if (!logicalWidth || !logicalHeight || x < 0 || x >= 32768 || y < 0 || y >= 32768) return;
     auto* input = OHOS::MMI::InputManager::GetInstance();
-    if (input) input->SetPointerLocation(x * logicalWidth / 32768, y * logicalHeight / 32768, 0);
+    if (!input) return;
+    const int px = x * logicalWidth / 32768, py = y * logicalHeight / 32768;
+    if (input->SetPointerLocation(px, py, 0) == 0) return;
+    // This emulator can retire its mouse after idle time or a mode switch.
+    // Bound retries if MMI is temporarily unavailable.
+    static time_t retryAfter;
+    const time_t now = time(nullptr);
+    if (now < retryAfter) return;
+    retryAfter = now + 2;
+    if (system("uinput -M -m 1 1 >/dev/null") == 0) {
+        input->SetPointerVisible(false, 0);
+        input->SetPointerLocation(px, py, 0);
+    }
 }
 
 static int fd, down, id;
