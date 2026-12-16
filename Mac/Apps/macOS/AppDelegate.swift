@@ -49,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let device = NSMenu(title: "设备")
         device.addItem(withTitle: "返回", action: #selector(DesktopController.back), keyEquivalent: "[").target = screen
         device.addItem(withTitle: "桌面", action: #selector(DesktopController.home), keyEquivalent: "1").target = screen
+        device.addItem(withTitle: "系统原桌面", action: #selector(DesktopController.systemHome), keyEquivalent: "3").target = screen
         device.addItem(withTitle: "Ghostty", action: #selector(DesktopController.terminal), keyEquivalent: "2").target = screen
         let bar = NSMenu()
         for submenu in [app, edit, device] {

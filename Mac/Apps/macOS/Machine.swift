@@ -121,6 +121,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
                 self.write("exec 3<>/dev/ohvz-input")
                 self.ready = true
                 self.applyViewport()
+                self.send(Desktop.home)
                 self.onStatus(nil)
                 NSLog("OpenHarmony desktop ready")
             } catch {

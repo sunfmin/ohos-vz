@@ -131,6 +131,8 @@ int main(void) {
         } else if (sscanf(line, "R %d %d %d", &x, &y, &density) >= 2) {
             contact(0, 0, 0);
             resize(x, y, density);
+        } else if (line[0] == 'H') {
+            system("aa start -a EntryAbility -b com.sunfmin.desktop -u 100 | grep -q 'start ability successfully' || uitest uiInput keyEvent Home");
         } else if (line[0] == 'G') {
             system("aa start -a EntryAbility -b com.sunfmin.ghostty -u 100");
         } else if (line[0] == 'Q') break;

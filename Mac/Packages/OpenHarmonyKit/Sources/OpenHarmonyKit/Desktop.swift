@@ -9,12 +9,13 @@ public enum Desktop {
         "ohos.required_mount.misc=/dev/block/vda@/misc@none@none=@wait,required"
     ].joined(separator: " ")
     public static let back = "uitest uiInput keyEvent Back"
-    public static let home = "uitest uiInput keyEvent Home"
+    public static let home = "echo H >&3"
+    public static let systemHome = "uitest uiInput keyEvent Home"
     public static let terminal = "echo G >&3"
     public static func startup(token: String) -> String {
         [
             "if param get bootevent.boot.completed | grep -q true; then if [ ! -f /dev/ohvz-session ]; then sleep 1",
-            "sh /data/tools/ghostty/start", home, "echo \(token) >/dev/ohvz-session", "fi",
+            "sh /data/tools/ghostty/start", systemHome, "echo \(token) >/dev/ohvz-session", "fi",
             #"ifconfig eth0 | sed -n 's/.*inet addr:\([0-9.]*\).*/OHVZ_IP=\1/p'"#, "fi"
         ].joined(separator: "; ")
     }

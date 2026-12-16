@@ -271,6 +271,7 @@ final class DesktopController: NSViewController {
     @objc func copySelection() { machine?.terminal.copy() }
     @objc func pasteText() { machine?.terminal.paste() }
     @objc func back() { machine?.send(Desktop.back) }
+    @objc func systemHome() { machine?.send(Desktop.systemHome) }
     @objc func home() { machine?.send(Desktop.home) }
     @objc func terminal() { machine?.send(Desktop.terminal) }
 }

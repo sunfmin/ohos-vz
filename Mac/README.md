@@ -7,7 +7,10 @@ new virtio mode and updates the guest's logical resolution. This Oniro image
 keeps the boot mode until the next launch. For the sharpest text after a
 large resize, quit and reopen at the new size. The host draws the arrow, forwards its position
 to OpenHarmony and maps clicks, drags and scrolling to one touchscreen contact.
-Right click goes back. Use ⌘1 for Home, ⌘2 for Ghostty and ⌘[ for Back.
+Right click goes back. Use ⌘1 for Home, ⌘2 for Ghostty, ⌘3 for the original
+system launcher and ⌘[ for Back. The adaptive home screen is an ArkUI app.
+It keeps all 14 entries from the tested image accessible at 2× density.
+The original SceneBoard launcher retains its portrait layout in landscape.
 
 ## Build and test
 
@@ -64,6 +67,26 @@ vendor.img, updater.img and the prepared userdata.img under
 Copy hdc and libusb_shared.dylib from the same SDK toolchains directory there too.
 Never share writable images with a running VM. The desktop writes directly to its
 own updater and userdata images.
+
+## Adaptive home
+
+After installing Ghostty, prepare the launcher from Mac against the same
+guest. The build reads its installed HAPs and wallpaper into the ignored
+.build directory. The catalog in Guest/Launcher/prepare.py targets this
+Oniro image. Rebuild after changing the catalog or guest packages.
+Use the same DevEco Studio SDK and Hvigor as the terminal.
+
+```sh
+uv run --offline --no-project python Guest/Launcher/prepare.py "$target"
+(cd .build/launcher && hvigorw --mode module -p product=default \
+  -p module=entry@default -p buildMode=debug assembleHap --no-daemon)
+"$hdc" -t "$target" install -r .build/launcher/entry/build/default/outputs/default/entry-default-unsigned.hap
+```
+
+Check Home at 720×720, 792×1550 and 3240×1994 with density 2.
+Verify that all 14 targets fit, including the four dock entries, then
+open Calculator, go Home and open Ghostty. Without the launcher installed,
+the guest helper falls back to the system Home key.
 
 ## Live Ghostty
 
