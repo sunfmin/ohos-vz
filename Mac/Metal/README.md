@@ -28,7 +28,10 @@ the ES 3.0 desktop black. A fresh image has no such cache.
 Launch the executable with `--frame-times` to log completed EGL swaps in
 monotonic nanoseconds. These measure submission to the window. Check Calculator
 digits, a CPU-written surface in Ghostty and repeated resizes back to the
-original size. The guest retains its initial DRM timing. The ArkUI desktop and
+original size. On a guest with Clock, switch to Timer, then back to Home.
+Check that both still render without GPU command errors. ANGLE backends that
+lack border clamping sample the nearest edge texel for this effect.
+The guest retains its initial DRM timing. The ArkUI desktop and
 the Metal layer resize on a 64-pixel grid. When Oniro scales a complete frame
 to the boot mode in one draw, the host repeats that draw at the new size.
 It uses the result only for a matching scanout. Other passes and frames in

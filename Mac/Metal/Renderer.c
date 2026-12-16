@@ -67,6 +67,17 @@ static struct virgl_renderer_callbacks cb = {.version = 1,
                                              .make_current = bindctx};
 static void depthRange(double a, double b) { ((void (*)(float, float))getproc("glDepthRangef"))(a, b); }
 static void clearDepth(double a) { ((void (*)(float))getproc("glClearDepthf"))(a); }
+static void (*sampler_i)(unsigned, unsigned, int);
+static void sampler_wrap(unsigned sampler, unsigned param, int value) {
+    enum { WRAP_S = 0x2802, WRAP_T = 0x2803, WRAP_R = 0x8072, BORDER = 0x812d, EDGE = 0x812f };
+    // A desktop border wrap on ES 3.0 poisons the whole compositor context.
+    // Approximate the border with the edge texel only on backends without it.
+    if (value == BORDER && (param == WRAP_S || param == WRAP_T || param == WRAP_R)
+        && epoxy_gl_version() < 32 && !epoxy_has_gl_extension("GL_EXT_texture_border_clamp")
+        && !epoxy_has_gl_extension("GL_OES_texture_border_clamp"))
+        value = EDGE;
+    sampler_i(sampler, param, value);
+}
 typedef void (*shader_source)(unsigned, int, const char *const *, const int *);
 // GLES requires the vertex shader input type to agree with glVertexAttribIPointer.
 // Virgl's desktop convention transports uint attributes as bit patterns in a
@@ -146,6 +157,10 @@ typedef void (*draw_arrays)(unsigned, int, int, int);
 static draw_arrays draw;
 static void draw_strip(unsigned mode, int first, int count, int instances);
 static void *resolve(const char *name) {
+    if (!strcmp(name, "glSamplerParameteri")) {
+        sampler_i = getproc(name);
+        return sampler_i ? sampler_wrap : NULL;
+    }
     if (!strcmp(name, "glDrawArraysInstancedARB")) {
         draw = getproc("glDrawArraysInstanced");
         if (draw)
