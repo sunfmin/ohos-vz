@@ -29,9 +29,10 @@ apps = [
     ('相机', 'com.ohos.camera', 'com.ohos.camera.MainAbility', 'adaptive_icon_phone_launcher'),
     ('Ghostty', 'com.sunfmin.ghostty', 'EntryAbility', 'term'),
 ]
-samples = [
+optional = [
     ('待办事项', 'com.huawei.todolist', 'EntryAbility', 'ic_icon'),
     ('健康生活', 'com.huawei.healthylife', 'EntryAbility', 'layered_image'),
+    ('时钟', 'com.ohos.clock', 'com.ohos.clock.phone', 'app_icon'),
 ]
 
 
@@ -58,7 +59,7 @@ def package(bundle):
 
 
 for file in ('hvigorfile.ts', 'hvigor/hvigor-config.json5', 'oh-package.json5', 'build-profile.json5',
-             'entry/hvigorfile.ts', 'entry/src/main/ets/EntryAbility.ets',
+             'entry/hvigorfile.ts',
              'entry/src/main/resources/base/profile/main_pages.json',
              'entry/src/main/resources/base/element/color.json'):
     (project / file).parent.mkdir(parents=True, exist_ok=True)
@@ -73,7 +74,9 @@ ability = module['module']['abilities'][0]
 ability.pop('skills')
 ability['icon'] = ability['startWindowIcon'] = '$media:desktop'
 write(target / 'module.json5', module)
-shutil.copyfile(guest / 'Launcher/Home.ets', target / 'ets/Home.ets')
+(target / 'ets').mkdir(exist_ok=True)
+for page in ('Home.ets', 'EntryAbility.ets'):
+    shutil.copyfile(guest / 'Launcher' / page, target / 'ets' / page)
 media = project / 'AppScope/resources/base/media'
 receive('/system/resource/themes/theme/default/home/base/resources/oniro_wallpaper.jpeg', media / 'desktop.jpeg')
 packages = {}
@@ -81,7 +84,7 @@ catalog = []
 # Keep resource IDs stable across rebuilds, including when only one sample is installed.
 installed = set(subprocess.check_output(tools + ['shell', 'bm dump -a'], text=True, timeout=5).split())
 tiles = list(enumerate(apps))
-tiles[-4:-4] = [(i, app) for i, app in enumerate(samples, len(apps)) if app[1] in installed]
+tiles[-4:-4] = [(i, app) for i, app in enumerate(optional, len(apps)) if app[1] in installed]
 for index, (label, bundle, entry, icon) in tiles:
     with zipfile.ZipFile(package(bundle)) as hap:
         key = f'item_{index}'
@@ -100,6 +103,6 @@ for index, (label, bundle, entry, icon) in tiles:
             f', "icon": $r("app.media.{background}"), "front": $r("app.media.{foreground}"), '
             f'"layered": {str(layered).lower()}}}')
 (target / 'ets/Catalog.ets').write_text(
-    'export interface App { title: string; bundle: string; ability: string; icon: Resource; front: Resource; layered: boolean }\n'
+    'export interface App { title: string; bundle: string; ability: string; icon: ResourceStr; front: Resource; layered: boolean; initial?: string }\n'
     'export const apps: App[] = [\n' + ',\n'.join(catalog) + '\n]\n')
 print(f'{len(catalog)} icons prepared in {project}')

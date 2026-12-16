@@ -31,6 +31,17 @@ let pictures = URL.temporaryDirectory.appending(
 @MainActor
 @Suite(.serialized)
 struct DesktopScreenRenderTests {
+    @Test func dropReadsExactlyOneLocalPackage() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let file = URL(fileURLWithPath: "/tmp/应用 测试.HAP")
+        board.writeObjects([file as NSURL])
+        #expect(HAPDropView.file(from: board) == file)
+        board.clearContents()
+        board.writeObjects([file as NSURL, URL(fileURLWithPath: "/tmp/second.hap") as NSURL])
+        #expect(HAPDropView.file(from: board) == nil)
+    }
+
     @Test(arguments: Case.all)
     func theGuestHasNavigationDuringBoot(_ row: Case) async {
         let rendered = await render(

@@ -85,6 +85,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
     }
 
     private let session = UUID().uuidString
+    private(set) var installer: HAPInstaller?
     private var waitingForAddress = true
     private var ready = false
     private var relay: GuestRelay?
@@ -165,7 +166,9 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
                     try await GuestConnection.start(tool: tool, address: relay.target, command: command)
                 }
                 guard !Task.isCancelled else { return }
-                NSLog("OpenHarmony HDC %@", self.relay?.target ?? address)
+                let target = self.relay?.target ?? address
+                self.installer = HAPInstaller(tool: tool, address: target, session: self.session)
+                NSLog("OpenHarmony HDC %@", target)
                 self.write(Desktop.quietConsole)
                 self.write("exec 3<>/dev/ohvz-input")
                 self.ready = true
@@ -236,6 +239,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
     func shutdown() -> NSApplication.TerminateReply {
         guard vm?.state == .running else { return .terminateNow }
         stopping = true
+        installer = nil
         startup?.cancel()
         write("sync; poweroff -f")
         Task { [weak self] in
@@ -254,6 +258,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
         Task { @MainActor in self.stopped(error.localizedDescription) }
     }
     private func stopped(_ message: String) {
+        installer = nil
         startup?.cancel()
         if stopping {
             stopping = false

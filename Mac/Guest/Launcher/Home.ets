@@ -1,11 +1,52 @@
 import { common } from '@kit.AbilityKit'
+import { fileIo as fs } from '@kit.CoreFileKit'
 import { App, apps } from './Catalog'
+
+interface InstalledTile {
+  bundle: string
+  title: string
+  ability: string
+  picture?: string
+}
 
 @Entry
 @Component
 struct Home {
   @State w: number = 360
   @State h: number = 600
+  @State private tiles: App[] = apps
+  @StorageLink('catalogRevision') @Watch('refresh') private revision: number = 0
+
+  aboutToAppear(): void {
+    this.refresh()
+  }
+
+  private refresh(): void {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+    const folder = context.filesDir
+    const added: App[] = []
+    let files: string[]
+    try {
+      files = fs.listFileSync(folder).filter((name: string) => name.endsWith('.tile')).sort()
+    } catch {
+      return
+    }
+    for (const name of files) {
+      try {
+        const tile = JSON.parse(fs.readTextSync(folder + '/' + name)) as InstalledTile
+        if (!tile.bundle || !tile.title || !tile.ability || name !== tile.bundle + '.tile' ||
+          apps.some((app: App) => app.bundle === tile.bundle)) {
+          continue
+        }
+        const image = tile.picture?.startsWith('data:image/png;base64,') ? tile.picture : ''
+        added.push({ bundle: tile.bundle, ability: tile.ability, title: tile.title, icon: image,
+          front: $r('app.media.desktop'), layered: false, initial: image ? '' : tile.title.substring(0, 1) })
+      } catch {
+        continue
+      }
+    }
+    this.tiles = apps.slice(0, -4).concat(added, apps.slice(-4))
+  }
 
   private open(app: App): void {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext
@@ -23,7 +64,7 @@ struct Home {
   }
 
   private iconSize(): number {
-    const rows = Math.ceil((apps.length - 4) / this.columns()) + 1
+    const rows = Math.ceil((this.tiles.length - 4) / this.columns()) + 1
     return Math.max(36, Math.min(84, Math.floor(this.w / this.columns() * 0.59),
       Math.floor((this.h - 44) / rows) - this.labelSpace()))
   }
@@ -32,7 +73,11 @@ struct Home {
   tile(app: App) {
     Column({ space: this.h < 400 ? 3 : 7 }) {
       Stack() {
-        Image(app.icon).width('100%').height('100%').objectFit(ImageFit.Cover)
+        if (app.initial) {
+          Text(app.initial).fontColor('#234884').fontWeight(FontWeight.Bold).fontSize(this.iconSize() * 0.56)
+        } else {
+          Image(app.icon).width('100%').height('100%').objectFit(ImageFit.Cover)
+        }
         if (app.layered) {
           Image(app.front).width('100%').height('100%').objectFit(ImageFit.Contain)
         }
@@ -55,9 +100,9 @@ struct Home {
       Column() {
         Scroll() {
           GridRow({ columns: this.columns(), gutter: { x: 0, y: Math.min(56, Math.max(0, (this.h - 490) / 6)) } }) {
-            ForEach(apps.slice(0, -4), (app: App) => {
+            ForEach(this.tiles.slice(0, -4), (app: App) => {
               GridCol() { this.tile(app) }
-            }, (app: App) => app.ability + app.bundle)
+            }, (app: App) => app.ability + app.bundle + this.revision)
           }
           .width(Math.min(this.w - 12, 1050))
         }

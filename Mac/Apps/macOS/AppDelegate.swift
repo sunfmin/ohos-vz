@@ -3,7 +3,7 @@ import OpenHarmonyKit
 
 @main
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let machine = Machine()
     private var window: NSWindow?
 
@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.center()
         window.setFrameAutosaveName("OpenHarmonyAdaptiveDesktop")
         self.window = window
+        window.delegate = self
         NSApp.mainMenu = menu(screen)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
@@ -38,7 +39,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { machine.shutdown() }
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if (window?.contentViewController as? DesktopController)?.installing == true {
+            NSSound.beep()
+            return false
+        }
+        return true
+    }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let window, !windowShouldClose(window) { return .terminateCancel }
+        return machine.shutdown()
+    }
 
     private func menu(_ screen: DesktopController) -> NSMenu {
         let app = NSMenu(title: "OpenHarmony")
@@ -51,6 +62,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         edit.addItem(withTitle: "缩小终端字体", action: #selector(DesktopController.zoomOut), keyEquivalent: "-").target = screen
         edit.addItem(withTitle: "恢复终端字号", action: #selector(DesktopController.resetZoom), keyEquivalent: "0").target = screen
         let device = NSMenu(title: "设备")
+        device.addItem(withTitle: "安装 HAP…", action: #selector(DesktopController.chooseHAP), keyEquivalent: "o").target = screen
+        device.addItem(.separator())
         device.addItem(withTitle: "返回", action: #selector(DesktopController.back), keyEquivalent: "[").target = screen
         device.addItem(withTitle: "桌面", action: #selector(DesktopController.home), keyEquivalent: "1").target = screen
         device.addItem(withTitle: "系统原桌面", action: #selector(DesktopController.systemHome), keyEquivalent: "3").target = screen
