@@ -1,0 +1,463 @@
+#!/bin/sh
+# Reversible on-device app build, candidate trial, keep, rollback, and recovery manager.
+# All project compilation, testing, and execution run strictly inside `ohdev` as uid 50001..59999.
+set -eu
+
+DEV_ROOT="${OHDEV_ROOT:-/data/dev}"
+RUNTIME="$DEV_ROOT/runtime"
+PROJECTS="$DEV_ROOT/projects"
+OHDEV="$RUNTIME/bin/ohdev"
+OHAPP_CTL="$RUNTIME/bin/ohapp-ctl"
+RELAY_BIN="$RUNTIME/bin/ohpreview-relay"
+PREVIEW_BUNDLE="${OHAPP_PREVIEW_BUNDLE:-com.sunfmin.preview}"
+PREVIEW_FILES="${OHAPP_PREVIEW_FILES:-/data/app/el2/100/base/${PREVIEW_BUNDLE}/haps/entry/files}"
+
+die() {
+  printf 'ohapp: %s\n' "$*" >&2
+  exit 1
+}
+
+require_runtime() {
+  [ -x "$OHDEV" ] || die "ohdev runtime missing at $RUNTIME"
+  [ -x "$OHAPP_CTL" ] || die "ohapp-ctl missing at $RUNTIME"
+}
+
+project_uid() {
+  meta="$PROJECTS/$1/meta"
+  [ -f "$meta" ] || die "project '$1' not initialized"
+  sed -n 's/^uid=//p' "$meta" | head -n 1
+}
+
+ensure_app_dirs() {
+  proj="$1"
+  uid=$(project_uid "$proj")
+  app_dir="$PROJECTS/$proj/app"
+  mkdir -p "$app_dir/state" "$app_dir/releases" "$app_dir/preview"
+  chown -R "$uid:$uid" "$app_dir"
+  chmod 0700 "$app_dir" "$app_dir/state" "$app_dir/releases" "$app_dir/preview"
+}
+
+stop_app_proc() {
+  proj="$1"
+  app_dir="$PROJECTS/$proj/app"
+  pidfile="$app_dir/preview/app.pid"
+  if [ -s "$pidfile" ]; then
+    pid=$(cat "$pidfile" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+      i=0
+      while [ "$i" -lt 30 ]; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+        i=$((i + 1))
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+    fi
+    rm -f "$pidfile"
+  fi
+  rm -f "$app_dir/preview/rfb.sock" "$app_dir/preview/action.req"
+}
+
+ensure_preview_relay() {
+  [ -x "$RELAY_BIN" ] || return 0
+  preview_base="/data/app/el2/100/base/${PREVIEW_BUNDLE}"
+  if [ ! -d "$PREVIEW_FILES" ] && [ -d "$preview_base" ]; then
+    owner=$(stat -c '%u:%g' "$preview_base" 2>/dev/null || true)
+    if [ -n "$owner" ]; then
+      mkdir -p "$PREVIEW_FILES"
+      chown -R "$owner" "$preview_base/haps" 2>/dev/null || true
+      chmod 0700 "$PREVIEW_FILES" 2>/dev/null || true
+    fi
+  fi
+  [ -d "$PREVIEW_FILES" ] || return 0
+  relay_pidfile="$RUNTIME/preview-relay.pid"
+  if [ -s "$relay_pidfile" ]; then
+    rpid=$(cat "$relay_pidfile" 2>/dev/null || true)
+    if [ -n "$rpid" ] && kill -0 "$rpid" 2>/dev/null; then
+      return 0
+    fi
+    rm -f "$relay_pidfile"
+  fi
+  "$RELAY_BIN" "$PREVIEW_FILES" "$DEV_ROOT" >/dev/null 2>&1 &
+  echo $! > "$relay_pidfile"
+}
+
+stop_preview_relay() {
+  relay_pidfile="$RUNTIME/preview-relay.pid"
+  if [ -s "$relay_pidfile" ]; then
+    rpid=$(cat "$relay_pidfile" 2>/dev/null || true)
+    if [ -n "$rpid" ] && kill -0 "$rpid" 2>/dev/null; then
+      kill -TERM "$rpid" 2>/dev/null || true
+    fi
+    rm -f "$relay_pidfile"
+  fi
+  rm -f "$PREVIEW_FILES/rfb.sock" 2>/dev/null || true
+}
+
+start_active_release() {
+  proj="$1"
+  app_dir="$PROJECTS/$proj/app"
+  uid=$(project_uid "$proj")
+  active=$("$OHAPP_CTL" get "$app_dir" active)
+  rel_id=$("$OHAPP_CTL" get "$app_dir" active_release)
+  [ -n "$rel_id" ] || die "no release built for project '$proj'; run: ohapp build $proj"
+
+  stop_app_proc "$proj"
+
+  rel_bin="/app/releases/$rel_id/bin/focus-timer"
+  trial_flags=""
+  if [ "$active" = "candidate" ]; then
+    nonce=$("$OHAPP_CTL" get "$app_dir" trial_nonce)
+    trial_flags="--trial-id $rel_id --trial-nonce $nonce"
+  fi
+
+  # Launch the compiled Zig app strictly inside the non-privileged ohdev sandbox.
+  # shellcheck disable=SC2086
+  "$OHDEV" exec "$proj" -- "$rel_bin" \
+    --state /app/state/state.json \
+    --serve-rfb /app/preview/rfb.sock \
+    --controls-out /app/preview/controls.json \
+    --action-req /app/preview/action.req \
+    --build-error-file /app/preview/build-error.txt \
+    --release-id "$rel_id" \
+    $trial_flags \
+    >"$app_dir/preview/app.log" 2>&1 </dev/null &
+  app_pid=$!
+  echo "$app_pid" > "$app_dir/preview/app.pid"
+
+  # Wait briefly for the RFB Unix socket to come online and verify process health.
+  i=0
+  ready=0
+  while [ "$i" -lt 40 ]; do
+    if ! kill -0 "$app_pid" 2>/dev/null; then
+      break
+    fi
+    if [ -S "$app_dir/preview/rfb.sock" ]; then
+      ready=1
+      break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+
+  if [ "$ready" -ne 1 ]; then
+    stop_app_proc "$proj"
+    return 1
+  fi
+
+  printf '%s\n' "$proj" > "$RUNTIME/active-preview"
+  chmod 0644 "$RUNTIME/active-preview"
+  "$OHAPP_CTL" write-scene "$app_dir" "$uid" "$PREVIEW_BUNDLE"
+  ensure_preview_relay
+  return 0
+}
+
+build_and_stage() {
+  proj="$1"
+  as_candidate="$2"
+  app_dir="$PROJECTS/$proj/app"
+  uid=$(project_uid "$proj")
+  repo=$("$OHAPP_CTL" get "$app_dir" repo)
+  [ -n "$repo" ] || repo="/workspace/focus-timer"
+
+  stage_rel="staging-$$"
+  stage_host="$app_dir/releases/$stage_rel"
+  op="build"
+  [ "$as_candidate" = "1" ] && op="try"
+
+  "$OHAPP_CTL" tx-begin "$app_dir" "$op" "building" "" "$stage_rel"
+
+  # Run zig build test AND zig build strictly inside non-privileged ohdev sandbox.
+  build_log="$app_dir/preview/last-build.log"
+  if ! "$OHDEV" exec "$proj" -- sh -eu -c "
+    cd '$repo'
+    zig build test
+    zig build -Doptimize=ReleaseSafe
+    mkdir -p '/app/releases/$stage_rel/bin'
+    cp zig-out/bin/focus-timer '/app/releases/$stage_rel/bin/focus-timer'
+    chmod 0755 '/app/releases/$stage_rel/bin/focus-timer'
+    git rev-parse HEAD > '/app/releases/$stage_rel/git.head' 2>/dev/null || printf 'unknown\n' > '/app/releases/$stage_rel/git.head'
+    if [ -n \"\$(git status --porcelain 2>/dev/null || true)\" ]; then
+      printf 'true\n' > '/app/releases/$stage_rel/git.dirty'
+      git diff > '/app/releases/$stage_rel/source-patch.diff' 2>/dev/null || true
+    else
+      printf 'false\n' > '/app/releases/$stage_rel/git.dirty'
+    fi
+  " >"$build_log" 2>&1; then
+    err_line=$(grep -E 'error:|expected|failed' "$build_log" | head -n 1 || true)
+    [ -n "$err_line" ] || err_line=$(tail -n 1 "$build_log" 2>/dev/null || printf 'build or test failed')
+    rm -rf "$stage_host"
+    "$OHAPP_CTL" tx-clear "$app_dir"
+    "$OHAPP_CTL" record-error "$app_dir" "$err_line"
+    cat "$build_log" >&2
+    printf 'ohapp: %s failed; existing stable release remains active (%s)\n' "$op" "$("$OHAPP_CTL" get "$app_dir" stable)" >&2
+    return 1
+  fi
+
+  id_and_sha=$("$OHAPP_CTL" next-id "$app_dir" "$stage_host/bin/focus-timer")
+  # shellcheck disable=SC2086
+  set -- $id_and_sha
+  rel_id="$1"
+  sha_hex="$2"
+
+  "$OHAPP_CTL" tx-phase "$app_dir" "staging" "$rel_id"
+
+  final_host="$app_dir/releases/$rel_id"
+  rm -rf "$final_host"
+  mv "$stage_host" "$final_host"
+
+  git_head=$(cat "$final_host/git.head" 2>/dev/null || printf 'unknown')
+  git_dirty=$(cat "$final_host/git.dirty" 2>/dev/null || printf 'false')
+  nonce="none"
+  if [ "$as_candidate" = "1" ]; then
+    nonce=$("$OHAPP_CTL" nonce)
+  fi
+
+  "$OHAPP_CTL" tx-phase "$app_dir" "switching" "$rel_id"
+  "$OHAPP_CTL" commit-release "$app_dir" "$rel_id" "$as_candidate" "$git_head" "$git_dirty" "zig build test passed" "$nonce" >/dev/null
+  chown -R "$uid:$uid" "$final_host"
+
+  # If this is a candidate trial (or app was already running), switch live process now.
+  if [ "$as_candidate" = "1" ] || [ -s "$app_dir/preview/app.pid" ]; then
+    if ! start_active_release "$proj"; then
+      # Candidate crashed on startup: auto-recover back to stable!
+      "$OHAPP_CTL" recover "$app_dir" >/dev/null
+      start_active_release "$proj" || true
+      die "candidate $rel_id failed to start; recovered to stable"
+    fi
+  else
+    "$OHAPP_CTL" write-scene "$app_dir" "$uid" "$PREVIEW_BUNDLE"
+  fi
+
+  "$OHAPP_CTL" tx-clear "$app_dir"
+  printf 'release=%s sha256=%s active=%s git_head=%s dirty=%s\n' \
+    "$rel_id" "$sha_hex" "$("$OHAPP_CTL" get "$app_dir" active)" "$git_head" "$git_dirty"
+}
+
+cmd_init() {
+  require_runtime
+  proj="${1:-focus-timer}"
+  repo="${2:-/workspace/focus-timer}"
+  "$OHDEV" init "$proj"
+  ensure_app_dirs "$proj"
+  app_dir="$PROJECTS/$proj/app"
+  "$OHAPP_CTL" init "$app_dir" "$proj" "$repo"
+  if [ ! -d "$PROJECTS/$proj/workspace/focus-timer/.git" ] && [ -d "$DEV_ROOT/sources/focus-timer.git" ]; then
+    "$OHDEV" exec "$proj" -- git clone /sources/focus-timer.git "$repo"
+  fi
+  uid=$(project_uid "$proj")
+  "$OHAPP_CTL" write-scene "$app_dir" "$uid" "$PREVIEW_BUNDLE"
+  printf 'initialized app project %s (repo=%s, uid=%s)\n' "$proj" "$repo" "$uid"
+}
+
+cmd_recover() {
+  require_runtime
+  proj="${1:-focus-timer}"
+  ensure_app_dirs "$proj"
+  app_dir="$PROJECTS/$proj/app"
+  # Clean any abandoned staging directories inside releases/.
+  for d in "$app_dir/releases"/staging-*; do
+    [ -d "$d" ] && rm -rf "$d"
+  done
+  reason=$("$OHAPP_CTL" recover "$app_dir")
+  uid=$(project_uid "$proj")
+  "$OHAPP_CTL" write-scene "$app_dir" "$uid" "$PREVIEW_BUNDLE"
+  printf 'recovered %s: %s (active=%s release=%s)\n' \
+    "$proj" "$reason" "$("$OHAPP_CTL" get "$app_dir" active)" "$("$OHAPP_CTL" get "$app_dir" active_release)"
+}
+
+cmd_build() {
+  require_runtime
+  proj="${1:-focus-timer}"
+  ensure_app_dirs "$proj"
+  app_dir="$PROJECTS/$proj/app"
+  [ ! -f "$app_dir/tx.state" ] || cmd_recover "$proj"
+  build_and_stage "$proj" 0
+}
+
+cmd_try() {
+  require_runtime
+  proj="${1:-focus-timer}"
+  ensure_app_dirs "$proj"
+  app_dir="$PROJECTS/$proj/app"
+  [ ! -f "$app_dir/tx.state" ] || cmd_recover "$proj"
+  stable=$("$OHAPP_CTL" get "$app_dir" stable)
+  if [ -z "$stable" ]; then
+    build_and_stage "$proj" 0
+  else
+    build_and_stage "$proj" 1
+  fi
+}
+
+cmd_start() {
+  require_runtime
+  proj="${1:-focus-timer}"
+  ensure_app_dirs "$proj"
+  app_dir="$PROJECTS/$proj/app"
+  [ ! -f "$app_dir/tx.state" ] || cmd_recover "$proj"
+  start_active_release "$proj" || die "failed to start active release for $proj"
+  printf 'started %s (%s: %s)\n' "$proj" "$("$OHAPP_CTL" get "$app_dir" active)" "$("$OHAPP_CTL" get "$app_dir" active_release)"
+}
+
+cmd_stop() {
+  require_runtime
+  proj="${1:-focus-timer}"
+  [ -d "$PROJECTS/$proj/app" ] || return 0
+  stop_app_proc "$proj"
+  printf 'stopped %s\n' "$proj"
+}
+
+cmd_keep() {
+  require_runtime
+  proj="${1:-focus-timer}"
+  ensure_app_dirs "$proj"
+  app_dir="$PROJECTS/$proj/app"
+  cand=$("$OHAPP_CTL" get "$app_dir" candidate)
+  [ -n "$cand" ] || die "no candidate release to keep for $proj"
+  "$OHAPP_CTL" tx-begin "$app_dir" "keep" "switching" "$cand" ""
+  promoted=$("$OHAPP_CTL" keep "$app_dir")
+  if [ -s "$app_dir/preview/app.pid" ]; then
+    start_active_release "$proj" || die "failed to restart promoted release $promoted"
+  else
+    uid=$(project_uid "$proj")
+    "$OHAPP_CTL" write-scene "$app_dir" "$uid" "$PREVIEW_BUNDLE"
+  fi
+  "$OHAPP_CTL" tx-clear "$app_dir"
+  printf 'kept candidate as stable: %s\n' "$promoted"
+}
+
+cmd_rollback() {
+  require_runtime
+  proj="${1:-focus-timer}"
+  mode="${2:-}"
+  ensure_app_dirs "$proj"
+  app_dir="$PROJECTS/$proj/app"
+  target_arg=""
+  if [ "$mode" = "--to-previous" ]; then
+    target_arg="previous"
+  fi
+  "$OHAPP_CTL" tx-begin "$app_dir" "rollback" "switching" "" ""
+  if [ -n "$target_arg" ]; then
+    reverted=$("$OHAPP_CTL" rollback "$app_dir" previous)
+  else
+    reverted=$("$OHAPP_CTL" rollback "$app_dir")
+  fi
+  if [ -s "$app_dir/preview/app.pid" ]; then
+    start_active_release "$proj" || die "failed to restart stable release $reverted"
+  else
+    uid=$(project_uid "$proj")
+    "$OHAPP_CTL" write-scene "$app_dir" "$uid" "$PREVIEW_BUNDLE"
+  fi
+  "$OHAPP_CTL" tx-clear "$app_dir"
+  printf 'rolled back to stable: %s\n' "$reverted"
+}
+
+cmd_action() {
+  require_runtime
+  proj="${1:-focus-timer}"
+  act="${2:-}"
+  [ -n "$act" ] || die "usage: ohapp action <project> <start|pause|resume|reset|preset:N|theme:light|theme:dark|note:TEXT>"
+  app_dir="$PROJECTS/$proj/app"
+  rel_id=$("$OHAPP_CTL" get "$app_dir" active_release)
+  [ -n "$rel_id" ] || die "no active release for $proj"
+  "$OHDEV" exec "$proj" -- "/app/releases/$rel_id/bin/focus-timer" \
+    --state /app/state/state.json \
+    --release-id "$rel_id" \
+    --action "$act"
+}
+
+cmd_render() {
+  require_runtime
+  [ $# -ge 2 ] || die "usage: ohapp render <project> <out-png-inside-app-preview> [extra flags...]"
+  proj="$1"
+  out_name="$2"
+  shift 2
+  app_dir="$PROJECTS/$proj/app"
+  active=$("$OHAPP_CTL" get "$app_dir" active)
+  rel_id=$("$OHAPP_CTL" get "$app_dir" active_release)
+  [ -n "$rel_id" ] || die "no active release for $proj"
+  trial_flags=""
+  if [ "$active" = "candidate" ]; then
+    trial_flags="--trial-id $rel_id"
+  fi
+  # shellcheck disable=SC2086
+  "$OHDEV" exec "$proj" -- "/app/releases/$rel_id/bin/focus-timer" \
+    --state /app/state/state.json \
+    --release-id "$rel_id" \
+    --build-error-file /app/preview/build-error.txt \
+    --render-png "/app/preview/$out_name" \
+    --controls-out "/app/preview/${out_name}.controls.json" \
+    $trial_flags "$@"
+}
+
+cmd_status() {
+  require_runtime
+  proj="${1:-focus-timer}"
+  app_dir="$PROJECTS/$proj/app"
+  [ -f "$app_dir/current.json" ] || die "project '$proj' not initialized"
+  cat "$app_dir/current.json"
+}
+
+cmd_scene() {
+  require_runtime
+  proj="${1:-focus-timer}"
+  app_dir="$PROJECTS/$proj/app"
+  [ -f "$app_dir/scene.json" ] || die "scene.json missing for '$proj'"
+  cat "$app_dir/scene.json"
+}
+
+cmd_remove_sample() {
+  require_runtime
+  proj="${1:-focus-timer}"
+  stop_app_proc "$proj"
+  if [ -f "$RUNTIME/active-preview" ]; then
+    cur=$(cat "$RUNTIME/active-preview" 2>/dev/null || true)
+    if [ "$cur" = "$proj" ]; then
+      rm -f "$RUNTIME/active-preview"
+      stop_preview_relay
+    fi
+  fi
+  rm -rf "${PROJECTS:?}/$proj"
+  printf 'removed sample project %s without affecting other projects or system apps\n' "$proj"
+}
+
+usage() {
+  printf '%s\n' \
+    'Usage: ohapp <command> [args...]' \
+    '  init [project] [repo]        Initialize project and clone focus-timer source' \
+    '  build [project]              Compile & test inside ohdev, promote to stable' \
+    '  try [project]                Compile & test inside ohdev, launch candidate trial' \
+    '  start [project]              Recover if needed and start active release preview' \
+    '  stop [project]               Stop running preview process (keeps state & code)' \
+    '  keep [project]               Promote active candidate to stable' \
+    '  rollback [project] [--to-previous]  Revert active release to stable' \
+    '  recover [project]            Recover from interrupted update transaction' \
+    '  action <project> <op>        Run timer action (start/pause/resume/reset/preset:N)' \
+    '  render <project> <png> ...   Render deterministic PNG + controls.json inside ohdev' \
+    '  status [project]             Print current release JSON' \
+    '  scene [project]              Print project/version/scene provenance JSON' \
+    '  remove-sample [project]      Undo: remove sample project without touching other apps' >&2
+  exit 2
+}
+
+sub="${1:-}"
+[ -n "$sub" ] || usage
+shift
+case "$sub" in
+  init) cmd_init "$@" ;;
+  build) cmd_build "$@" ;;
+  try) cmd_try "$@" ;;
+  start) cmd_start "$@" ;;
+  stop) cmd_stop "$@" ;;
+  keep) cmd_keep "$@" ;;
+  rollback) cmd_rollback "$@" ;;
+  recover) cmd_recover "$@" ;;
+  action) cmd_action "$@" ;;
+  render) cmd_render "$@" ;;
+  status) cmd_status "$@" ;;
+  scene) cmd_scene "$@" ;;
+  remove-sample) cmd_remove_sample "$@" ;;
+  *) usage ;;
+esac

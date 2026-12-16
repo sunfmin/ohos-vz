@@ -17,11 +17,15 @@ clang -std=c11 -Wall -Wextra -Werror -Wno-unknown-warning-option -Wno-unterminat
 clang -std=c11 -Wall -Wextra -Werror -O2 "$here/devspace_test.c" -o "$out/devspace_test"
 "$out/devspace_test"
 
+clang -std=c11 -Wall -Wextra -Werror -O2 "$here/app_release_test.c" -o "$out/app_release_test"
+"$out/app_release_test"
+
 # Check syntax of guest POSIX shell scripts without executing them.
 for script in \
 	"$mac/Guest/build.sh" \
 	"$mac/Guest/check-pointer.sh" \
 	"$mac/Guest/devspace/ohdev" \
+	"$mac/Guest/devspace/ohapp" \
 	"$mac/Guest/ghostty/enter" \
 	"$mac/Guest/ghostty/launch" \
 	"$mac/Guest/ghostty/session" \
@@ -72,9 +76,24 @@ with tempfile.TemporaryDirectory() as tmp:
         text=True,
     ).splitlines()
     assert "build.zig" in files and "src/math.zig" in files
+
+    focus_bare = Path(tmp) / "focus-timer.git"
+    mod.build_focus_timer_bare_repo(focus_bare)
+    assert (focus_bare / "HEAD").is_file()
+    focus_files = subprocess.check_output(
+        ["git", "--git-dir", str(focus_bare), "ls-tree", "-r", "--name-only", "main"],
+        text=True,
+    ).splitlines()
+    for needed in ("build.zig", "src/main.zig", "src/timer.zig", "src/ui.zig", "src/rfb.zig", "src/png.zig"):
+        assert needed in focus_files, f"missing {needed} in focus-timer.git"
+
     inst = Path(tmp) / "install.sh"
     mod.write_install_script(inst)
     subprocess.run(["sh", "-n", str(inst)], check=True)
 print("guest devspace packaging checks passed")
 PY
+if command -v zig >/dev/null 2>&1; then
+	(cd "$mac/Guest/devspace/focus-timer" && zig build test --cache-dir "$out/focus-zig-cache")
+	echo "focus-timer zig unit tests passed"
+fi
 echo "guest script syntax checks passed"
