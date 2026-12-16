@@ -50,6 +50,30 @@
           "state": "completed"
         }
       ]
+    },
+    {
+      "name": "Circle a UI issue to fix with AI and try in place",
+      "description": "A developer circles a control on the running focus timer, confirms the cancellable local evidence preview, runs real Codex on device, and keeps or rolls back the live candidate in place",
+      "steps": [
+        {
+          "name": "Preview the circled control before sending",
+          "description": "The running app highlights the selected control with local source metadata and a cancellable Chinese instruction preview without calling the model",
+          "screen": "circle-to-fix",
+          "state": "selection-preview"
+        },
+        {
+          "name": "Try the AI-built candidate in place",
+          "description": "The candidate layout runs in place while the timer keeps counting, displaying test exit code, real git diff, and Keep or Undo actions",
+          "screen": "circle-to-fix",
+          "state": "candidate-trial"
+        },
+        {
+          "name": "Keep the promoted stable update",
+          "description": "The kept update replaces stable in place without losing live timer state or uncommitted workspace edits",
+          "screen": "circle-to-fix",
+          "state": "kept"
+        }
+      ]
     }
   ]
 }

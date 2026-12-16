@@ -109,6 +109,30 @@ export interface EvidenceInfo {
   elapsed_ms: number
 }
 
+export interface SelectionHandoffInfo {
+  turn_id: string
+  draft_id: string
+  instruction: string
+  control_id: string
+  control_label: string
+  source_file: string
+  source_line: number
+  orientation: string
+  viewport_w: number
+  viewport_h: number
+  sel_x: number
+  sel_y: number
+  sel_w: number
+  sel_h: number
+  base_release: string
+  base_stable: string
+  candidate_release: string
+  kept_release: string
+  trial_status: string
+  error_message: string
+  test_exit_code: number
+}
+
 export interface TaskDetail {
   task_id: string
   title: string
@@ -126,6 +150,8 @@ export interface TaskDetail {
   pending_confirmations_count: number
   policy: PolicyInfo
   evidence: EvidenceInfo
+  active_handoff?: SelectionHandoffInfo
+  handoff_history?: SelectionHandoffInfo[]
   steps: StepInfo[]
   messages: ChatMessageItem[]
   pending_confirmations: PendingConfirmationItem[]

@@ -12,6 +12,7 @@ AUTH_DIR="${OHAGENT_AUTH_DIR:-$DEV_ROOT/auth/codex}"
 PID_FILE="$STATE_DIR/ohagentd.pid"
 LOG_FILE="$STATE_DIR/ohagentd.log"
 APP_SOCK="${OHAGENT_APP_SOCK:-/data/app/el2/100/base/com.sunfmin.agent/haps/entry/files/agent.sock}"
+PREVIEW_SOCK="${OHAGENT_PREVIEW_SOCK:-/data/app/el2/100/base/com.sunfmin.preview/haps/entry/files/agent.sock}"
 
 die() {
   printf 'ohagent-ctl: %s\n' "$*" >&2
@@ -34,10 +35,12 @@ cmd_start() {
   "$AGENT_RT/bin/ohagentd" \
     --socket "$STATE_DIR/control.sock" \
     --app-socket "$APP_SOCK" \
+    --preview-socket "$PREVIEW_SOCK" \
     --dev-root "$DEV_ROOT" \
     --state-dir "$STATE_DIR" \
     --auth-dir "$AUTH_DIR" \
     --ohdev-enter "$RUNTIME/bin/ohdev-enter" \
+    --ohapp-bin "$RUNTIME/bin/ohapp" \
     --codex-bin /opt/codex/bin/codex \
     >"$LOG_FILE" 2>&1 &
   echo $! > "$PID_FILE"
@@ -65,7 +68,7 @@ cmd_stop() {
     fi
     rm -f "$PID_FILE"
   fi
-  rm -f "$STATE_DIR/control.sock" "$APP_SOCK"
+  rm -f "$STATE_DIR/control.sock" "$APP_SOCK" "$PREVIEW_SOCK"
   printf 'ohagentd stopped\n'
 }
 
@@ -90,6 +93,23 @@ cmd_status() {
   else
     printf 'auth: not configured\n'
   fi
+  if [ -f "$STATE_DIR/handoff.disabled" ]; then
+    printf 'selection-handoff: disabled\n'
+  else
+    printf 'selection-handoff: enabled\n'
+  fi
+}
+
+cmd_disable_handoff() {
+  mkdir -p "$STATE_DIR"
+  printf 'disabled\n' > "$STATE_DIR/handoff.disabled"
+  chmod 0644 "$STATE_DIR/handoff.disabled"
+  printf 'selection handoff disabled; standalone agent chat and ohapp trial/recovery remain active\n'
+}
+
+cmd_enable_handoff() {
+  rm -f "$STATE_DIR/handoff.disabled"
+  printf 'selection handoff enabled\n'
 }
 
 cmd_revoke_auth() {
@@ -115,10 +135,12 @@ case "$sub" in
   stop) cmd_stop ;;
   restart) cmd_stop; cmd_start ;;
   status) cmd_status ;;
+  disable-handoff) cmd_disable_handoff ;;
+  enable-handoff) cmd_enable_handoff ;;
   revoke-auth) cmd_revoke_auth ;;
   uninstall) cmd_uninstall ;;
   *)
-    printf 'Usage: ohagent-ctl {start|stop|restart|status|revoke-auth|uninstall}\n' >&2
+    printf 'Usage: ohagent-ctl {start|stop|restart|status|disable-handoff|enable-handoff|revoke-auth|uninstall}\n' >&2
     exit 2
     ;;
 esac

@@ -271,6 +271,37 @@ struct Home {
     }
   }
 
+  private resolveHandoffTrial(op: string): void {
+    if (!this.task) return
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: op,
+        project: this.task.project,
+        task_id: this.task.task_id,
+        expected_candidate: this.task.active_handoff?.candidate_release ?? '',
+      }))) as TaskResponse
+      if (resp.task) this.task = resp.task
+      else if (!resp.ok && resp.error) this.daemonError = resp.error
+    } catch {
+      this.daemonError = '候选版本操作失败'
+    }
+  }
+
+  private handoffStatusLabel(st: string): string {
+    switch (st) {
+      case 'candidate_ready': return '候选版试用中'
+      case 'kept': return '已保留为稳定版'
+      case 'rolled_back': return '已撤回至稳定版'
+      case 'building_candidate': return '正在构建候选版'
+      case 'running': return 'AI 修复中'
+      case 'stale_version': return '版本已过期'
+      case 'disconnected': return '断网中断'
+      case 'interrupted': return '试用中断已恢复'
+      case 'failed': return '失败（保留稳定版）'
+      default: return st
+    }
+  }
+
   private compactContext(): void {
     if (!this.task) return
     try {
@@ -882,6 +913,66 @@ struct Home {
     Scroll() {
       Column({ space: 10 }) {
         if (this.task) {
+          if (this.task.active_handoff && this.task.active_handoff.turn_id.length > 0) {
+            Column({ space: 6 }) {
+              Row({ space: 8 }) {
+                Text('应用圈选交接与候选版本')
+                  .fontSize(14)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.palette().text)
+                  .layoutWeight(1)
+                Text(this.handoffStatusLabel(this.task.active_handoff.trial_status))
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.task.active_handoff.trial_status === 'kept' ? this.palette().ok
+                    : this.task.active_handoff.trial_status === 'candidate_ready' ? this.palette().accentText
+                    : this.palette().danger)
+                  .backgroundColor(this.task.active_handoff.trial_status === 'kept' ? this.palette().okBg
+                    : this.task.active_handoff.trial_status === 'candidate_ready' ? this.palette().accentBg
+                    : this.palette().dangerBg)
+                  .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                  .borderRadius(8)
+              }
+              .width('100%')
+
+              Text(`选区控件：${this.task.active_handoff.control_id || '局部区域'} (${this.task.active_handoff.control_label}) · ${this.task.active_handoff.source_file}:${this.task.active_handoff.source_line}`)
+                .fontSize(12)
+                .fontColor(this.palette().text)
+              Text(`基准版本：${this.task.active_handoff.base_release} · 候选版本：${this.task.active_handoff.candidate_release || '未生成'} · 方向：${this.task.active_handoff.orientation} (${this.task.active_handoff.sel_x},${this.task.active_handoff.sel_y} ${this.task.active_handoff.sel_w}×${this.task.active_handoff.sel_h})`)
+                .fontSize(11)
+                .fontColor(this.palette().textMuted)
+              if (this.task.active_handoff.error_message.length > 0) {
+                Text(this.task.active_handoff.error_message)
+                  .fontSize(11)
+                  .fontColor(this.palette().danger)
+              }
+              if (this.task.active_handoff.trial_status === 'candidate_ready') {
+                Row({ space: 8 }) {
+                  Button('保留候选版')
+                    .height(34)
+                    .fontSize(12)
+                    .fontColor('#FFFFFF')
+                    .backgroundColor(this.palette().ok)
+                    .borderRadius(8)
+                    .onClick(() => this.resolveHandoffTrial('keep_candidate'))
+                  Button('撤回至稳定版')
+                    .height(34)
+                    .fontSize(12)
+                    .fontColor('#FFFFFF')
+                    .backgroundColor(this.palette().danger)
+                    .borderRadius(8)
+                    .onClick(() => this.resolveHandoffTrial('rollback_candidate'))
+                }
+              }
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+            .padding(12)
+            .backgroundColor(this.palette().surface)
+            .border({ width: 1, color: this.palette().accent })
+            .borderRadius(12)
+          }
+
           // Test exit codes card
           Column({ space: 8 }) {
             Text('真实测试结果与设备侧证据')

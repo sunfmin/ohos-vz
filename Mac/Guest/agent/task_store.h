@@ -268,6 +268,96 @@ struct ExecutionEvidence {
     }
 };
 
+struct SelectionHandoffRecord {
+    std::string turn_id;
+    std::string draft_id;
+    std::string instruction;
+    std::string control_id;
+    std::string control_label;
+    std::string source_file;
+    int source_line = 0;
+    std::string orientation;
+    int viewport_w = 0;
+    int viewport_h = 0;
+    int sel_x = 0;
+    int sel_y = 0;
+    int sel_w = 0;
+    int sel_h = 0;
+    std::string base_release;
+    std::string base_stable;
+    std::string candidate_release;
+    std::string kept_release;
+    std::string trial_status;  // running|building_candidate|candidate_ready|kept|rolled_back|failed|stale_version|disconnected|cancelled|interrupted
+    std::string snapshot_dir;
+    std::string turn_diff;
+    std::string build_output;
+    std::string error_message;
+    int test_exit_code = -1;
+    int64_t updated_at = 0;
+
+    bool active() const { return !turn_id.empty() && !trial_status.empty(); }
+
+    Json to_json() const {
+        Json j = Json::object();
+        j["turn_id"] = turn_id;
+        j["draft_id"] = draft_id;
+        j["instruction"] = Redactor::redact(instruction);
+        j["control_id"] = control_id;
+        j["control_label"] = control_label;
+        j["source_file"] = source_file;
+        j["source_line"] = source_line;
+        j["orientation"] = orientation;
+        j["viewport_w"] = viewport_w;
+        j["viewport_h"] = viewport_h;
+        j["sel_x"] = sel_x;
+        j["sel_y"] = sel_y;
+        j["sel_w"] = sel_w;
+        j["sel_h"] = sel_h;
+        j["base_release"] = base_release;
+        j["base_stable"] = base_stable;
+        j["candidate_release"] = candidate_release;
+        j["kept_release"] = kept_release;
+        j["trial_status"] = trial_status;
+        j["snapshot_dir"] = snapshot_dir;
+        j["turn_diff"] = Redactor::redact(turn_diff);
+        j["build_output"] = Redactor::redact(build_output);
+        j["error_message"] = Redactor::redact(error_message);
+        j["test_exit_code"] = test_exit_code;
+        j["updated_at"] = updated_at;
+        return j;
+    }
+
+    static SelectionHandoffRecord from_json(const Json& j) {
+        SelectionHandoffRecord r;
+        r.turn_id = j.get_string("turn_id");
+        r.draft_id = j.get_string("draft_id");
+        r.instruction = j.get_string("instruction");
+        r.control_id = j.get_string("control_id");
+        r.control_label = j.get_string("control_label");
+        r.source_file = j.get_string("source_file");
+        r.source_line = static_cast<int>(j.get_int("source_line", 0));
+        r.orientation = j.get_string("orientation");
+        r.viewport_w = static_cast<int>(j.get_int("viewport_w", 0));
+        r.viewport_h = static_cast<int>(j.get_int("viewport_h", 0));
+        r.sel_x = static_cast<int>(j.get_int("sel_x", 0));
+        r.sel_y = static_cast<int>(j.get_int("sel_y", 0));
+        r.sel_w = static_cast<int>(j.get_int("sel_w", 0));
+        r.sel_h = static_cast<int>(j.get_int("sel_h", 0));
+        r.base_release = j.get_string("base_release");
+        r.base_stable = j.get_string("base_stable");
+        r.candidate_release = j.get_string("candidate_release");
+        r.kept_release = j.get_string("kept_release");
+        r.trial_status = j.get_string("trial_status");
+        r.snapshot_dir = j.get_string("snapshot_dir");
+        r.turn_diff = j.get_string("turn_diff");
+        r.build_output = j.get_string("build_output");
+        r.error_message = j.get_string("error_message");
+        r.test_exit_code = static_cast<int>(j.get_int("test_exit_code", -1));
+        r.updated_at = j.get_int("updated_at", 0);
+        return r;
+    }
+};
+
 struct TaskState {
     std::string task_id;
     std::string title;
@@ -285,6 +375,8 @@ struct TaskState {
     int64_t updated_at = 0;
     PolicyConfig policy;
     ExecutionEvidence evidence;
+    SelectionHandoffRecord active_handoff;
+    std::vector<SelectionHandoffRecord> handoff_history;
     std::vector<StepRecord> steps;
     std::vector<ChatMessage> messages;
     std::vector<PendingConfirmation> pending_confirmations;
@@ -489,6 +581,14 @@ struct TaskState {
                             " 步，待确认 " + std::to_string(count_pending_confirmations()) +
                             " 项；未自动重放任何有副作用的步骤。");
         }
+        if (active_handoff.trial_status == "running" ||
+            active_handoff.trial_status == "building_candidate") {
+            active_handoff.trial_status = "interrupted";
+            if (active_handoff.error_message.empty()) {
+                active_handoff.error_message = "试用流程在执行期间中断，稳定版未被替换，恢复后不会重放修改。";
+            }
+            active_handoff.updated_at = epoch_ms();
+        }
     }
 
     Json to_json() const {
@@ -511,6 +611,11 @@ struct TaskState {
         j["pending_confirmations_count"] = count_pending_confirmations();
         j["policy"] = policy.to_json();
         j["evidence"] = evidence.to_json();
+        j["active_handoff"] = active_handoff.to_json();
+
+        Json hh_arr = Json::array();
+        for (const auto& h : handoff_history) hh_arr.push_back(h.to_json());
+        j["handoff_history"] = std::move(hh_arr);
 
         Json steps_arr = Json::array();
         for (const auto& s : steps) steps_arr.push_back(s.to_json());
@@ -553,6 +658,14 @@ struct TaskState {
         out.updated_at = j.get_int("updated_at", 0);
         if (const Json* p = j.get("policy")) PolicyConfig::from_json(*p, out.policy);
         if (const Json* e = j.get("evidence")) out.evidence = ExecutionEvidence::from_json(*e);
+        if (const Json* h = j.get("active_handoff")) {
+            if (h->is_object()) out.active_handoff = SelectionHandoffRecord::from_json(*h);
+        }
+        if (const Json* arr = j.get("handoff_history")) {
+            for (const auto& item : arr->as_array()) {
+                out.handoff_history.push_back(SelectionHandoffRecord::from_json(item));
+            }
+        }
         if (const Json* arr = j.get("steps")) {
             for (const auto& item : arr->as_array()) out.steps.push_back(StepRecord::from_json(item));
         }
@@ -592,6 +705,10 @@ public:
 
     std::string audit_path(const std::string& task_id) const {
         return task_dir(task_id) + "/audit.jsonl";
+    }
+
+    std::string snapshot_dir(const std::string& task_id, const std::string& turn_id) const {
+        return task_dir(task_id) + "/snapshots/" + turn_id;
     }
 
     bool save(const TaskState& state) const {
