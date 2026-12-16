@@ -19,3 +19,29 @@ tests = "swift test list --package-path Packages/OpenHarmonyKit"
 # Listing builds the package: 37 s measured cold for an app made with every
 # capability, at load 10; the bound leaves room for a loaded host.
 tests_limit = 300
+
+[[standin]]
+name = "codex"
+run = ["Tests/standins/codex-standin"]
+real = ["codex"]
+needs = "codex-cli 0.177.4 on PATH"
+version = ["codex", "--version"]
+compare = ["exit", "stdout", "stderr"]
+fault_env = "CODEX_STANDIN_FAULT"
+faults = ["no_auth"]
+
+[[standin.case]]
+name = "version"
+args = ["--version"]
+
+[[standin.case]]
+name = "login-status-no-auth"
+fault = "no_auth"
+args = ["login", "status"]
+env = { CODEX_HOME = "." }
+
+[[standin.case]]
+name = "exec-no-auth"
+fault = "no_auth"
+args = ["exec", "--json", "--skip-git-repo-check", "ping"]
+env = { CODEX_HOME = "." }

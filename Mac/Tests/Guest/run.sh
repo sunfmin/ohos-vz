@@ -20,10 +20,25 @@ clang -std=c11 -Wall -Wextra -Werror -O2 "$here/devspace_test.c" -o "$out/devspa
 clang -std=c11 -Wall -Wextra -Werror -O2 "$here/app_release_test.c" -o "$out/app_release_test"
 "$out/app_release_test"
 
+clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/agent_test.cpp" -o "$out/agent_test"
+"$out/agent_test" "$mac/Tests/standins/codex-standin"
+
+clang++ -std=c++17 -Wall -Wextra -Werror -O2 "$mac/Guest/agent/ohdev-guard.cpp" -o "$out/ohdev-guard"
+"$out/ohdev-guard" --check "zig build test" >/dev/null
+if "$out/ohdev-guard" --check "git push origin main" >/dev/null 2>&1; then
+	echo "ohdev-guard failed to block git push" >&2
+	exit 1
+fi
+if "$out/ohdev-guard" --check "cat /run/codex-home/auth.json" >/dev/null 2>&1; then
+	echo "ohdev-guard failed to block auth.json read" >&2
+	exit 1
+fi
+
 # Check syntax of guest POSIX shell scripts without executing them.
 for script in \
 	"$mac/Guest/build.sh" \
 	"$mac/Guest/check-pointer.sh" \
+	"$mac/Guest/agent/ohagent-ctl" \
 	"$mac/Guest/devspace/ohdev" \
 	"$mac/Guest/devspace/ohapp" \
 	"$mac/Guest/ghostty/enter" \
@@ -36,7 +51,7 @@ for script in \
 done
 
 # Check syntax of guest Python preparation scripts without writing __pycache__ into the tree.
-python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" "$mac/Guest/devspace/prepare.py" <<'PY'
+python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" "$mac/Guest/devspace/prepare.py" "$mac/Guest/agent/prepare.py" "$mac/Tests/standins/codex-standin" <<'PY'
 import os
 import py_compile
 import sys
@@ -91,6 +106,24 @@ with tempfile.TemporaryDirectory() as tmp:
     mod.write_install_script(inst)
     subprocess.run(["sh", "-n", str(inst)], check=True)
 print("guest devspace packaging checks passed")
+PY
+python3 -B - "$mac/Guest/agent" <<'PY'
+import importlib.util
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+agent_dir = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("agent_prepare", agent_dir / "prepare.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+with tempfile.TemporaryDirectory() as tmp:
+    inst = Path(tmp) / "install.sh"
+    mod.write_install_script(inst)
+    subprocess.run(["sh", "-n", str(inst)], check=True)
+print("guest agent packaging checks passed")
 PY
 if command -v zig >/dev/null 2>&1; then
 	(cd "$mac/Guest/devspace/focus-timer" && zig build test --cache-dir "$out/focus-zig-cache")

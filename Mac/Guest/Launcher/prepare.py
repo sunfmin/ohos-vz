@@ -30,6 +30,7 @@ apps = [
     ('Ghostty', 'com.sunfmin.ghostty', 'EntryAbility', 'term'),
 ]
 optional = [
+    ('项目对话', 'com.sunfmin.agent', 'EntryAbility', 'agent'),
     ('待办事项', 'com.huawei.todolist', 'EntryAbility', 'ic_icon'),
     ('健康生活', 'com.huawei.healthylife', 'EntryAbility', 'layered_image'),
     ('时钟', 'com.ohos.clock', 'com.ohos.clock.phone', 'app_icon'),

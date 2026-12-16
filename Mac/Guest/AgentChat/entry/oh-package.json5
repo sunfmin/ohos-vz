@@ -1,0 +1,1 @@
+{"name":"entry","version":"1.0.0","description":"OpenHarmony Codex Project Chat","dependencies":{"libagentclient.so":"file:./src/main/cpp/types/libagentclient"}}

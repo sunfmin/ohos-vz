@@ -78,11 +78,12 @@ static void write_text_file(const char *path, const char *content, mode_t mode) 
     close(fd);
 }
 
-static void copy_file_if_present(const char *src, const char *dst, mode_t mode) {
-    int in_fd = open(src, O_RDONLY | O_CLOEXEC);
+static void copy_file_if_present_sized(const char *src, const char *dst, mode_t mode,
+                                       off_t max_size, uid_t uid, gid_t gid, bool set_owner) {
+    int in_fd = open(src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (in_fd < 0) return;
     struct stat st;
-    if (fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 65536) {
+    if (fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > max_size) {
         close(in_fd);
         return;
     }
@@ -115,7 +116,15 @@ static void copy_file_if_present(const char *src, const char *dst, mode_t mode) 
         close(out_fd);
         die_errno(dst);
     }
+    if (set_owner && fchown(out_fd, uid, gid) != 0) {
+        close(out_fd);
+        die_errno(dst);
+    }
     close(out_fd);
+}
+
+static void copy_file_if_present(const char *src, const char *dst, mode_t mode) {
+    copy_file_if_present_sized(src, dst, mode, 65536, 0, 0, false);
 }
 
 static void bind_mount(const char *src, const char *dst, bool readonly) {
@@ -132,10 +141,12 @@ static void bind_device(const char *src, const char *dst) {
     if (mount(src, dst, NULL, MS_BIND, NULL) != 0) die_errno(dst);
 }
 
-static void close_extra_fds(void) {
+static void close_extra_fds(int keep_fd) {
     DIR *dir = opendir("/proc/self/fd");
     if (!dir) {
-        for (int fd = 3; fd < 1024; ++fd) close(fd);
+        for (int fd = 3; fd < 1024; ++fd) {
+            if (fd != keep_fd) close(fd);
+        }
         return;
     }
     int dir_fd = dirfd(dir);
@@ -145,7 +156,7 @@ static void close_extra_fds(void) {
         uint32_t fd_u32 = 0;
         if (!ohdev_parse_u32(ent->d_name, &fd_u32)) continue;
         int fd = (int)fd_u32;
-        if (fd >= 3 && fd != dir_fd) close(fd);
+        if (fd >= 3 && fd != dir_fd && fd != keep_fd) close(fd);
     }
     closedir(dir);
 }
@@ -178,6 +189,23 @@ static void trim_whitespace(char *s) {
     }
 }
 
+static bool valid_proxy_url(const char *s) {
+    if (!s || !s[0]) return false;
+    size_t len = strlen(s);
+    if (len < 10 || len > 128) return false;
+    if (strncmp(s, "http://", 7) != 0 && strncmp(s, "https://", 8) != 0 &&
+        strncmp(s, "socks5://", 9) != 0) {
+        return false;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (!(isalnum(c) || c == ':' || c == '/' || c == '.' || c == '-' || c == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void verify_project_dir(const char *path, uid_t uid, gid_t gid) {
     struct stat st;
     if (lstat(path, &st) != 0) die_errno(path);
@@ -186,14 +214,22 @@ static void verify_project_dir(const char *path, uid_t uid, gid_t gid) {
     if ((st.st_mode & 07777) != 0700) die_msg("project directory must have mode 0700");
 }
 
-static void resolve_exec_path(const char *cmd, char *out, size_t out_sz) {
+static void resolve_exec_path(const char *cmd, bool agent_guard, char *out, size_t out_sz) {
     if (strchr(cmd, '/')) {
         int n = snprintf(out, out_sz, "%s", cmd);
         if (n < 0 || (size_t)n >= out_sz) die_msg("command path too long");
         return;
     }
-    static const char *const dirs[] = {"/opt/dev/bin", "/opt/zig", "/usr/bin", "/bin"};
-    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+    static const char *const agent_dirs[] = {
+        "/opt/agent/bin", "/opt/codex/bin", "/opt/dev/bin", "/opt/zig", "/usr/bin", "/bin"
+    };
+    static const char *const std_dirs[] = {
+        "/opt/dev/bin", "/opt/zig", "/opt/codex/bin", "/usr/bin", "/bin"
+    };
+    const char *const *dirs = agent_guard ? agent_dirs : std_dirs;
+    size_t count = agent_guard ? (sizeof(agent_dirs) / sizeof(agent_dirs[0]))
+                               : (sizeof(std_dirs) / sizeof(std_dirs[0]));
+    for (size_t i = 0; i < count; ++i) {
         int n = snprintf(out, out_sz, "%s/%s", dirs[i], cmd);
         if (n > 0 && (size_t)n < out_sz && access(out, X_OK) == 0) return;
     }
@@ -216,13 +252,20 @@ static void drop_privileges(uid_t uid, gid_t gid) {
 
 static void usage(void) {
     fprintf(stderr,
-            "Usage: ohdev-enter [--host-root DIR] [--project NAME] [--shell | -- CMD [ARGS...]]\n");
+            "Usage: ohdev-enter [--host-root DIR] [--project NAME] [--policy FILE]\n"
+            "                   [--codex-auth DIR] [--task-id ID] [--audit-fd N]\n"
+            "                   [--agent-guard] [--shell | -- CMD [ARGS...]]\n");
     _exit(2);
 }
 
 int main(int argc, char **argv) {
     const char *host_root = "/";
     const char *project_arg = NULL;
+    const char *policy_file = NULL;
+    const char *codex_auth_dir = NULL;
+    const char *task_id = NULL;
+    int audit_fd = -1;
+    bool agent_guard = false;
     bool interactive_shell = false;
     int cmd_index = -1;
 
@@ -233,6 +276,24 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--project") == 0) {
             if (++i >= argc) usage();
             project_arg = argv[i];
+        } else if (strcmp(argv[i], "--policy") == 0) {
+            if (++i >= argc) usage();
+            policy_file = argv[i];
+        } else if (strcmp(argv[i], "--codex-auth") == 0) {
+            if (++i >= argc) usage();
+            codex_auth_dir = argv[i];
+        } else if (strcmp(argv[i], "--task-id") == 0) {
+            if (++i >= argc) usage();
+            task_id = argv[i];
+        } else if (strcmp(argv[i], "--audit-fd") == 0) {
+            if (++i >= argc) usage();
+            uint32_t fd_val = 0;
+            if (!ohdev_parse_u32(argv[i], &fd_val) || fd_val < 3 || fd_val > 1023) {
+                die_msg("invalid audit-fd");
+            }
+            audit_fd = (int)fd_val;
+        } else if (strcmp(argv[i], "--agent-guard") == 0) {
+            agent_guard = true;
         } else if (strcmp(argv[i], "--shell") == 0) {
             interactive_shell = true;
         } else if (strcmp(argv[i], "--") == 0) {
@@ -242,6 +303,8 @@ int main(int argc, char **argv) {
             usage();
         }
     }
+
+    if (task_id && !ohdev_valid_project_name(task_id)) die_msg("invalid task-id");
 
     if (!interactive_shell && (cmd_index < 0 || cmd_index >= argc)) {
         interactive_shell = true;
@@ -311,8 +374,11 @@ int main(int argc, char **argv) {
     }
 
     char tools_dir[PATH_MAX], zig_dir[PATH_MAX], sources_dir[PATH_MAX], mnt_dir[PATH_MAX];
+    char codex_dir[PATH_MAX], agent_dir[PATH_MAX];
     join_path(tools_dir, sizeof(tools_dir), host_root, "/data/dev/runtime/tools/usr");
     join_path(zig_dir, sizeof(zig_dir), host_root, "/data/dev/runtime/zig");
+    join_path(codex_dir, sizeof(codex_dir), host_root, "/data/dev/runtime/codex");
+    join_path(agent_dir, sizeof(agent_dir), host_root, "/data/dev/runtime/agent");
     join_path(sources_dir, sizeof(sources_dir), host_root, "/data/dev/sources");
     join_path(mnt_dir, sizeof(mnt_dir), host_root, "/data/dev/runtime/.mnt");
     if (!is_real_dir(tools_dir)) die_msg("dev tools runtime missing");
@@ -320,13 +386,65 @@ int main(int argc, char **argv) {
     if (!is_real_dir(mnt_dir)) die_msg("runtime mountpoint missing");
 
     const char *caller_term = getenv("TERM");
-    char env_storage[20][256];
-    char *envp[20];
-    if (ohdev_build_env(project, caller_term, env_storage, 20, envp) < 0) {
+    char env_storage[36][256];
+    char *envp[36];
+    int env_count = ohdev_build_env(project, caller_term, env_storage, 36, envp);
+    if (env_count < 0) {
         die_msg("failed to construct clean environment");
     }
+    if (agent_guard) {
+        for (int ei = 0; ei < env_count; ++ei) {
+            if (strncmp(envp[ei], "PATH=", 5) == 0) {
+                snprintf(env_storage[ei], 256,
+                         "PATH=/opt/agent/bin:/opt/codex/bin:/opt/dev/bin:/opt/zig:/usr/bin:/bin");
+            } else if (strncmp(envp[ei], "SHELL=", 6) == 0) {
+                snprintf(env_storage[ei], 256, "SHELL=/opt/agent/bin/ohdev-sh");
+            }
+        }
+        snprintf(env_storage[env_count], 256, "OHDEV_POLICY=/etc/ohdev/policy.json");
+        envp[env_count] = env_storage[env_count];
+        env_count++;
+        if (task_id) {
+            snprintf(env_storage[env_count], 256, "OHDEV_TASK_ID=%s", task_id);
+            envp[env_count] = env_storage[env_count];
+            env_count++;
+        }
+        if (audit_fd >= 3) {
+            snprintf(env_storage[env_count], 256, "OHDEV_AUDIT_FD=%d", audit_fd);
+            envp[env_count] = env_storage[env_count];
+            env_count++;
+        }
+    }
+    if (codex_auth_dir) {
+        snprintf(env_storage[env_count], 256, "CODEX_HOME=/run/codex-home");
+        envp[env_count] = env_storage[env_count];
+        env_count++;
+        char proxy_path[PATH_MAX];
+        char proxy_buf[160];
+        snprintf(proxy_path, sizeof(proxy_path), "%s/proxy", codex_auth_dir);
+        if (read_small_file(proxy_path, proxy_buf, sizeof(proxy_buf))) {
+            trim_whitespace(proxy_buf);
+            if (valid_proxy_url(proxy_buf) && env_count + 8 < 36) {
+                static const char *const kProxyKeys[] = {
+                    "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"
+                };
+                for (size_t pk = 0; pk < sizeof(kProxyKeys) / sizeof(kProxyKeys[0]); ++pk) {
+                    snprintf(env_storage[env_count], 256, "%s=%s", kProxyKeys[pk], proxy_buf);
+                    envp[env_count] = env_storage[env_count];
+                    env_count++;
+                }
+                snprintf(env_storage[env_count], 256, "NO_PROXY=127.0.0.1,localhost");
+                envp[env_count] = env_storage[env_count];
+                env_count++;
+                snprintf(env_storage[env_count], 256, "no_proxy=127.0.0.1,localhost");
+                envp[env_count] = env_storage[env_count];
+                env_count++;
+            }
+        }
+    }
+    envp[env_count] = NULL;
 
-    close_extra_fds();
+    close_extra_fds(audit_fd);
 
     // Non-interactive commands isolate PID namespace as well. Interactive TTY
     // sessions keep the controlling PTY's session/pgid intact while mounting a
@@ -374,8 +492,8 @@ int main(int argc, char **argv) {
 
     char dst[PATH_MAX], src[PATH_MAX];
     const char *skeleton[] = {
-        "bin", "lib", "usr", "opt", "opt/dev", "opt/zig",
-        "etc", "dev", "proc", "tmp", "home", "home/dev", "workspace"
+        "bin", "lib", "usr", "opt", "opt/dev", "opt/zig", "opt/codex", "opt/agent",
+        "etc", "dev", "proc", "run", "tmp", "home", "home/dev", "workspace"
     };
     for (size_t i = 0; i < sizeof(skeleton) / sizeof(skeleton[0]); ++i) {
         snprintf(dst, sizeof(dst), "%s/%s", mnt_dir, skeleton[i]);
@@ -393,6 +511,14 @@ int main(int argc, char **argv) {
     bind_mount(tools_dir, dst, true);
     snprintf(dst, sizeof(dst), "%s/opt/zig", mnt_dir);
     bind_mount(zig_dir, dst, true);
+    if (is_real_dir(codex_dir)) {
+        snprintf(dst, sizeof(dst), "%s/opt/codex", mnt_dir);
+        bind_mount(codex_dir, dst, true);
+    }
+    if (is_real_dir(agent_dir)) {
+        snprintf(dst, sizeof(dst), "%s/opt/agent", mnt_dir);
+        bind_mount(agent_dir, dst, true);
+    }
 
     if (is_real_dir(sources_dir)) {
         snprintf(dst, sizeof(dst), "%s/sources", mnt_dir);
@@ -445,9 +571,39 @@ int main(int argc, char **argv) {
         bind_mount(src, dst, true);
     }
 
+    if (policy_file && is_real_file(policy_file)) {
+        snprintf(dst, sizeof(dst), "%s/etc/ohdev", mnt_dir);
+        mkdir_checked(dst, 0755);
+        snprintf(dst, sizeof(dst), "%s/etc/ohdev/policy.json", mnt_dir);
+        copy_file_if_present_sized(policy_file, dst, 0644, 65536, 0, 0, false);
+    }
+
     snprintf(dst, sizeof(dst), "%s/etc", mnt_dir);
     if (mount(NULL, dst, NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) != 0) {
         die_errno("remount etc ro");
+    }
+
+    // Ephemeral /run/codex-home for authorized Codex sessions (never inside /workspace).
+    // Persist only thread sessions under /home/dev/.codex-sessions so resume works across turns.
+    if (codex_auth_dir && is_real_dir(codex_auth_dir)) {
+        snprintf(dst, sizeof(dst), "%s/run", mnt_dir);
+        if (mount("tmpfs", dst, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=32m,mode=0755") != 0) {
+            die_errno("mount run tmpfs");
+        }
+        snprintf(dst, sizeof(dst), "%s/run/codex-home", mnt_dir);
+        mkdir_checked(dst, 0700);
+        if (chown(dst, (uid_t)meta.uid, (gid_t)meta.gid) != 0) die_errno("chown codex-home");
+        snprintf(src, sizeof(src), "%s/auth.json", codex_auth_dir);
+        snprintf(dst, sizeof(dst), "%s/run/codex-home/auth.json", mnt_dir);
+        copy_file_if_present_sized(src, dst, 0400, 262144, (uid_t)meta.uid, (gid_t)meta.gid, true);
+        snprintf(src, sizeof(src), "%s/config.toml", codex_auth_dir);
+        snprintf(dst, sizeof(dst), "%s/run/codex-home/config.toml", mnt_dir);
+        copy_file_if_present_sized(src, dst, 0400, 65536, (uid_t)meta.uid, (gid_t)meta.gid, true);
+        snprintf(src, sizeof(src), "%s/.codex-sessions", proj_home);
+        mkdir_checked(src, 0700);
+        if (chown(src, (uid_t)meta.uid, (gid_t)meta.gid) != 0) die_errno("chown codex-sessions");
+        snprintf(dst, sizeof(dst), "%s/run/codex-home/sessions", mnt_dir);
+        if (symlink("/home/dev/.codex-sessions", dst) != 0) die_errno("symlink codex sessions");
     }
 
     // Private /dev with allowlisted safe devices only (no hvc*, uinput, ohvz*, block/*).
@@ -538,7 +694,7 @@ int main(int argc, char **argv) {
         die_errno("exec shell");
     } else {
         char resolved[PATH_MAX];
-        resolve_exec_path(argv[cmd_index], resolved, sizeof(resolved));
+        resolve_exec_path(argv[cmd_index], agent_guard, resolved, sizeof(resolved));
         execve(resolved, &argv[cmd_index], envp);
         die_errno(resolved);
     }

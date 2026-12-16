@@ -38,6 +38,18 @@
           "state": "kept"
         }
       ]
+    },
+    {
+      "name": "Fix a project with Codex on OpenHarmony",
+      "description": "A developer opens the Chinese touch chat app bound to a non-privileged project copy, sends a repair request to Codex, and inspects real test exit codes and git diff",
+      "steps": [
+        {
+          "name": "Review completed Codex fix and test evidence",
+          "description": "The chat shows the bound project, branch, authorization boundary, Codex response, before-and-after test exit codes, and real git diff",
+          "screen": "agent-chat",
+          "state": "completed"
+        }
+      ]
     }
   ]
 }

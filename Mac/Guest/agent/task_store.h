@@ -1,0 +1,640 @@
+#ifndef OHAGENT_TASK_STORE_H
+#define OHAGENT_TASK_STORE_H
+
+#include "agent_policy.h"
+#include "json.h"
+#include "redactor.h"
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+namespace ohagent {
+
+inline int64_t epoch_ms() {
+    auto now = std::chrono::system_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+}
+
+inline std::string fnv1a_hex(const std::string& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(buf);
+}
+
+inline bool ensure_dir_recursive(const std::string& path, mode_t mode = 0755) {
+    if (path.empty()) return false;
+    std::string cur;
+    size_t i = 0;
+    if (path[0] == '/') {
+        cur = "/";
+        i = 1;
+    }
+    while (i <= path.size()) {
+        size_t slash = path.find('/', i);
+        std::string part = (slash == std::string::npos) ? path.substr(i) : path.substr(i, slash - i);
+        if (!part.empty()) {
+            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+            cur += part;
+            if (::mkdir(cur.c_str(), mode) != 0 && errno != EEXIST) return false;
+        }
+        if (slash == std::string::npos) break;
+        i = slash + 1;
+    }
+    return true;
+}
+
+inline bool atomic_write_file(const std::string& path, const std::string& content, mode_t mode = 0644) {
+    std::string tmp = path + ".tmp." + std::to_string(::getpid());
+    int fd = ::open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, mode);
+    if (fd < 0) return false;
+    const char* p = content.data();
+    size_t left = content.size();
+    while (left > 0) {
+        ssize_t n = ::write(fd, p, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            ::close(fd);
+            ::unlink(tmp.c_str());
+            return false;
+        }
+        p += n;
+        left -= static_cast<size_t>(n);
+    }
+    ::fsync(fd);
+    ::fchmod(fd, mode);
+    ::close(fd);
+    if (::rename(tmp.c_str(), path.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+struct StepRecord {
+    std::string step_id;
+    std::string idempotency_key;
+    std::string kind;    // baseline_test | model_turn | command | file_change | verify_test | confirm_action
+    std::string title;
+    std::string command;
+    std::string status;  // pending | running | completed | failed | cancelled | interrupted | pending_confirmation
+    int exit_code = -1;
+    std::string output;
+    std::string raw_error;
+    int64_t elapsed_ms = 0;
+    bool side_effect = false;
+    int execution_count = 0;
+    int64_t updated_at = 0;
+
+    Json to_json() const {
+        Json j = Json::object();
+        j["step_id"] = step_id;
+        j["idempotency_key"] = idempotency_key;
+        j["kind"] = kind;
+        j["title"] = Redactor::redact(title);
+        j["command"] = Redactor::redact(command);
+        j["status"] = status;
+        j["exit_code"] = exit_code;
+        j["output"] = Redactor::redact(output);
+        j["raw_error"] = Redactor::redact(raw_error);
+        j["elapsed_ms"] = elapsed_ms;
+        j["side_effect"] = side_effect;
+        j["execution_count"] = execution_count;
+        j["updated_at"] = updated_at;
+        return j;
+    }
+
+    static StepRecord from_json(const Json& j) {
+        StepRecord s;
+        s.step_id = j.get_string("step_id");
+        s.idempotency_key = j.get_string("idempotency_key");
+        s.kind = j.get_string("kind");
+        s.title = j.get_string("title");
+        s.command = j.get_string("command");
+        s.status = j.get_string("status", "pending");
+        s.exit_code = static_cast<int>(j.get_int("exit_code", -1));
+        s.output = j.get_string("output");
+        s.raw_error = j.get_string("raw_error");
+        s.elapsed_ms = j.get_int("elapsed_ms", 0);
+        s.side_effect = j.get_bool("side_effect", false);
+        s.execution_count = static_cast<int>(j.get_int("execution_count", 0));
+        s.updated_at = j.get_int("updated_at", 0);
+        return s;
+    }
+};
+
+struct PendingConfirmation {
+    std::string id;
+    std::string idempotency_key;
+    std::string category;
+    std::string category_zh;
+    std::string command;
+    std::string reason;
+    std::string status = "pending";  // pending | approved | rejected
+    int64_t created_at = 0;
+
+    Json to_json() const {
+        Json j = Json::object();
+        j["id"] = id;
+        j["idempotency_key"] = idempotency_key;
+        j["category"] = category;
+        j["category_zh"] = category_zh;
+        j["command"] = Redactor::redact(command);
+        j["reason"] = Redactor::redact(reason);
+        j["status"] = status;
+        j["created_at"] = created_at;
+        return j;
+    }
+
+    static PendingConfirmation from_json(const Json& j) {
+        PendingConfirmation c;
+        c.id = j.get_string("id");
+        c.idempotency_key = j.get_string("idempotency_key");
+        c.category = j.get_string("category");
+        c.category_zh = j.get_string("category_zh");
+        c.command = j.get_string("command");
+        c.reason = j.get_string("reason");
+        c.status = j.get_string("status", "pending");
+        c.created_at = j.get_int("created_at", 0);
+        return c;
+    }
+};
+
+struct ChatMessage {
+    int64_t seq = 0;
+    std::string role;    // user | assistant | progress | command | error | policy | compaction
+    std::string title;
+    std::string text;
+    std::string raw_error;
+    int exit_code = -1;
+    int64_t timestamp_ms = 0;
+
+    Json to_json() const {
+        Json j = Json::object();
+        j["seq"] = seq;
+        j["role"] = role;
+        j["title"] = Redactor::redact(title);
+        j["text"] = Redactor::redact(text);
+        j["raw_error"] = Redactor::redact(raw_error);
+        j["exit_code"] = exit_code;
+        j["timestamp_ms"] = timestamp_ms;
+        return j;
+    }
+
+    static ChatMessage from_json(const Json& j) {
+        ChatMessage m;
+        m.seq = j.get_int("seq", 0);
+        m.role = j.get_string("role");
+        m.title = j.get_string("title");
+        m.text = j.get_string("text");
+        m.raw_error = j.get_string("raw_error");
+        m.exit_code = static_cast<int>(j.get_int("exit_code", -1));
+        m.timestamp_ms = j.get_int("timestamp_ms", 0);
+        return m;
+    }
+};
+
+struct ExecutionEvidence {
+    std::string test_command;
+    int baseline_exit_code = -1;
+    std::string baseline_output;
+    int final_exit_code = -1;
+    std::string final_output;
+    std::string git_diff;
+    std::string git_status;
+    int device_uid = -1;
+    std::string device_arch;
+    std::string workspace_path;
+    std::string engine_name = "codex";
+    std::string engine_version;
+    std::string codex_thread_id;
+    int commands_run = 0;
+    int64_t elapsed_ms = 0;
+
+    Json to_json() const {
+        Json j = Json::object();
+        j["test_command"] = Redactor::redact(test_command);
+        j["baseline_exit_code"] = baseline_exit_code;
+        j["baseline_output"] = Redactor::redact(baseline_output);
+        j["final_exit_code"] = final_exit_code;
+        j["final_output"] = Redactor::redact(final_output);
+        j["git_diff"] = Redactor::redact(git_diff);
+        j["git_status"] = Redactor::redact(git_status);
+        j["device_uid"] = device_uid;
+        j["device_arch"] = device_arch;
+        j["workspace_path"] = workspace_path;
+        j["engine_name"] = engine_name;
+        j["engine_version"] = engine_version;
+        j["codex_thread_id"] = codex_thread_id;
+        j["commands_run"] = commands_run;
+        j["elapsed_ms"] = elapsed_ms;
+        return j;
+    }
+
+    static ExecutionEvidence from_json(const Json& j) {
+        ExecutionEvidence e;
+        e.test_command = j.get_string("test_command");
+        e.baseline_exit_code = static_cast<int>(j.get_int("baseline_exit_code", -1));
+        e.baseline_output = j.get_string("baseline_output");
+        e.final_exit_code = static_cast<int>(j.get_int("final_exit_code", -1));
+        e.final_output = j.get_string("final_output");
+        e.git_diff = j.get_string("git_diff");
+        e.git_status = j.get_string("git_status");
+        e.device_uid = static_cast<int>(j.get_int("device_uid", -1));
+        e.device_arch = j.get_string("device_arch");
+        e.workspace_path = j.get_string("workspace_path");
+        e.engine_name = j.get_string("engine_name", "codex");
+        e.engine_version = j.get_string("engine_version");
+        e.codex_thread_id = j.get_string("codex_thread_id");
+        e.commands_run = static_cast<int>(j.get_int("commands_run", 0));
+        e.elapsed_ms = j.get_int("elapsed_ms", 0);
+        return e;
+    }
+};
+
+struct TaskState {
+    std::string task_id;
+    std::string title;
+    std::string project;
+    std::string repo_name;
+    std::string branch;
+    std::string base_commit;
+    std::string status = "idle";  // idle|running|waiting_confirm|completed|failed|cancelled|auth_required|disconnected
+    std::string last_error;
+    std::string last_prompt;
+    std::string compacted_summary;
+    int compaction_count = 0;
+    int64_t next_seq = 1;
+    int64_t created_at = 0;
+    int64_t updated_at = 0;
+    PolicyConfig policy;
+    ExecutionEvidence evidence;
+    std::vector<StepRecord> steps;
+    std::vector<ChatMessage> messages;
+    std::vector<PendingConfirmation> pending_confirmations;
+    std::vector<Json> audit_log;
+    std::set<std::string> completed_side_effect_keys;
+
+    bool has_completed_side_effect(const std::string& key) const {
+        return completed_side_effect_keys.count(key) > 0;
+    }
+
+    bool has_pending_confirmation(const std::string& key) const {
+        for (const auto& c : pending_confirmations) {
+            if (c.status == "pending" && c.idempotency_key == key) return true;
+        }
+        return false;
+    }
+
+    int count_completed_steps() const {
+        int n = 0;
+        for (const auto& s : steps) {
+            if (s.status == "completed") ++n;
+        }
+        return n;
+    }
+
+    int count_pending_confirmations() const {
+        int n = 0;
+        for (const auto& c : pending_confirmations) {
+            if (c.status == "pending") ++n;
+        }
+        return n;
+    }
+
+    // Reserve a side-effectful step idempotently. Returns pointer to existing or newly created step,
+    // and sets `already_done` true if it was already completed or is pending confirmation.
+    StepRecord* begin_step(const std::string& idempotency_key,
+                           const std::string& kind,
+                           const std::string& title_text,
+                           const std::string& command,
+                           bool side_effect,
+                           bool& skip_execution) {
+        skip_execution = false;
+        if (side_effect && has_completed_side_effect(idempotency_key)) {
+            skip_execution = true;
+            for (auto& s : steps) {
+                if (s.idempotency_key == idempotency_key) return &s;
+            }
+            return nullptr;
+        }
+        if (side_effect && has_pending_confirmation(idempotency_key)) {
+            skip_execution = true;
+            for (auto& s : steps) {
+                if (s.idempotency_key == idempotency_key) return &s;
+            }
+            return nullptr;
+        }
+        for (auto& s : steps) {
+            if (s.idempotency_key == idempotency_key) {
+                if (s.status == "completed" && side_effect) {
+                    skip_execution = true;
+                    return &s;
+                }
+                s.status = "running";
+                s.execution_count += 1;
+                s.updated_at = epoch_ms();
+                return &s;
+            }
+        }
+        StepRecord rec;
+        rec.step_id = "step-" + std::to_string(steps.size() + 1);
+        rec.idempotency_key = idempotency_key;
+        rec.kind = kind;
+        rec.title = title_text;
+        rec.command = command;
+        rec.status = "running";
+        rec.side_effect = side_effect;
+        rec.execution_count = 1;
+        rec.updated_at = epoch_ms();
+        steps.push_back(std::move(rec));
+        return &steps.back();
+    }
+
+    void complete_step(const std::string& idempotency_key, int exit_code,
+                       const std::string& output, int64_t elapsed_ms) {
+        for (auto& s : steps) {
+            if (s.idempotency_key == idempotency_key) {
+                s.status = "completed";
+                s.exit_code = exit_code;
+                s.output = Redactor::redact(output);
+                s.raw_error.clear();
+                s.elapsed_ms = elapsed_ms;
+                s.updated_at = epoch_ms();
+                if (s.side_effect) completed_side_effect_keys.insert(idempotency_key);
+                return;
+            }
+        }
+    }
+
+    void fail_step(const std::string& idempotency_key, const std::string& new_status,
+                   int exit_code, const std::string& raw_error, int64_t elapsed_ms) {
+        for (auto& s : steps) {
+            if (s.idempotency_key == idempotency_key) {
+                s.status = new_status;
+                s.exit_code = exit_code;
+                s.raw_error = Redactor::redact(raw_error);
+                s.elapsed_ms = elapsed_ms;
+                s.updated_at = epoch_ms();
+                return;
+            }
+        }
+    }
+
+    void add_message(const std::string& role, const std::string& msg_title,
+                     const std::string& text, const std::string& raw_err = "",
+                     int exit_code = -1) {
+        ChatMessage m;
+        m.seq = next_seq++;
+        m.role = role;
+        m.title = Redactor::redact(msg_title);
+        m.text = Redactor::redact(text);
+        m.raw_error = Redactor::redact(raw_err);
+        m.exit_code = exit_code;
+        m.timestamp_ms = epoch_ms();
+        messages.push_back(std::move(m));
+        updated_at = m.timestamp_ms;
+    }
+
+    void add_pending_confirmation(const std::string& category,
+                                  const std::string& category_zh,
+                                  const std::string& command,
+                                  const std::string& reason) {
+        std::string key = "confirm:" + fnv1a_hex(task_id + "|" + category + "|" + command);
+        if (has_pending_confirmation(key)) return;
+        PendingConfirmation pc;
+        pc.id = "cfm-" + std::to_string(pending_confirmations.size() + 1);
+        pc.idempotency_key = key;
+        pc.category = category;
+        pc.category_zh = category_zh;
+        pc.command = Redactor::redact(command);
+        pc.reason = Redactor::redact(reason);
+        pc.status = "pending";
+        pc.created_at = epoch_ms();
+        pending_confirmations.push_back(std::move(pc));
+        updated_at = epoch_ms();
+    }
+
+    // Compact verbose message stream while strictly preserving:
+    // 1. All completed_side_effect_keys & completed steps (never re-executed)
+    // 2. All pending_confirmations (never dropped or auto-executed)
+    // 3. Execution evidence & codex thread_id
+    void compact_context(size_t keep_recent = 4) {
+        if (messages.size() <= keep_recent) {
+            compaction_count += 1;
+            add_message("compaction", "上下文已压缩",
+                        "已保留 " + std::to_string(count_completed_steps()) +
+                            " 个已完成步骤与 " + std::to_string(count_pending_confirmations()) +
+                            " 项待确认操作，不重复执行已有副作用。");
+            return;
+        }
+        size_t cut = messages.size() - keep_recent;
+        std::ostringstream summary;
+        if (!compacted_summary.empty()) {
+            summary << compacted_summary << "\n";
+        }
+        summary << "压缩轮次 #" << (compaction_count + 1)
+                << "：归档 " << cut << " 条消息，已完成步骤=" << count_completed_steps()
+                << "，待确认=" << count_pending_confirmations();
+        if (evidence.baseline_exit_code >= 0 || evidence.final_exit_code >= 0) {
+            summary << "，测试退出码=" << evidence.baseline_exit_code
+                    << "->" << evidence.final_exit_code;
+        }
+        compacted_summary = Redactor::redact(summary.str());
+        std::vector<ChatMessage> tail(messages.begin() + static_cast<ptrdiff_t>(cut), messages.end());
+        messages = std::move(tail);
+        compaction_count += 1;
+        add_message("compaction", "上下文已压缩",
+                    "已归档 " + std::to_string(cut) + " 条历史流式消息；保留 " +
+                        std::to_string(count_completed_steps()) + " 个已完成步骤和 " +
+                        std::to_string(count_pending_confirmations()) +
+                        " 项待确认状态，不会重复执行有副作用的操作。");
+    }
+
+    // Recover cleanly after restart or disconnect: running steps become interrupted,
+    // completed steps and pending confirmations stay intact.
+    void recover_after_restart() {
+        bool had_running = false;
+        for (auto& s : steps) {
+            if (s.status == "running") {
+                s.status = "interrupted";
+                if (s.raw_error.empty()) s.raw_error = "进程重启或连接中断，已保留先前完成的步骤";
+                s.updated_at = epoch_ms();
+                had_running = true;
+            }
+        }
+        if (status == "running" || had_running) {
+            status = (count_pending_confirmations() > 0) ? "waiting_confirm" : "disconnected";
+            if (last_error.empty()) {
+                last_error = "会话在执行期间中断，已保留已完成步骤和待确认状态，可安全恢复。";
+            }
+            add_message("progress", "恢复现场",
+                        "重新加载任务：已完成 " + std::to_string(count_completed_steps()) +
+                            " 步，待确认 " + std::to_string(count_pending_confirmations()) +
+                            " 项；未自动重放任何有副作用的步骤。");
+        }
+    }
+
+    Json to_json() const {
+        Json j = Json::object();
+        j["task_id"] = task_id;
+        j["title"] = Redactor::redact(title);
+        j["project"] = project;
+        j["repo_name"] = repo_name;
+        j["branch"] = branch;
+        j["base_commit"] = base_commit;
+        j["status"] = status;
+        j["last_error"] = Redactor::redact(last_error);
+        j["last_prompt"] = Redactor::redact(last_prompt);
+        j["compacted_summary"] = Redactor::redact(compacted_summary);
+        j["compaction_count"] = compaction_count;
+        j["next_seq"] = next_seq;
+        j["created_at"] = created_at;
+        j["updated_at"] = updated_at;
+        j["completed_steps_count"] = count_completed_steps();
+        j["pending_confirmations_count"] = count_pending_confirmations();
+        j["policy"] = policy.to_json();
+        j["evidence"] = evidence.to_json();
+
+        Json steps_arr = Json::array();
+        for (const auto& s : steps) steps_arr.push_back(s.to_json());
+        j["steps"] = std::move(steps_arr);
+
+        Json msgs_arr = Json::array();
+        for (const auto& m : messages) msgs_arr.push_back(m.to_json());
+        j["messages"] = std::move(msgs_arr);
+
+        Json cfm_arr = Json::array();
+        for (const auto& c : pending_confirmations) cfm_arr.push_back(c.to_json());
+        j["pending_confirmations"] = std::move(cfm_arr);
+
+        Json aud_arr = Json::array();
+        for (const auto& a : audit_log) aud_arr.push_back(a);
+        j["audit_log"] = std::move(aud_arr);
+
+        Json keys_arr = Json::array();
+        for (const auto& k : completed_side_effect_keys) keys_arr.push_back(k);
+        j["completed_side_effect_keys"] = std::move(keys_arr);
+        return j;
+    }
+
+    static bool from_json(const Json& j, TaskState& out) {
+        if (!j.is_object()) return false;
+        out = TaskState{};
+        out.task_id = j.get_string("task_id");
+        out.title = j.get_string("title");
+        out.project = j.get_string("project");
+        out.repo_name = j.get_string("repo_name");
+        out.branch = j.get_string("branch", "main");
+        out.base_commit = j.get_string("base_commit");
+        out.status = j.get_string("status", "idle");
+        out.last_error = j.get_string("last_error");
+        out.last_prompt = j.get_string("last_prompt");
+        out.compacted_summary = j.get_string("compacted_summary");
+        out.compaction_count = static_cast<int>(j.get_int("compaction_count", 0));
+        out.next_seq = j.get_int("next_seq", 1);
+        out.created_at = j.get_int("created_at", 0);
+        out.updated_at = j.get_int("updated_at", 0);
+        if (const Json* p = j.get("policy")) PolicyConfig::from_json(*p, out.policy);
+        if (const Json* e = j.get("evidence")) out.evidence = ExecutionEvidence::from_json(*e);
+        if (const Json* arr = j.get("steps")) {
+            for (const auto& item : arr->as_array()) out.steps.push_back(StepRecord::from_json(item));
+        }
+        if (const Json* arr = j.get("messages")) {
+            for (const auto& item : arr->as_array()) out.messages.push_back(ChatMessage::from_json(item));
+        }
+        if (const Json* arr = j.get("pending_confirmations")) {
+            for (const auto& item : arr->as_array()) {
+                out.pending_confirmations.push_back(PendingConfirmation::from_json(item));
+            }
+        }
+        if (const Json* arr = j.get("audit_log")) {
+            for (const auto& item : arr->as_array()) out.audit_log.push_back(item);
+        }
+        if (const Json* arr = j.get("completed_side_effect_keys")) {
+            for (const auto& item : arr->as_array()) {
+                if (item.is_string()) out.completed_side_effect_keys.insert(item.as_string());
+            }
+        }
+        return !out.task_id.empty();
+    }
+};
+
+class TaskStore {
+public:
+    explicit TaskStore(std::string root_dir) : root_dir_(std::move(root_dir)) {
+        ensure_dir_recursive(root_dir_ + "/tasks", 0755);
+    }
+
+    std::string task_dir(const std::string& task_id) const {
+        return root_dir_ + "/tasks/" + task_id;
+    }
+
+    std::string policy_path(const std::string& task_id) const {
+        return task_dir(task_id) + "/policy.json";
+    }
+
+    std::string audit_path(const std::string& task_id) const {
+        return task_dir(task_id) + "/audit.jsonl";
+    }
+
+    bool save(const TaskState& state) const {
+        std::string dir = task_dir(state.task_id);
+        if (!ensure_dir_recursive(dir, 0755)) return false;
+        if (!atomic_write_file(dir + "/policy.json", state.policy.to_json().dump() + "\n", 0644)) {
+            return false;
+        }
+        return atomic_write_file(dir + "/state.json", state.to_json().dump() + "\n", 0644);
+    }
+
+    bool load(const std::string& task_id, TaskState& out) const {
+        std::ifstream in(task_dir(task_id) + "/state.json");
+        if (!in) return false;
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        Json j;
+        if (!Json::parse(ss.str(), j)) return false;
+        return TaskState::from_json(j, out);
+    }
+
+    std::vector<TaskState> load_all() const {
+        std::vector<TaskState> list;
+        std::string tasks_root = root_dir_ + "/tasks";
+        DIR* dir = ::opendir(tasks_root.c_str());
+        if (!dir) return list;
+        struct dirent* ent;
+        while ((ent = ::readdir(dir)) != nullptr) {
+            if (ent->d_name[0] == '.') continue;
+            TaskState st;
+            if (load(ent->d_name, st)) list.push_back(std::move(st));
+        }
+        ::closedir(dir);
+        std::sort(list.begin(), list.end(), [](const TaskState& a, const TaskState& b) {
+            return a.updated_at > b.updated_at;
+        });
+        return list;
+    }
+
+private:
+    std::string root_dir_;
+};
+
+}  // namespace ohagent
+
+#endif
