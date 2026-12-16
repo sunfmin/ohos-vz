@@ -39,6 +39,7 @@ targets:
         ENABLE_APP_SANDBOX: NO
         CODE_SIGN_ENTITLEMENTS: ../ohvz.entitlements
         INFOPLIST_KEY_CFBundleDisplayName: OpenHarmony
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: 仅在你开启麦克风并且鸿蒙应用请求录音时，将 Mac 当前的麦克风输入送入此虚拟机。
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
   OpenHarmonyMacRenderTests:

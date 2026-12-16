@@ -1,10 +1,12 @@
 import AppKit
+import AVFoundation
 import OpenHarmonyKit
 
 @main
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let machine = Machine()
+    private var microphoneOn = false
     private var window: NSWindow?
 
     static func main() {
@@ -51,6 +53,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return machine.shutdown()
     }
 
+    @objc private func toggleMicrophone(_ item: NSMenuItem) {
+        if microphoneOn {
+            machine.microphone.enable(false)
+            microphoneOn = false
+            item.state = .off
+            return
+        }
+        Task {
+            item.isEnabled = false
+            defer { item.isEnabled = true }
+            guard await AVCaptureDevice.requestAccess(for: .audio) else {
+                let alert = NSAlert()
+                alert.messageText = "麦克风未启用"
+                alert.informativeText = "请在 macOS「系统设置 → 隐私与安全性 → 麦克风」中允许此应用访问麦克风。"
+                if let window { await alert.beginSheetModal(for: window) }
+                return
+            }
+            microphoneOn = true
+            item.state = .on
+            machine.microphone.enable(true)
+        }
+    }
+
     private func menu(_ screen: DesktopController) -> NSMenu {
         let app = NSMenu(title: "OpenHarmony")
         app.addItem(withTitle: "退出 OpenHarmony", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -63,6 +88,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         edit.addItem(withTitle: "恢复终端字号", action: #selector(DesktopController.resetZoom), keyEquivalent: "0").target = screen
         let device = NSMenu(title: "设备")
         device.addItem(withTitle: "安装 HAP…", action: #selector(DesktopController.chooseHAP), keyEquivalent: "o").target = screen
+        if machine.hasAudio {
+            device.addItem(withTitle: "启用麦克风", action: #selector(toggleMicrophone(_:)), keyEquivalent: "").target = self
+        }
         device.addItem(.separator())
         device.addItem(withTitle: "返回", action: #selector(DesktopController.back), keyEquivalent: "[").target = screen
         device.addItem(withTitle: "桌面", action: #selector(DesktopController.home), keyEquivalent: "1").target = screen

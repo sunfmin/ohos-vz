@@ -7,6 +7,10 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
     private let input = Pipe()
     private let output = Pipe()
     let terminal = TerminalPort()
+    private let speaker = SpeakerPort()
+    let microphone = MicrophonePort()
+    private let audioImage = Machine.folder.appending(path: "vendor-audio.img")
+    private(set) lazy var hasAudio = FileManager.default.fileExists(atPath: audioImage.path)
     private(set) var vm: VZVirtualMachine?
     private var startup: Task<Void, Never>?
     private var stopping = false
@@ -39,7 +43,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
         c.cpuCount = 4
         c.memorySize = 4 * 1024 * 1024 * 1024
         c.storageDevices = try ["updater", "system", "vendor", "userdata"].map { name in
-            let image = Self.folder.appending(path: name + ".img")
+            let image = name == "vendor" && hasAudio ? audioImage : Self.folder.appending(path: name + ".img")
             let disk = try VZDiskImageStorageDeviceAttachment(
                 url: image, readOnly: name == "system" || name == "vendor")
             return VZVirtioBlockDeviceConfiguration(attachment: disk)
@@ -49,6 +53,10 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
             fileHandleForReading: input.fileHandleForReading,
             fileHandleForWriting: output.fileHandleForWriting)
         c.serialPorts = [serial, terminal.configure()]
+        if hasAudio {
+            c.serialPorts.append(speaker.configure())
+            c.serialPorts.append(try microphone.configure())
+        }
         let net = VZVirtioNetworkDeviceConfiguration()
         net.attachment = VZNATNetworkDeviceAttachment()
         c.networkDevices = [net]
@@ -170,6 +178,9 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
                 self.installer = HAPInstaller(tool: tool, address: target, session: self.session)
                 NSLog("OpenHarmony HDC %@", target)
                 self.write(Desktop.quietConsole)
+                if self.hasAudio {
+                    self.write("chmod 600 /dev/hvc2 /dev/hvc3 && chown audio_host /dev/hvc2 /dev/hvc3")
+                }
                 self.write("exec 3<>/dev/ohvz-input")
                 self.ready = true
                 self.write(Desktop.configureTerminal)
@@ -239,6 +250,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
     func shutdown() -> NSApplication.TerminateReply {
         guard vm?.state == .running else { return .terminateNow }
         stopping = true
+        microphone.enable(false)
         installer = nil
         startup?.cancel()
         write("sync; poweroff -f")
@@ -258,6 +270,8 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
         Task { @MainActor in self.stopped(error.localizedDescription) }
     }
     private func stopped(_ message: String) {
+        speaker.stop()
+        microphone.enable(false)
         installer = nil
         startup?.cancel()
         if stopping {
