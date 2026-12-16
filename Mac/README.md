@@ -71,6 +71,20 @@ Copy hdc and libusb_shared.dylib from the same SDK toolchains directory there to
 Never share writable images with a running VM. The desktop writes directly to its
 own updater and userdata images.
 
+## Installing an app
+
+After boot, drop one trusted local entry `.hap` onto the window or choose
+设备 → 安装 HAP… (⌘O). The guest package manager checks the package. Dropping
+the same bundle again requests an update. The installer refuses to replace
+preinstalled apps, Home or Ghostty. It requests no extra permissions.
+
+Use the current adaptive Home on this development image (user 100). The Mac
+publishes one tile per bundle in Home's private storage and brings Home forward
+after a successful install with a visible main ability. Standard PNG icons
+under `resources/base/media` are supported. Other apps show an initial.
+Packages installed or removed outside the window do not sync automatically.
+The Mac does not rebuild Home or need DevEco Studio for each drop.
+
 ## Adaptive home
 
 After installing Ghostty, prepare the launcher from Mac against the same
@@ -78,7 +92,8 @@ guest. The build reads its installed HAPs and wallpaper into the ignored
 .build directory. The catalog in Guest/Launcher/prepare.py targets this
 Oniro image. It also includes Huawei's [ToDoList](https://gitcode.com/HarmonyOS_Codelabs/ToDoList)
 and [HealthyLife](https://gitcode.com/HarmonyOS_Codelabs/HealthyLife) samples when
-installed. Rebuild after adding or removing either HAP.
+installed, plus Clock on images that provision it. Rebuild to change these
+built-in entries. Ordinary drops use the runtime tiles above.
 Use the same DevEco Studio SDK and Hvigor as the terminal.
 
 ```sh
@@ -89,9 +104,13 @@ uv run --offline --no-project python Guest/Launcher/prepare.py "$target"
 ```
 
 Check Home at 720×720, 792×1550 and 3240×1994 with density 2.
-Verify that all 14 base targets and any installed samples are reachable, then
+Verify that all 14 base targets and any optional entries are reachable, then
 open Calculator, go Home and open Ghostty. Without the launcher installed,
 the guest helper falls back to the system Home key.
+
+On a test guest, drop a new entry HAP with Home already visible. Launch
+its tile, update with the same file, then reboot and verify exactly one
+working tile remains. Check a malformed file leaves Home unchanged.
 
 ## Live Ghostty
 

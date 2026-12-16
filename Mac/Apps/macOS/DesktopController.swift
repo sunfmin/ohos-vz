@@ -1,6 +1,33 @@
 import AppKit
 import OpenHarmonyKit
+import UniformTypeIdentifiers
 import Virtualization
+
+@MainActor
+final class HAPDropView: NSView {
+    var accept: (URL) -> Bool = { _ in false }
+
+    static func file(from board: NSPasteboard) -> URL? {
+        guard board.pasteboardItems?.count == 1,
+              let urls = board.readObjects(forClasses: [NSURL.self],
+                  options: [.urlReadingFileURLsOnly: true]) as? [URL] else { return nil }
+        return HAP.selection(urls)
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard sender.draggingSourceOperationMask.contains(.copy),
+              Self.file(from: sender.draggingPasteboard) != nil else { return [] }
+        layer?.borderColor = NSColor.controlAccentColor.cgColor
+        layer?.borderWidth = 4
+        return .copy
+    }
+    override func draggingExited(_ sender: NSDraggingInfo?) { layer?.borderWidth = 0 }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        layer?.borderWidth = 0
+        guard let file = Self.file(from: sender.draggingPasteboard) else { return false }
+        return accept(file)
+    }
+}
 
 @MainActor
 final class TouchSurface: NSView {
@@ -172,7 +199,9 @@ final class DesktopController: NSViewController {
     required init?(coder: NSCoder) { nil }
 
     override func loadView() {
-        let root = NSView(frame: NSRect(origin: .zero, size: Self.minimumSize))
+        let root = HAPDropView(frame: NSRect(origin: .zero, size: Self.minimumSize))
+        root.registerForDraggedTypes([.fileURL])
+        root.accept = { [weak self] in self?.install($0) ?? false }
         root.wantsLayer = true
         root.layer?.backgroundColor = NSColor.black.cgColor
         view = root
@@ -230,7 +259,44 @@ final class DesktopController: NSViewController {
         machine?.onStatus = { [weak self] value in
             self?.label.stringValue = value ?? ""
             self?.label.isHidden = value == nil
+            if value == nil { self?.view.window?.subtitle = "" }
         }
+    }
+
+    private(set) var installing = false
+    @objc func chooseHAP() {
+        guard let window = view.window, !installing else { return }
+        let panel = NSOpenPanel()
+        panel.title = "安装到 OpenHarmony"
+        panel.prompt = "安装"
+        panel.allowedContentTypes = [UTType(filenameExtension: "hap") ?? .data]
+        panel.beginSheetModal(for: window) { [weak self] response in
+            if response == .OK, let file = panel.url { _ = self?.install(file) }
+        }
+    }
+
+    private func install(_ file: URL) -> Bool {
+        guard let window = view.window, !installing else { return false }
+        guard let installer = machine?.installer else {
+            window.subtitle = "请等待桌面启动后再安装"
+            return false
+        }
+        installing = true
+        window.subtitle = "正在安装 \(file.lastPathComponent)…"
+        Task {
+            defer { installing = false }
+            do {
+                let message = try await installer.install(file)
+                window.subtitle = message
+            } catch {
+                window.subtitle = ""
+                let alert = NSAlert()
+                alert.messageText = file.lastPathComponent
+                alert.informativeText = error.localizedDescription
+                await alert.beginSheetModal(for: window)
+            }
+        }
+        return true
     }
 
     private var pendingResize: Task<Void, Never>?
