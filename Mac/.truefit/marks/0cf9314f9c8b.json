@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Enforce `/app/scene.json` version freshness before calling Codex and before staging candidates; stale versions, test failures, disconnects, and interrupted trials never replace stable or replay completed modifications.",
+  "source": "docs/adr/0007-circle-to-fix-in-place-trial.md:10",
+  "why": "guest version freshness and failure isolation enforced by Mac/Tests/Guest/selection_handoff_test.cpp rather than Swift OpenHarmonyKit"
+}

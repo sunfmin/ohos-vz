@@ -1,6 +1,0 @@
-{
-  "mark": "not",
-  "sentence": "Measured via `factorium worker exclusive` on Apple Silicon with isolated APFS clones of Oniro 7.0 ARM64 (`Linux 6.6.101 aarch64`, 4 vCPU, 4 GiB RAM; VM, not physical hardware; Mac supplies only virtualization, UI input, HTTPS proxy tunnel, and observation):",
-  "source": "docs/adr/0007-circle-to-fix-in-place-trial.md:23",
-  "why": "measurement environment note for live Oniro VM acceptance script rather than Swift OpenHarmonyKit"
-}
