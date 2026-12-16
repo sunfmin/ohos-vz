@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Truefit-checked offline stand-in for codex-cli 0.177.4.
+
+Matches real `codex` CLI behavior for `--version`, `login status`, and `exec --json`
+without network calls or model spend. Fault modes are selected via CODEX_STANDIN_FAULT.
+"""
+
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+VERSION = "codex-cli 0.177.4"
+
+
+def has_valid_auth() -> tuple[bool, str]:
+    if os.environ.get("CODEX_STANDIN_FAULT") == "no_auth":
+        return False, "none"
+    if os.environ.get("CODEX_API_KEY") or os.environ.get("OPENAI_API_KEY"):
+        return True, "api_key"
+    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    auth_file = codex_home / "auth.json"
+    if not auth_file.is_file():
+        return False, "none"
+    try:
+        data = json.loads(auth_file.read_text(encoding="utf-8"))
+    except Exception:
+        return False, "none"
+    if data.get("OPENAI_API_KEY"):
+        return True, "api_key"
+    tokens = data.get("tokens")
+    if isinstance(tokens, dict) and tokens.get("access_token"):
+        return True, "chatgpt"
+    if data.get("auth_mode") == "chatgpt" and data.get("access_token"):
+        return True, "chatgpt"
+    return False, "none"
+
+
+def emit(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def cmd_login(args: list[str]) -> int:
+    if args and args[0] == "status":
+        ok, method = has_valid_auth()
+        if not ok:
+            print("Not logged in", file=sys.stderr)
+            return 1
+        print("Logged in using ChatGPT" if method == "chatgpt" else "Logged in using API key")
+        return 0
+    print("Usage: codex login [status]", file=sys.stderr)
+    return 2
+
+
+def cmd_exec(args: list[str]) -> int:
+    if not sys.stdin.isatty():
+        print("Reading additional input from stdin...", file=sys.stderr)
+    fault = os.environ.get("CODEX_STANDIN_FAULT", "")
+    ok, _ = has_valid_auth()
+    if not ok:
+        print("Error: Not logged in. Run `codex login` or set CODEX_API_KEY.", file=sys.stderr)
+        return 1
+
+    work_dir = Path.cwd()
+    thread_id = "019d0000-standin-7000-8000-000000000001"
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-C", "--cd") and i + 1 < len(args):
+            work_dir = Path(args[i + 1])
+            i += 2
+            continue
+        if a in ("-c", "--config", "-m", "--model", "-s", "--sandbox", "-p", "--profile", "-o") and i + 1 < len(args):
+            i += 2
+            continue
+        if a == "resume" and i + 1 < len(args):
+            # Look for thread id among positional args later
+            i += 1
+            continue
+        if a.startswith("019d") or a.startswith("01a"):
+            thread_id = a
+        i += 1
+
+    emit({"type": "thread.started", "thread_id": thread_id})
+    emit({"type": "turn.started"})
+
+    if fault == "slow_cancel":
+        emit({
+            "type": "item.started",
+            "item": {"id": "cmd_1", "type": "command_execution", "command": "sleep 30", "status": "in_progress"},
+        })
+        time.sleep(30)
+        return 0
+
+    if fault == "network_drop":
+        emit({"type": "error", "message": "stream disconnected: error sending request (network_drop)"})
+        return 1
+
+    if fault == "leak_secret":
+        emit({
+            "type": "error",
+            "message": (
+                "upstream failed with key sk-proj-secret1234567890abcdef "
+                "and Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig9876543210"
+            ),
+        })
+        return 1
+
+    # Record side-effect invocation when requested by offline idempotency tests.
+    se_log = os.environ.get("CODEX_STANDIN_SIDE_EFFECT_LOG")
+    if se_log:
+        with open(se_log, "a", encoding="utf-8") as f:
+            f.write(f"exec:{thread_id}\n")
+
+    emit({
+        "type": "item.completed",
+        "item": {"id": "rsn_1", "type": "reasoning", "text": "检查工作区中失败的测试并定位最小修复。"},
+    })
+
+    # Apply a real local fix inside work_dir if the test fixture exists.
+    bug_file = work_dir / "calc.txt"
+    if bug_file.is_file():
+        old = bug_file.read_text(encoding="utf-8")
+        if "BROKEN" in old:
+            bug_file.write_text(old.replace("BROKEN", "FIXED"), encoding="utf-8")
+            emit({
+                "type": "item.completed",
+                "item": {
+                    "id": "fc_1",
+                    "type": "file_change",
+                    "changes": [{"path": "calc.txt", "kind": "update"}],
+                    "status": "completed",
+                },
+            })
+
+    emit({
+        "type": "item.completed",
+        "item": {
+            "id": "cmd_2",
+            "type": "command_execution",
+            "command": "sh test.sh",
+            "aggregated_output": "PASS: calc.txt == FIXED\n",
+            "exit_code": 0,
+            "status": "completed",
+        },
+    })
+    emit({
+        "type": "item.completed",
+        "item": {
+            "id": "msg_1",
+            "type": "agent_message",
+            "text": "已在项目副本中修复 `calc.txt` 并重新运行测试通过。",
+        },
+    })
+    emit({"type": "turn.completed"})
+    return 0
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print("Codex stand-in CLI")
+        return 0
+    if args[0] in ("-V", "--version"):
+        print(VERSION)
+        return 0
+    if args[0] == "login":
+        return cmd_login(args[1:])
+    if args[0] == "exec":
+        return cmd_exec(args[1:])
+    print(f"error: unrecognized subcommand '{args[0]}'", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

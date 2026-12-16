@@ -1,0 +1,124 @@
+#!/bin/sh
+# On-device controller for the OpenHarmony Codex Project Agent daemon.
+# Preserves /data/dev/projects and Ghostty terminal across stop/uninstall.
+set -eu
+
+DEV_ROOT="${OHDEV_ROOT:-/data/dev}"
+RUNTIME="$DEV_ROOT/runtime"
+AGENT_RT="$RUNTIME/agent"
+CODEX_RT="$RUNTIME/codex"
+STATE_DIR="${OHAGENT_STATE_DIR:-$DEV_ROOT/agent}"
+AUTH_DIR="${OHAGENT_AUTH_DIR:-$DEV_ROOT/auth/codex}"
+PID_FILE="$STATE_DIR/ohagentd.pid"
+LOG_FILE="$STATE_DIR/ohagentd.log"
+APP_SOCK="${OHAGENT_APP_SOCK:-/data/app/el2/100/base/com.sunfmin.agent/haps/entry/files/agent.sock}"
+
+die() {
+  printf 'ohagent-ctl: %s\n' "$*" >&2
+  exit 1
+}
+
+cmd_start() {
+  [ -x "$AGENT_RT/bin/ohagentd" ] || die "agent runtime not installed at $AGENT_RT"
+  mkdir -p "$STATE_DIR" "$AUTH_DIR"
+  chmod 0755 "$STATE_DIR"
+  chmod 0700 "$AUTH_DIR"
+  if [ -s "$PID_FILE" ]; then
+    pid=$(cat "$PID_FILE" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      printf 'ohagentd already running (pid=%s)\n' "$pid"
+      return 0
+    fi
+    rm -f "$PID_FILE"
+  fi
+  "$AGENT_RT/bin/ohagentd" \
+    --socket "$STATE_DIR/control.sock" \
+    --app-socket "$APP_SOCK" \
+    --dev-root "$DEV_ROOT" \
+    --state-dir "$STATE_DIR" \
+    --auth-dir "$AUTH_DIR" \
+    --ohdev-enter "$RUNTIME/bin/ohdev-enter" \
+    --codex-bin /opt/codex/bin/codex \
+    >"$LOG_FILE" 2>&1 &
+  echo $! > "$PID_FILE"
+  i=0
+  while [ "$i" -lt 30 ]; do
+    [ -S "$STATE_DIR/control.sock" ] && break
+    sleep 0.1
+    i=$((i + 1))
+  done
+  [ -S "$STATE_DIR/control.sock" ] || die "ohagentd did not bind $STATE_DIR/control.sock"
+  printf 'ohagentd started (pid=%s)\n' "$(cat "$PID_FILE")"
+}
+
+cmd_stop() {
+  if [ -s "$PID_FILE" ]; then
+    pid=$(cat "$PID_FILE" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      i=0
+      while [ "$i" -lt 25 ]; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+        i=$((i + 1))
+      done
+    fi
+    rm -f "$PID_FILE"
+  fi
+  rm -f "$STATE_DIR/control.sock" "$APP_SOCK"
+  printf 'ohagentd stopped\n'
+}
+
+cmd_status() {
+  if [ -s "$PID_FILE" ]; then
+    pid=$(cat "$PID_FILE" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      printf 'daemon: running (pid=%s)\n' "$pid"
+    else
+      printf 'daemon: stopped (stale pidfile)\n'
+    fi
+  else
+    printf 'daemon: stopped\n'
+  fi
+  if [ -x "$CODEX_RT/bin/codex" ]; then
+    printf 'codex: %s\n' "$("$CODEX_RT/bin/codex" --version 2>/dev/null || echo installed)"
+  else
+    printf 'codex: absent\n'
+  fi
+  if [ -f "$AUTH_DIR/auth.json" ]; then
+    printf 'auth: configured\n'
+  else
+    printf 'auth: not configured\n'
+  fi
+}
+
+cmd_revoke_auth() {
+  rm -f "$AUTH_DIR/auth.json" "$AUTH_DIR/config.toml" "$AUTH_DIR/proxy"
+  printf 'codex credentials removed; projects preserved at %s/projects\n' "$DEV_ROOT"
+}
+
+cmd_uninstall() {
+  cmd_stop
+  cmd_revoke_auth
+  rm -rf "$AGENT_RT" "$CODEX_RT"
+  rm -f /data/tools/ohagent /data/tools/ohagent-ctl
+  if command -v bm >/dev/null 2>&1; then
+    bm uninstall -n com.sunfmin.agent >/dev/null 2>&1 || true
+  fi
+  rm -f /data/app/el2/100/base/com.sunfmin.desktop/haps/entry/files/com.sunfmin.agent.tile
+  printf 'agent chat runtime and credentials removed; local git projects and terminal preserved\n'
+}
+
+sub="${1:-}"
+case "$sub" in
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  restart) cmd_stop; cmd_start ;;
+  status) cmd_status ;;
+  revoke-auth) cmd_revoke_auth ;;
+  uninstall) cmd_uninstall ;;
+  *)
+    printf 'Usage: ohagent-ctl {start|stop|restart|status|revoke-auth|uninstall}\n' >&2
+    exit 2
+    ;;
+esac

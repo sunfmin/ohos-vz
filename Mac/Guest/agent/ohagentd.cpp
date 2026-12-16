@@ -1,0 +1,185 @@
+#include "agent_service.h"
+
+#include <atomic>
+#include <cerrno>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <poll.h>
+#include <string>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+std::atomic<bool> g_stop{false};
+
+void handle_signal(int) {
+    g_stop.store(true);
+}
+
+int bind_unix_socket(const std::string& path, mode_t mode, uid_t uid, gid_t gid, bool chown_sock) {
+    size_t slash = path.rfind('/');
+    if (slash != std::string::npos) {
+        ohagent::ensure_dir_recursive(path.substr(0, slash), 0755);
+    }
+    ::unlink(path.c_str());
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    if (path.size() >= sizeof(addr.sun_path)) {
+        ::close(fd);
+        return -1;
+    }
+    std::strcpy(addr.sun_path, path.c_str());
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    ::chmod(path.c_str(), mode);
+    if (chown_sock) (void)::chown(path.c_str(), uid, gid);
+    if (::listen(fd, 16) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+void write_all(int fd, const std::string& data) {
+    const char* p = data.data();
+    size_t left = data.size();
+    while (left > 0) {
+        ssize_t n = ::write(fd, p, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        p += n;
+        left -= static_cast<size_t>(n);
+    }
+}
+
+void serve_client(int fd, ohagent::AgentService& svc) {
+    std::string buf;
+    char chunk[4096];
+    for (;;) {
+        ssize_t n = ::read(fd, chunk, sizeof(chunk));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        buf.append(chunk, static_cast<size_t>(n));
+        if (buf.size() > 1024 * 1024) break;
+        size_t nl;
+        while ((nl = buf.find('\n')) != std::string::npos) {
+            std::string line = buf.substr(0, nl);
+            buf.erase(0, nl + 1);
+            if (line.empty()) continue;
+            ohagent::Json req;
+            ohagent::Json resp;
+            std::string err;
+            if (!ohagent::Json::parse(line, req, &err)) {
+                resp = ohagent::Json::object();
+                resp["ok"] = false;
+                resp["error_code"] = "bad_json";
+                resp["error"] = err;
+            } else {
+                resp = svc.handle_request(req);
+            }
+            std::string out = resp.dump();
+            out.push_back('\n');
+            write_all(fd, out);
+        }
+    }
+    ::close(fd);
+}
+
+void usage() {
+    std::fprintf(stderr,
+                 "Usage: ohagentd [--socket PATH] [--app-socket PATH] [--dev-root DIR]\n"
+                 "                [--state-dir DIR] [--auth-dir DIR] [--ohdev-enter BIN]\n"
+                 "                [--codex-bin BIN] [--direct-exec]\n");
+    std::exit(2);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::signal(SIGPIPE, SIG_IGN);
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+
+    ohagent::ServiceConfig cfg;
+    std::string control_sock = "/data/dev/agent/control.sock";
+    std::string app_sock = "/data/app/el2/100/base/com.sunfmin.agent/haps/entry/files/agent.sock";
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
+            control_sock = argv[++i];
+        } else if (std::strcmp(argv[i], "--app-socket") == 0 && i + 1 < argc) {
+            app_sock = argv[++i];
+        } else if (std::strcmp(argv[i], "--dev-root") == 0 && i + 1 < argc) {
+            cfg.dev_root = argv[++i];
+        } else if (std::strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {
+            cfg.state_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--auth-dir") == 0 && i + 1 < argc) {
+            cfg.auth_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--ohdev-enter") == 0 && i + 1 < argc) {
+            cfg.ohdev_enter_bin = argv[++i];
+        } else if (std::strcmp(argv[i], "--codex-bin") == 0 && i + 1 < argc) {
+            cfg.codex_bin = argv[++i];
+        } else if (std::strcmp(argv[i], "--direct-exec") == 0) {
+            cfg.direct_exec = true;
+        } else {
+            usage();
+        }
+    }
+
+    int ctrl_fd = bind_unix_socket(control_sock, 0600, 0, 0, false);
+    if (ctrl_fd < 0) {
+        std::fprintf(stderr, "ohagentd: bind %s failed: %s\n",
+                     control_sock.c_str(), std::strerror(errno));
+        return 1;
+    }
+
+    int app_fd = -1;
+    auto try_bind_app_sock = [&]() {
+        if (app_fd >= 0 || app_sock.empty()) return;
+        size_t slash = app_sock.rfind('/');
+        if (slash == std::string::npos) return;
+        std::string dir = app_sock.substr(0, slash);
+        struct stat st {};
+        if (::stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return;
+        app_fd = bind_unix_socket(app_sock, 0660, st.st_uid, st.st_gid, true);
+    };
+    try_bind_app_sock();
+
+    ohagent::AgentService service(cfg);
+
+    while (!g_stop.load()) {
+        if (app_fd < 0) try_bind_app_sock();
+        std::vector<pollfd> pfds;
+        pfds.push_back({ctrl_fd, POLLIN, 0});
+        if (app_fd >= 0) pfds.push_back({app_fd, POLLIN, 0});
+        int rc = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 500);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (rc == 0) continue;
+        for (const auto& p : pfds) {
+            if (p.revents & POLLIN) {
+                int cfd = ::accept(p.fd, nullptr, nullptr);
+                if (cfd >= 0) serve_client(cfd, service);
+            }
+        }
+    }
+
+    if (ctrl_fd >= 0) ::close(ctrl_fd);
+    if (app_fd >= 0) ::close(app_fd);
+    ::unlink(control_sock.c_str());
+    if (!app_sock.empty()) ::unlink(app_sock.c_str());
+    return 0;
+}

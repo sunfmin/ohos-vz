@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "**UI-only policy checks**: bypassable by shells; enforced by `ohdev-guard` and `ohdev-enter`.",
+  "source": "docs/adr/0005-on-device-codex-project-chat.md:18",
+  "why": "rejected considered option explaining why policy is enforced in ohdev-guard and ohdev-enter"
+}

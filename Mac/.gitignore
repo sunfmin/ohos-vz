@@ -15,3 +15,10 @@
 
 /Guest/Terminal/**/.cxx/
 /Guest/Terminal/**/.preview/
+
+/Guest/AgentChat/**/.hvigor/
+/Guest/AgentChat/**/build/
+/Guest/AgentChat/**/oh_modules/
+/Guest/AgentChat/local.properties
+/Guest/AgentChat/**/.cxx/
+/Guest/AgentChat/**/.preview/

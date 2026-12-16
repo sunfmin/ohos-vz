@@ -11,12 +11,13 @@ struct Options {
     var cmdline = "console=hvc0 rdinit=/init"
     var cpus = 4
     var memoryMiB: UInt64 = 2048
+    var display: (width: Int, height: Int)? = nil
 }
 
 func usage() -> Never {
     FileHandle.standardError.write("""
     usage: ohvz --kernel Image [--initrd file] [--disk raw.img]... [--disk-ro raw.img]... [--share host_dir]
-                [--cmdline "..."] [--cpus N] [--mem MiB]
+                [--cmdline "..."] [--cpus N] [--mem MiB] [--display WxH]
     --share mounts host_dir in the guest as virtiofs tag "host".
 
     """.data(using: .utf8)!)
@@ -37,6 +38,11 @@ func parse() -> Options {
         case "--cmdline": o.cmdline = next()
         case "--cpus": o.cpus = Int(next()) ?? o.cpus
         case "--mem": o.memoryMiB = UInt64(next()) ?? o.memoryMiB
+        case "--display":
+            let parts = next().split(separator: "x")
+            if parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]), w >= 320, h >= 320 {
+                o.display = (w, h)
+            } else { usage() }
         default: usage()
         }
     }
@@ -86,6 +92,11 @@ func configuration(_ o: Options) throws -> VZVirtualMachineConfiguration {
         c.directorySharingDevices = [fs]
     }
     c.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+    if let d = o.display {
+        let gpu = VZVirtioGraphicsDeviceConfiguration()
+        gpu.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: d.width, heightInPixels: d.height)]
+        c.graphicsDevices = [gpu]
+    }
     // No memory balloon: nothing drives it, and it is a suspect for the
     // "Internal Virtualization error" stops under guest memory pressure.
     try c.validate()

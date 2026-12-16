@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Default rules allow `read_only` and `local_edit_exec` in the project copy, ask for `git_commit`, and deny `external_write`, `sensitive_resource`, and `system_modify` (including nested shells and symlink escapes).",
+  "source": "docs/adr/0005-on-device-codex-project-chat.md:9",
+  "why": "guest C++ shared policy rules enforced by Mac/Tests/Guest/agent_test.cpp and ohdev-guard in Mac/Tests/Guest/run.sh rather than Swift OpenHarmonyKit"
+}

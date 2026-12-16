@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Mount policy read-only at `/etc/ohdev/policy.json` and store credentials `0600` in `/data/dev/auth/codex` (mounted ephemeral `0400` at `/run/codex-home`, outside `/workspace`).",
+  "source": "docs/adr/0005-on-device-codex-project-chat.md:10",
+  "why": "guest Linux mount and credential isolation enforced by ohdev-enter.c and Mac/Tests/Guest/agent_test.cpp rather than Swift OpenHarmonyKit"
+}
