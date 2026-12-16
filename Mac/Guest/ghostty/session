@@ -1,0 +1,7 @@
+#!/bin/sh
+# Enter the non-privileged developer workspace when installed and enabled;
+# otherwise fall back to the original OpenHarmony debug shell (/root/talk).
+if [ -f /oh/data/dev/runtime/enabled ] && [ -x /oh/data/dev/runtime/bin/ohdev-enter ]; then
+  exec /oh/data/dev/runtime/bin/ohdev-enter --host-root /oh --shell
+fi
+exec /bin/sh /root/talk

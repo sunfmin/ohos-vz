@@ -1,0 +1,531 @@
+#define _GNU_SOURCE
+#include "policy.h"
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <sched.h>
+#include <signal.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t g_child_pid = -1;
+
+static void forward_signal(int sig) {
+    pid_t pid = (pid_t)g_child_pid;
+    if (pid > 0) kill(pid, sig);
+}
+
+static void die_msg(const char *msg) {
+    fprintf(stderr, "ohdev-enter: %s\n", msg);
+    _exit(126);
+}
+
+static void die_errno(const char *ctx) {
+    fprintf(stderr, "ohdev-enter: %s: %s\n", ctx, strerror(errno));
+    _exit(126);
+}
+
+static void join_path(char *out, size_t out_sz, const char *root, const char *rel) {
+    int n;
+    if (strcmp(root, "/") == 0) {
+        n = snprintf(out, out_sz, "%s", rel);
+    } else {
+        n = snprintf(out, out_sz, "%s%s", root, rel);
+    }
+    if (n < 0 || (size_t)n >= out_sz) die_msg("path too long");
+}
+
+static bool is_real_dir(const char *path) {
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool is_real_file(const char *path) {
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static void mkdir_checked(const char *path, mode_t mode) {
+    if (mkdir(path, mode) != 0 && errno != EEXIST) die_errno(path);
+    if (chmod(path, mode) != 0) die_errno(path);
+}
+
+static void write_text_file(const char *path, const char *content, mode_t mode) {
+    int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
+    if (fd < 0) die_errno(path);
+    size_t len = strlen(content);
+    const char *p = content;
+    while (len > 0) {
+        ssize_t k = write(fd, p, len);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) {
+            close(fd);
+            die_errno(path);
+        }
+        p += k;
+        len -= (size_t)k;
+    }
+    if (fchmod(fd, mode) != 0) {
+        close(fd);
+        die_errno(path);
+    }
+    close(fd);
+}
+
+static void copy_file_if_present(const char *src, const char *dst, mode_t mode) {
+    int in_fd = open(src, O_RDONLY | O_CLOEXEC);
+    if (in_fd < 0) return;
+    struct stat st;
+    if (fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 65536) {
+        close(in_fd);
+        return;
+    }
+    int out_fd = open(dst, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
+    if (out_fd < 0) {
+        close(in_fd);
+        die_errno(dst);
+    }
+    char buf[4096];
+    for (;;) {
+        ssize_t n = read(in_fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        const char *p = buf;
+        size_t left = (size_t)n;
+        while (left > 0) {
+            ssize_t k = write(out_fd, p, left);
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) {
+                close(in_fd);
+                close(out_fd);
+                die_errno(dst);
+            }
+            p += k;
+            left -= (size_t)k;
+        }
+    }
+    close(in_fd);
+    if (fchmod(out_fd, mode) != 0) {
+        close(out_fd);
+        die_errno(dst);
+    }
+    close(out_fd);
+}
+
+static void bind_mount(const char *src, const char *dst, bool readonly) {
+    if (mount(src, dst, NULL, MS_BIND, NULL) != 0) die_errno(dst);
+    unsigned long flags = MS_BIND | MS_REMOUNT | MS_NOSUID | MS_NODEV;
+    if (readonly) flags |= MS_RDONLY;
+    if (mount(NULL, dst, NULL, flags, NULL) != 0) die_errno(dst);
+}
+
+static void bind_device(const char *src, const char *dst) {
+    int fd = open(dst, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0666);
+    if (fd < 0) die_errno(dst);
+    close(fd);
+    if (mount(src, dst, NULL, MS_BIND, NULL) != 0) die_errno(dst);
+}
+
+static void close_extra_fds(void) {
+    DIR *dir = opendir("/proc/self/fd");
+    if (!dir) {
+        for (int fd = 3; fd < 1024; ++fd) close(fd);
+        return;
+    }
+    int dir_fd = dirfd(dir);
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        uint32_t fd_u32 = 0;
+        if (!ohdev_parse_u32(ent->d_name, &fd_u32)) continue;
+        int fd = (int)fd_u32;
+        if (fd >= 3 && fd != dir_fd) close(fd);
+    }
+    closedir(dir);
+}
+
+static bool read_small_file(const char *path, char *buf, size_t buf_sz) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return false;
+    }
+    size_t used = 0;
+    while (used + 1 < buf_sz) {
+        ssize_t n = read(fd, buf + used, buf_sz - 1 - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        used += (size_t)n;
+    }
+    close(fd);
+    buf[used] = '\0';
+    return true;
+}
+
+static void trim_whitespace(char *s) {
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r' ||
+                       s[len - 1] == ' ' || s[len - 1] == '\t')) {
+        s[--len] = '\0';
+    }
+}
+
+static void verify_project_dir(const char *path, uid_t uid, gid_t gid) {
+    struct stat st;
+    if (lstat(path, &st) != 0) die_errno(path);
+    if (!S_ISDIR(st.st_mode)) die_msg("project directory is not a real directory");
+    if (st.st_uid != uid || st.st_gid != gid) die_msg("project directory owner mismatch");
+    if ((st.st_mode & 07777) != 0700) die_msg("project directory must have mode 0700");
+}
+
+static void resolve_exec_path(const char *cmd, char *out, size_t out_sz) {
+    if (strchr(cmd, '/')) {
+        int n = snprintf(out, out_sz, "%s", cmd);
+        if (n < 0 || (size_t)n >= out_sz) die_msg("command path too long");
+        return;
+    }
+    static const char *const dirs[] = {"/opt/dev/bin", "/opt/zig", "/usr/bin", "/bin"};
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        int n = snprintf(out, out_sz, "%s/%s", dirs[i], cmd);
+        if (n > 0 && (size_t)n < out_sz && access(out, X_OK) == 0) return;
+    }
+    fprintf(stderr, "ohdev-enter: command not found: %s\n", cmd);
+    _exit(127);
+}
+
+static void drop_privileges(uid_t uid, gid_t gid) {
+    for (int cap = 0; cap <= 64; ++cap) {
+        (void)prctl(PR_CAPBSET_DROP, cap, 0, 0, 0);
+    }
+    if (setgroups(0, NULL) != 0) die_errno("setgroups");
+    if (setresgid(gid, gid, gid) != 0) die_errno("setresgid");
+    if (setresuid(uid, uid, uid) != 0) die_errno("setresuid");
+    if (getuid() != uid || geteuid() != uid || getgid() != gid || getegid() != gid || uid == 0) {
+        die_msg("privilege drop verification failed");
+    }
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) die_errno("PR_SET_NO_NEW_PRIVS");
+}
+
+static void usage(void) {
+    fprintf(stderr,
+            "Usage: ohdev-enter [--host-root DIR] [--project NAME] [--shell | -- CMD [ARGS...]]\n");
+    _exit(2);
+}
+
+int main(int argc, char **argv) {
+    const char *host_root = "/";
+    const char *project_arg = NULL;
+    bool interactive_shell = false;
+    int cmd_index = -1;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--host-root") == 0) {
+            if (++i >= argc) usage();
+            host_root = argv[i];
+        } else if (strcmp(argv[i], "--project") == 0) {
+            if (++i >= argc) usage();
+            project_arg = argv[i];
+        } else if (strcmp(argv[i], "--shell") == 0) {
+            interactive_shell = true;
+        } else if (strcmp(argv[i], "--") == 0) {
+            cmd_index = i + 1;
+            break;
+        } else {
+            usage();
+        }
+    }
+
+    if (!interactive_shell && (cmd_index < 0 || cmd_index >= argc)) {
+        interactive_shell = true;
+    }
+
+    if (host_root[0] != '/' || !is_real_dir(host_root)) die_msg("invalid host-root");
+
+    char project[OHDEV_NAME_MAX + 1];
+    if (project_arg) {
+        if (!ohdev_valid_project_name(project_arg)) die_msg("invalid project name");
+        strncpy(project, project_arg, OHDEV_NAME_MAX);
+        project[OHDEV_NAME_MAX] = '\0';
+    } else {
+        char active_path[PATH_MAX];
+        join_path(active_path, sizeof(active_path), host_root, "/data/dev/runtime/active-project");
+        char active_buf[128];
+        if (read_small_file(active_path, active_buf, sizeof(active_buf))) {
+            trim_whitespace(active_buf);
+            if (!ohdev_valid_project_name(active_buf)) die_msg("invalid active-project");
+            strncpy(project, active_buf, OHDEV_NAME_MAX);
+            project[OHDEV_NAME_MAX] = '\0';
+        } else {
+            strcpy(project, "default");
+        }
+    }
+
+    char meta_rel[PATH_MAX];
+    char meta_path[PATH_MAX];
+    snprintf(meta_rel, sizeof(meta_rel), "/data/dev/projects/%s/meta", project);
+    join_path(meta_path, sizeof(meta_path), host_root, meta_rel);
+    char meta_buf[1024];
+    if (!read_small_file(meta_path, meta_buf, sizeof(meta_buf))) {
+        fprintf(stderr, "ohdev-enter: project '%s' is not initialized (%s)\n", project, meta_path);
+        return 126;
+    }
+    struct ohdev_project_meta meta;
+    if (!ohdev_parse_meta(meta_buf, project, &meta)) die_msg("invalid project metadata");
+
+    char proj_ws_rel[PATH_MAX], proj_home_rel[PATH_MAX];
+    char proj_ws[PATH_MAX], proj_home[PATH_MAX];
+    snprintf(proj_ws_rel, sizeof(proj_ws_rel), "/data/dev/projects/%s/workspace", project);
+    snprintf(proj_home_rel, sizeof(proj_home_rel), "/data/dev/projects/%s/home", project);
+    join_path(proj_ws, sizeof(proj_ws), host_root, proj_ws_rel);
+    join_path(proj_home, sizeof(proj_home), host_root, proj_home_rel);
+    verify_project_dir(proj_ws, (uid_t)meta.uid, (gid_t)meta.gid);
+    verify_project_dir(proj_home, (uid_t)meta.uid, (gid_t)meta.gid);
+
+    // Prefer reusing existing ARM64 Alpine userland under /data/tools/ghostty;
+    // fall back to standalone runtime base when installed on a bare image.
+    char base_root[PATH_MAX], base_probe[PATH_MAX];
+    join_path(base_root, sizeof(base_root), host_root, "/data/tools/ghostty");
+    snprintf(base_probe, sizeof(base_probe), "%s/bin/busybox", base_root);
+    if (!is_real_file(base_probe)) {
+        join_path(base_root, sizeof(base_root), host_root, "/data/dev/runtime/base");
+        snprintf(base_probe, sizeof(base_probe), "%s/bin/busybox", base_root);
+        if (!is_real_file(base_probe)) die_msg("no ARM64 Linux base userland found");
+    }
+
+    char tools_dir[PATH_MAX], zig_dir[PATH_MAX], sources_dir[PATH_MAX], mnt_dir[PATH_MAX];
+    join_path(tools_dir, sizeof(tools_dir), host_root, "/data/dev/runtime/tools/usr");
+    join_path(zig_dir, sizeof(zig_dir), host_root, "/data/dev/runtime/zig");
+    join_path(sources_dir, sizeof(sources_dir), host_root, "/data/dev/sources");
+    join_path(mnt_dir, sizeof(mnt_dir), host_root, "/data/dev/runtime/.mnt");
+    if (!is_real_dir(tools_dir)) die_msg("dev tools runtime missing");
+    if (!is_real_dir(zig_dir)) die_msg("zig runtime missing");
+    if (!is_real_dir(mnt_dir)) die_msg("runtime mountpoint missing");
+
+    const char *caller_term = getenv("TERM");
+    char env_storage[20][256];
+    char *envp[20];
+    if (ohdev_build_env(project, caller_term, env_storage, 20, envp) < 0) {
+        die_msg("failed to construct clean environment");
+    }
+
+    close_extra_fds();
+
+    // Non-interactive commands isolate PID namespace as well. Interactive TTY
+    // sessions keep the controlling PTY's session/pgid intact while mounting a
+    // hidepid=2 /proc so job control, Ctrl-C, and SIGWINCH work seamlessly.
+    bool use_pidns = !interactive_shell || !isatty(0);
+    int unshare_flags = CLONE_NEWNS | (use_pidns ? CLONE_NEWPID : 0);
+    if (unshare(unshare_flags) != 0) die_errno("unshare");
+
+    if (use_pidns) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = forward_signal;
+        sigaction(SIGTERM, &sa, NULL);
+        sigaction(SIGHUP, &sa, NULL);
+        sigaction(SIGINT, &sa, NULL);
+
+        pid_t child = fork();
+        if (child < 0) die_errno("fork");
+        if (child > 0) {
+            g_child_pid = child;
+            int status = 0;
+            while (waitpid(child, &status, 0) < 0) {
+                if (errno == EINTR) continue;
+                die_errno("waitpid");
+            }
+            if (WIFEXITED(status)) return WEXITSTATUS(status);
+            if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+            return 1;
+        }
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+    }
+
+    if (mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
+        if (errno != EINVAL || strcmp(host_root, "/") == 0 ||
+            mount("none", host_root, NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
+            die_errno("mount rprivate");
+        }
+    }
+
+    if (mount("tmpfs", mnt_dir, "tmpfs", MS_NOSUID | MS_NODEV, "size=4m,mode=0755") != 0) {
+        die_errno("mount newroot tmpfs");
+    }
+
+    char dst[PATH_MAX], src[PATH_MAX];
+    const char *skeleton[] = {
+        "bin", "lib", "usr", "opt", "opt/dev", "opt/zig",
+        "etc", "dev", "proc", "tmp", "home", "home/dev", "workspace"
+    };
+    for (size_t i = 0; i < sizeof(skeleton) / sizeof(skeleton[0]); ++i) {
+        snprintf(dst, sizeof(dst), "%s/%s", mnt_dir, skeleton[i]);
+        mkdir_checked(dst, 0755);
+    }
+
+    // Bind-mount base Linux userland and dev runtimes read-only.
+    const char *base_dirs[] = {"bin", "lib", "usr"};
+    for (size_t i = 0; i < sizeof(base_dirs) / sizeof(base_dirs[0]); ++i) {
+        snprintf(src, sizeof(src), "%s/%s", base_root, base_dirs[i]);
+        snprintf(dst, sizeof(dst), "%s/%s", mnt_dir, base_dirs[i]);
+        bind_mount(src, dst, true);
+    }
+    snprintf(dst, sizeof(dst), "%s/opt/dev", mnt_dir);
+    bind_mount(tools_dir, dst, true);
+    snprintf(dst, sizeof(dst), "%s/opt/zig", mnt_dir);
+    bind_mount(zig_dir, dst, true);
+
+    if (is_real_dir(sources_dir)) {
+        snprintf(dst, sizeof(dst), "%s/sources", mnt_dir);
+        mkdir_checked(dst, 0755);
+        bind_mount(sources_dir, dst, true);
+    }
+
+    // Minimal read-only /etc with only this project's non-root account.
+    snprintf(dst, sizeof(dst), "%s/etc", mnt_dir);
+    if (mount("tmpfs", dst, "tmpfs", MS_NOSUID | MS_NODEV, "size=2m,mode=0755") != 0) {
+        die_errno("mount etc tmpfs");
+    }
+    char etc_content[512];
+    snprintf(etc_content, sizeof(etc_content),
+             "root:x:0:0:root:/root:/bin/false\n"
+             "dev-%s:x:%u:%u:Developer:/home/dev:/bin/sh\n",
+             project, meta.uid, meta.gid);
+    snprintf(dst, sizeof(dst), "%s/etc/passwd", mnt_dir);
+    write_text_file(dst, etc_content, 0644);
+
+    snprintf(etc_content, sizeof(etc_content),
+             "root:x:0:\n"
+             "dev-%s:x:%u:\n",
+             project, meta.gid);
+    snprintf(dst, sizeof(dst), "%s/etc/group", mnt_dir);
+    write_text_file(dst, etc_content, 0644);
+
+    snprintf(dst, sizeof(dst), "%s/etc/hosts", mnt_dir);
+    write_text_file(dst, "127.0.0.1 localhost\n::1 localhost\n", 0644);
+
+    snprintf(dst, sizeof(dst), "%s/etc/nsswitch.conf", mnt_dir);
+    write_text_file(dst, "passwd: files\ngroup: files\nhosts: files dns\n", 0644);
+
+    snprintf(etc_content, sizeof(etc_content),
+             "umask 0022\n"
+             "export PS1='dev-%s:\\w$ '\n",
+             project);
+    snprintf(dst, sizeof(dst), "%s/etc/profile", mnt_dir);
+    write_text_file(dst, etc_content, 0644);
+
+    char resolv_src[PATH_MAX];
+    join_path(resolv_src, sizeof(resolv_src), host_root, "/etc/resolv.conf");
+    snprintf(dst, sizeof(dst), "%s/etc/resolv.conf", mnt_dir);
+    copy_file_if_present(resolv_src, dst, 0644);
+
+    snprintf(src, sizeof(src), "%s/etc/ssl", base_root);
+    if (is_real_dir(src)) {
+        snprintf(dst, sizeof(dst), "%s/etc/ssl", mnt_dir);
+        mkdir_checked(dst, 0755);
+        bind_mount(src, dst, true);
+    }
+
+    snprintf(dst, sizeof(dst), "%s/etc", mnt_dir);
+    if (mount(NULL, dst, NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) != 0) {
+        die_errno("remount etc ro");
+    }
+
+    // Private /dev with allowlisted safe devices only (no hvc*, uinput, ohvz*, block/*).
+    snprintf(dst, sizeof(dst), "%s/dev", mnt_dir);
+    if (mount("tmpfs", dst, "tmpfs", MS_NOSUID | MS_NOEXEC, "size=2m,mode=0755") != 0) {
+        die_errno("mount dev tmpfs");
+    }
+    for (size_t i = 0; i < OHDEV_ALLOWED_DEVICE_COUNT; ++i) {
+        char dev_rel[64];
+        snprintf(dev_rel, sizeof(dev_rel), "/dev/%s", OHDEV_ALLOWED_DEVICES[i]);
+        join_path(src, sizeof(src), host_root, dev_rel);
+        snprintf(dst, sizeof(dst), "%s/dev/%s", mnt_dir, OHDEV_ALLOWED_DEVICES[i]);
+        bind_device(src, dst);
+    }
+    snprintf(dst, sizeof(dst), "%s/dev/pts", mnt_dir);
+    mkdir_checked(dst, 0755);
+    if (mount("devpts", dst, "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620") != 0) {
+        die_errno("mount devpts");
+    }
+    snprintf(dst, sizeof(dst), "%s/dev/ptmx", mnt_dir);
+    if (symlink("pts/ptmx", dst) != 0) die_errno("symlink ptmx");
+
+    snprintf(dst, sizeof(dst), "%s/dev/shm", mnt_dir);
+    mkdir_checked(dst, 01777);
+    if (mount("tmpfs", dst, "tmpfs", MS_NOSUID | MS_NODEV, "size=64m,mode=1777") != 0) {
+        die_errno("mount shm");
+    }
+    snprintf(dst, sizeof(dst), "%s/dev/fd", mnt_dir);
+    (void)symlink("/proc/self/fd", dst);
+    snprintf(dst, sizeof(dst), "%s/dev/stdin", mnt_dir);
+    (void)symlink("/proc/self/fd/0", dst);
+    snprintf(dst, sizeof(dst), "%s/dev/stdout", mnt_dir);
+    (void)symlink("/proc/self/fd/1", dst);
+    snprintf(dst, sizeof(dst), "%s/dev/stderr", mnt_dir);
+    (void)symlink("/proc/self/fd/2", dst);
+
+    // Private /proc (hidepid=2 ensures even interactive sessions without PID ns
+    // cannot inspect OpenHarmony services or other projects' processes).
+    snprintf(dst, sizeof(dst), "%s/proc", mnt_dir);
+    if (mount("proc", dst, "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, "hidepid=2") != 0) {
+        if (mount("proc", dst, "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0) {
+            die_errno("mount proc");
+        }
+    }
+
+    // Private writable /tmp (exec allowed for compiler temporary test runners).
+    snprintf(dst, sizeof(dst), "%s/tmp", mnt_dir);
+    if (mount("tmpfs", dst, "tmpfs", MS_NOSUID | MS_NODEV, "size=256m,mode=1777") != 0) {
+        die_errno("mount tmp");
+    }
+
+    // Project's own persistent writable directories only.
+    snprintf(dst, sizeof(dst), "%s/workspace", mnt_dir);
+    bind_mount(proj_ws, dst, false);
+    snprintf(dst, sizeof(dst), "%s/home/dev", mnt_dir);
+    bind_mount(proj_home, dst, false);
+
+    // Lock newroot itself read-only before entering it.
+    if (mount(NULL, mnt_dir, NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) != 0) {
+        die_errno("remount newroot ro");
+    }
+
+    if (chdir(mnt_dir) != 0) die_errno("chdir newroot");
+    if (chroot(".") != 0) die_errno("chroot");
+    if (chdir("/workspace") != 0) die_errno("chdir /workspace");
+
+    drop_privileges((uid_t)meta.uid, (gid_t)meta.gid);
+
+    if (interactive_shell) {
+        struct utsname u;
+        if (uname(&u) == 0) {
+            printf("\033[1;32mDev Workspace\033[0m  %s  \xc2\xb7  %s  \xc2\xb7  %s  \xc2\xb7  uid=%u\n\n",
+                   project, u.machine, u.release, meta.uid);
+            fflush(stdout);
+        }
+        if (access("/bin/bash", X_OK) == 0) {
+            char *shell_argv[] = {"bash", "--noprofile", "--rcfile", "/etc/profile", "-i", NULL};
+            execve("/bin/bash", shell_argv, envp);
+        } else {
+            char *shell_argv[] = {"sh", "-i", NULL};
+            execve("/bin/sh", shell_argv, envp);
+        }
+        die_errno("exec shell");
+    } else {
+        char resolved[PATH_MAX];
+        resolve_exec_path(argv[cmd_index], resolved, sizeof(resolved));
+        execve(resolved, &argv[cmd_index], envp);
+        die_errno(resolved);
+    }
+    return 127;
+}
