@@ -76,7 +76,9 @@ own updater and userdata images.
 After installing Ghostty, prepare the launcher from Mac against the same
 guest. The build reads its installed HAPs and wallpaper into the ignored
 .build directory. The catalog in Guest/Launcher/prepare.py targets this
-Oniro image. Rebuild after changing the catalog or guest packages.
+Oniro image. It also includes Huawei's [ToDoList](https://gitcode.com/HarmonyOS_Codelabs/ToDoList)
+and [HealthyLife](https://gitcode.com/HarmonyOS_Codelabs/HealthyLife) samples when
+installed. Rebuild after adding or removing either HAP.
 Use the same DevEco Studio SDK and Hvigor as the terminal.
 
 ```sh
@@ -87,7 +89,7 @@ uv run --offline --no-project python Guest/Launcher/prepare.py "$target"
 ```
 
 Check Home at 720×720, 792×1550 and 3240×1994 with density 2.
-Verify that all 14 targets fit, including the four dock entries, then
+Verify that all 14 base targets and any installed samples are reachable, then
 open Calculator, go Home and open Ghostty. Without the launcher installed,
 the guest helper falls back to the system Home key.
 
