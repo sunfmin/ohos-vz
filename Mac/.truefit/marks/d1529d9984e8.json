@@ -1,6 +1,0 @@
-{
-  "mark": "not",
-  "sentence": "On-device install from read-only block device (`tar -xf /dev/block/vde` + `install.sh`): 1.72s on Ghostty desktop image (boot 2.12s).",
-  "source": "docs/adr/0004-non-privileged-dev-workspace.md:25",
-  "why": "recorded install timing measurement, not a runtime invariant"
-}

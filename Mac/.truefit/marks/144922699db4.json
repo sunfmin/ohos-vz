@@ -1,6 +1,0 @@
-{
-  "mark": "not",
-  "sentence": "Isolate each project with a static ARM64 musl launcher (`ohdev-enter`) that enters a private mount namespace (plus PID namespace for non-interactive commands), constructs a read-only `tmpfs` rootfs, bind-mounts read-only base userland (`/bin`, `/lib`, `/usr`, `/etc/ssl`) by reusing `/data/tools/ghostty` (falling back to a standalone runtime base on bare images), and bind-mounts read-only Git (`/opt/dev`), Zig (`/opt/zig`), and local read-only sources (`/sources`).",
-  "source": "docs/adr/0004-non-privileged-dev-workspace.md:8",
-  "why": "guest Linux C launcher design enforced by Mac/Tests/Guest/run.sh rather than Swift OpenHarmonyKit"
-}

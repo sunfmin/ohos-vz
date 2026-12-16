@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "**Use overlayfs**: absent in the Oniro 6.6.101 kernel (`/proc/filesystems`), so read-only bind mounts on `tmpfs` are used.",
+  "source": "docs/adr/0004-non-privileged-dev-workspace.md:18",
+  "why": "rejected considered option explaining kernel filesystem constraint"
+}
