@@ -1,0 +1,5 @@
+{
+  "mark": "not",
+  "sentence": "The exception covers only these Core Audio callbacks and their state.",
+  "source": "docs/adr/0002-core-audio-callbacks.md:11"
+}

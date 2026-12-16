@@ -71,6 +71,30 @@ Copy hdc and libusb_shared.dylib from the same SDK toolchains directory there to
 Never share writable images with a running VM. The desktop writes directly to its
 own updater and userdata images.
 
+## Mac speakers and microphone
+
+For the Oniro v7.0.5 image, run from Mac with the same SDK as above.
+
+```sh
+uv run --offline --no-project python Guest/Audio/prepare.py "$native"
+```
+
+Copy `.build/vendor-audio.img` alongside the VM's original `vendor.img`.
+The builder checks the original image digest before installing the two HDI
+adapters into a copy. The VM uses that copy read-only at the next boot.
+Move the copy aside while stopped to return to the original image.
+
+The guest mixer sends 44.1 kHz stereo PCM to the Mac's default output.
+Pair Bluetooth devices with macOS and select the output in Control Center.
+Select the input separately in Sound settings. For microphone access, choose
+设备 → 启用麦克风 each session, allow macOS access and grant the guest app
+its own recording permission. The Mac opens input only during guest reads.
+Turning the menu item off returns silence. Input is mono on both channels.
+
+After `./gate.sh`, run `Tests/Audio/replay.sh` on a Mac with an output device.
+It sends three bursts of digital silence through the playback port and checks
+that Core Audio returns every buffer across idle stops and restarts.
+
 ## Installing an app
 
 After boot, drop one trusted local entry `.hap` onto the window or choose

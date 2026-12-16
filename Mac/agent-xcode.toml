@@ -8,3 +8,7 @@ with = []
 # one of: its gate, factorium.toml, the fits' baselines and rolesmith.toml.
 in_repo = true
 skeleton = 38
+
+[[departure]]
+rule = "gcd"
+adr = "docs/adr/0002-core-audio-callbacks.md"
