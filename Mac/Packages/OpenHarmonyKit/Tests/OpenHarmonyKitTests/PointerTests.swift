@@ -10,6 +10,38 @@ import Testing
     }
 }
 
+@Test func hoverKeepsTheNewestPointAndFlushesBeforeAButton() {
+    let size = CGSize(width: 800, height: 600)
+    func point(_ i: Int) -> Touch {
+        Touch(point: CGPoint(x: Double(i % 800), y: Double(i % 600)), in: size)
+    }
+    var mouse = HoverBuffer()
+    let initial = mouse.offer(point(0))
+    #expect(initial == point(0))
+    for i in 1...2000 {
+        let immediate = mouse.offer(point(i))
+        #expect(immediate == nil)
+    }
+    #expect(mouse.tick() == point(2000))
+    #expect(mouse.offer(point(9)) == nil)
+    #expect(mouse.flush() == point(9))
+    #expect(mouse.tick() == nil)
+    #expect(mouse.offer(point(10)) == point(10))
+}
+
+@Test func resizeRestoresOnlyTheLastHoverStillInsideTheWindow() {
+    var mouse = HoverBuffer()
+    let first = Touch(point: CGPoint(x: 0, y: 0), in: CGSize(width: 800, height: 600))
+    let current = Touch(point: CGPoint(x: 300, y: 300), in: CGSize(width: 800, height: 600))
+    _ = mouse.offer(first)
+    _ = mouse.offer(current)
+    #expect(mouse.reposition() == current)
+    #expect(mouse.tick() == nil)
+    #expect(mouse.reposition() == current)
+    _ = mouse.offer(nil)
+    #expect(mouse.reposition() == nil)
+}
+
 @Test func desktopFollowsEachWindowDimensionWithinThePixelBudget() {
     let size = CGSize(width: 800, height: 600)
     #expect(Viewport(size, scale: 1).command == "echo R 800 600 100 >&3")

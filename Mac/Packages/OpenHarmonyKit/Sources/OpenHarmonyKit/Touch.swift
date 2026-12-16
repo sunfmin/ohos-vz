@@ -15,6 +15,44 @@ public struct Touch: Equatable, Sendable {
     public static let release = "echo U >&3"
 }
 
+// The Mac draws the pointer immediately. Only hover can be coalesced on the
+// way to the guest. A click must never overtake a queued position.
+public struct HoverBuffer: Sendable {
+    private var latest: Touch?
+    private var pending: Touch?
+    private var ticking = false
+    public init() {}
+
+    public mutating func offer(_ position: Touch?) -> Touch? {
+        latest = position
+        guard let position else {
+            pending = nil
+            return nil
+        }
+        if ticking {
+            pending = position
+            return nil
+        }
+        ticking = true
+        return position
+    }
+    public mutating func tick() -> Touch? {
+        if pending == nil { ticking = false }
+        return flush()
+    }
+    public mutating func flush() -> Touch? {
+        defer { pending = nil }
+        return pending
+    }
+
+    // R changes the coordinate space. Follow it with M even when the pointer
+    // has stopped moving, without repeating a press or an earlier drag.
+    public mutating func reposition() -> Touch? {
+        pending = nil
+        return latest
+    }
+}
+
 public struct Viewport: Equatable, Sendable {
     public let width, height: Int
     private let density: Int
