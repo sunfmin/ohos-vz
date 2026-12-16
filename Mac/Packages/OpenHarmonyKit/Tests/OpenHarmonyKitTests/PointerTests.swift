@@ -2,6 +2,35 @@ import Foundation
 import Testing
 @testable import OpenHarmonyKit
 
+@Test func bottomSwipeUsesAdaptiveHomeWithoutStartingASceneBoardGesture() {
+    for (size, down, up) in [
+        (CGSize(width: 920, height: 690), CGPoint(x: 453, y: 685), CGPoint(x: 454, y: 318)),
+        (CGSize(width: 680, height: 900), CGPoint(x: 339, y: 892), CGPoint(x: 339, y: 378))
+    ] {
+        var drag = TouchDrag()
+        #expect(drag.begin(down, in: size).isEmpty)
+        #expect(drag.move(up, in: size).isEmpty)
+        #expect(drag.finish(up, in: size) == [Desktop.home])
+        #expect(drag.cancel().isEmpty)
+    }
+}
+
+@Test func edgeTapsNormalDragsAndResizeCancellationKeepTheirOwnTouches() {
+    let size = CGSize(width: 920, height: 690)
+    let edge = CGPoint(x: 400, y: 683)
+    let middle = CGPoint(x: 390, y: 422)
+    let tap = Touch(point: edge, in: size).command
+    var drag = TouchDrag()
+    _ = drag.begin(edge, in: size)
+    #expect(drag.finish(edge, in: size) == [tap, Touch.release])
+    _ = drag.begin(edge, in: size)
+    #expect(drag.cancel().isEmpty)
+    #expect(drag.finish(middle, in: size).isEmpty)
+    #expect(drag.begin(middle, in: size) == [Touch(point: middle, in: size).command])
+    #expect(drag.move(edge, in: size) == [tap])
+    #expect(drag.cancel() == [Touch.release])
+}
+
 @Test func touchCoordinatesStayAlignedWhenChangingShape() {
     for size in [CGSize(width: 360, height: 720), CGSize(width: 1200, height: 800)] {
         #expect(Touch(point: CGPoint(x: size.width / 4, y: size.height / 2), in: size).move == "echo M 8192 16384 >&3")
