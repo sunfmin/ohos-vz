@@ -13,6 +13,7 @@ final class MetalGPU: NSObject, @MainActor VZCustomVirtioDeviceConfigurationDele
     // Otherwise returning to the boot size reuses the previous viewport in
     // Oniro. The host layer and guest desktop track the actual window.
     private let bootWidth: UInt32, bootHeight: UInt32
+    private var outputSize: CGSize
     private var rect = (width: UInt32(0), height: UInt32(0))
     private var first = true
     private let measure = CommandLine.arguments.contains("--frame-times")
@@ -21,6 +22,7 @@ final class MetalGPU: NSObject, @MainActor VZCustomVirtioDeviceConfigurationDele
     init(display: VZVirtualMachineView, viewport: Viewport) throws {
         bootWidth = UInt32(viewport.width - 8)
         bootHeight = UInt32(viewport.height - 2)
+        outputSize = viewport.pixels
         super.init()
         guard let path = Bundle.main.privateFrameworksPath, ov_init(path) == 0 else {
             throw Failure.renderer
@@ -56,6 +58,7 @@ final class MetalGPU: NSObject, @MainActor VZCustomVirtioDeviceConfigurationDele
     }
     private var backing = [UInt32: Backing]()
     func resize(_ viewport: Viewport) {
+        outputSize = viewport.pixels
         surface.frame = CGRect(origin: .zero, size: viewport.pixels)
         surface.layer?.contentsScale = 1
     }
@@ -173,16 +176,25 @@ final class MetalGPU: NSObject, @MainActor VZCustomVirtioDeviceConfigurationDele
             backing[w[6]] = nil
         case 0x101, 0x102, 0x105, 0x200...0x207:
             if type == 0x207 {
-                guard let uploads = surfaces.uploads(for: w) else { return error() }
+                guard let uploads = surfaces.uploads(for: w, willWrite: ov_invalidate_scale) else {
+                    return error()
+                }
                 for id in uploads {
                     guard let b = backing[id] else { continue }
                     let rc = ov_upload(id, b.base, b.pages.count)
                     guard rc == 0 else { return error(0x1200, rc) }
                 }
+                if let pass = surfaces.scalingPass {
+                    ov_prepare_scale(pass.source, pass.target, bootWidth, bootHeight,
+                                     UInt32(outputSize.width), UInt32(outputSize.height))
+                }
             }
             let count = Int32(w.count)
             let rc = ov_execute(&w, count)
-            guard rc == 0 else { return error(0x1200, rc) }
+            guard rc == 0 else {
+                ov_cancel_scale()
+                return error(0x1200, rc)
+            }
             if type == 0x101 { surfaces.create(w[6]) }
             if type == 0x201 { surfaces.destroyContext(w[4]) }
             if type == 0x102 {

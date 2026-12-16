@@ -142,7 +142,15 @@ static void shader(unsigned id, int n, const char *const *src, const int *length
     fn(id, 1, &fixed, NULL);
     free(data);
 }
+typedef void (*draw_arrays)(unsigned, int, int, int);
+static draw_arrays draw;
+static void draw_strip(unsigned mode, int first, int count, int instances);
 static void *resolve(const char *name) {
+    if (!strcmp(name, "glDrawArraysInstancedARB")) {
+        draw = getproc("glDrawArraysInstanced");
+        if (draw)
+            return draw_strip;
+    }
     if (!strcmp(name, "glShaderSource"))
         return shader;
     void *p = getproc(name);
@@ -237,6 +245,7 @@ int ov_init(const char *path) {
 struct virgl_box {
     uint32_t x, y, z, w, h, d;
 };
+static int submit(uint32_t *commands, uint32_t context, unsigned count);
 void ov_sync(void) {
     if (cur)
         finish();
@@ -271,6 +280,7 @@ int ov_execute(uint32_t *w, int count) {
         return virgl_renderer_resource_create(&args, NULL, 0);
     }
     case 0x102:
+        ov_invalidate_scale(w[6]);
         virgl_renderer_resource_unref(w[6]);
         return 0;
     case 0x105: {
@@ -301,15 +311,17 @@ int ov_execute(uint32_t *w, int count) {
         struct virgl_box box;
         memcpy(&box, w + 6, sizeof box);
         uint64_t off = w[12] + ((uint64_t)w[13] << 32);
-        if (type == 0x205)
+        if (type == 0x205) {
+            ov_invalidate_scale(w[14]);
             return virgl_renderer_transfer_write_iov(w[14], ctx, w[15], w[16], w[17], &box, off, NULL,
                                                      0);
+        }
         return virgl_renderer_transfer_read_iov(w[14], ctx, w[15], w[16], w[17], &box, off, NULL, 0);
     }
     case 0x207:
         if (w[6] % 4 || w[6] / 4 != (uint32_t)(count - 8))
             return -1;
-        return virgl_renderer_submit_cmd(w + 8, ctx, w[6] / 4);
+        return submit(w + 8, ctx, w[6] / 4);
     default:
         return -1;
     }
@@ -330,6 +342,103 @@ static blit copy;
 static check_fb check;
 static swap_buffers swap;
 static query_surface query;
+
+// KMS keeps its boot mode. Repeat only the compositor's final full-screen
+// draw into a window-sized attachment, preserving its shader, transform and
+// colour conversion. The guest framebuffer and normal scanout stay intact.
+static struct {
+    unsigned target, attachment, sampler, width, height, boot_w, boot_h;
+    bool ready;
+} scale;
+static unsigned output_texture, output_width, output_height;
+
+static int submit(uint32_t *commands, uint32_t context, unsigned count) {
+    int rc = virgl_renderer_submit_cmd(commands, context, count);
+    if (!scale.ready || rc)
+        ov_cancel_scale();
+    return rc;
+}
+
+void ov_cancel_scale(void) {
+    scale.target = 0;
+    scale.ready = false;
+}
+
+void ov_invalidate_scale(uint32_t id) {
+    if (scale.target == id)
+        ov_cancel_scale();
+}
+
+void ov_prepare_scale(uint32_t source, uint32_t target, uint32_t boot_w, uint32_t boot_h,
+                      uint32_t width, uint32_t height) {
+    struct virgl_renderer_resource_info src = {0}, dst = {0};
+    if (!target || !width || !height || width > 4096 || height > 4096 ||
+        virgl_renderer_resource_get_info(source, &src) ||
+        virgl_renderer_resource_get_info(target, &dst) || !src.tex_id || !dst.tex_id ||
+        src.width != width || src.height != height ||
+        dst.width != ((boot_w + 63) & ~63u) || dst.height != ((boot_h + 63) & ~63u))
+        return;
+    scale = (typeof(scale)){target, dst.tex_id, src.tex_id, width, height, boot_w, boot_h, false};
+}
+
+static void draw_strip(unsigned mode, int first, int count, int instances) {
+    draw(mode, first, count, instances);
+    if (!scale.target || scale.ready || mode != 5 || first || count != 4 || instances != 1)
+        return;
+
+    void (*get)(unsigned, int *) = getproc("glGetIntegerv");
+    unsigned char (*enabled)(unsigned) = getproc("glIsEnabled");
+    void (*viewport)(int, int, int, int) = getproc("glViewport");
+    int view[4], fb, sampler, attachment, mask[4];
+    get(0x0ba2, view); // VIEWPORT
+    get(0x8ca6, &fb); // DRAW_FRAMEBUFFER_BINDING
+    get(0x8069, &sampler);
+    get(0x0c23, mask); // COLOR_WRITEMASK
+    if (!mask[0] || !mask[1] || !mask[2] || !mask[3] ||
+        !fb || sampler != scale.sampler || view[0] || view[1] ||
+        view[2] != scale.boot_w || view[3] != scale.boot_h ||
+        enabled(0x0c11) || enabled(0x0b71) || enabled(0x0b90))
+        return;
+    const unsigned draw_fb = 0x8ca9, color = 0x8ce0, texture = 0x0de1;
+    ((void (*)(unsigned, unsigned, unsigned, int *))getproc("glGetFramebufferAttachmentParameteriv"))(
+        draw_fb, color, 0x8cd1, &attachment);
+    if (attachment != scale.attachment)
+        return;
+
+    if (output_width != scale.width || output_height != scale.height) {
+        bind_fb bind_texture = getproc("glBindTexture");
+        if (!output_texture)
+            ((void (*)(int, unsigned *))getproc("glGenTextures"))(1, &output_texture);
+        if (!output_texture)
+            return;
+        bind_texture(texture, output_texture);
+        typedef void (*allocate)(unsigned, int, int, int, int, int, unsigned, unsigned, const void *);
+        ((allocate)getproc("glTexImage2D"))(texture, 0, 0x8058, scale.width, scale.height, 0,
+                                          0x1908, 0x1401, NULL);
+        bind_texture(texture, sampler);
+        output_width = scale.width;
+        output_height = scale.height;
+    }
+    // Framebuffer names are local to each renderer context. Only the texture
+    // is shared with the EGL presentation context.
+    unsigned temp = 0;
+    ((void (*)(int, unsigned *))getproc("glGenFramebuffers"))(1, &temp);
+    if (!temp)
+        return;
+    bind(draw_fb, temp);
+    attach(draw_fb, color, texture, output_texture, 0);
+    if (check(draw_fb) == 0x8cd5) {
+        const float black[] = {0, 0, 0, 1};
+        ((void (*)(unsigned, int, const float *))getproc("glClearBufferfv"))(0x1800, 0, black);
+        viewport(0, 0, scale.width, scale.height);
+        draw(mode, first, count, instances);
+        viewport(0, 0, view[2], view[3]);
+        scale.ready = true;
+    }
+    bind(draw_fb, fb);
+    ((void (*)(int, const unsigned *))getproc("glDeleteFramebuffers"))(1, &temp);
+}
+
 int ov_window(void *layer) {
     typedef void *(*win_fn)(void *, void *, void *, const int *);
     win_fn make_window = getproc("eglCreateWindowSurface");
@@ -347,6 +456,10 @@ int ov_window(void *layer) {
     return 0;
 }
 void ov_reset(void) {
+    ov_cancel_scale();
+    if (cur && output_texture)
+        ((void (*)(int, const unsigned *))getproc("glDeleteTextures"))(1, &output_texture);
+    output_texture = output_width = output_height = 0;
     if (screen)
         destroy(display, screen);
     screen = NULL;
@@ -379,6 +492,13 @@ int ov_present(uint32_t id, uint32_t width, uint32_t height) {
     int w = 0, h = 0;
     query(display, window, 0x3057, &w);
     query(display, window, 0x3056, &h);
+    if (scale.ready && id == scale.target && info.tex_id == scale.attachment &&
+        width == scale.boot_w && height == scale.boot_h && w == scale.width && h == scale.height) {
+        info.tex_id = output_texture;
+        width = output_width;
+        height = output_height;
+    }
+    ov_cancel_scale();
     bind(0x8ca8, readFBO);
     attach(0x8ca8, 0x8ce0, 0xde1, info.tex_id, 0);
     int rc = -2;

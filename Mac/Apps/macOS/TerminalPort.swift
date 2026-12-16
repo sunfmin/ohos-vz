@@ -20,6 +20,7 @@ final class TerminalPort {
     private var copyDeadline: Date?
     private(set) var active = false
     var focus: () -> Void = {}
+    var visibilityChanged: (Bool) -> Void = { _ in }
 
     init() {
         let handle = input.fileHandleForWriting
@@ -45,6 +46,7 @@ final class TerminalPort {
         for event in stream.receive(data) {
             switch event {
             case .focus(let enabled):
+                if active != enabled { visibilityChanged(enabled) }
                 active = enabled
                 copyDeadline = nil
                 if enabled { focus() }

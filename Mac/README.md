@@ -4,8 +4,9 @@ The AppKit window runs an ARM64 Oniro development image in Virtualization.framew
 Drag any edge. At boot, the virtio display uses the window's backing pixels
 within a 3840-pixel edge and a 4K pixel budget. On resize the host requests a
 new virtio mode and updates the guest's logical resolution. This Oniro image
-keeps the boot mode until the next launch. For the sharpest text after a
-large resize, quit and reopen at the new size. The host draws the arrow, forwards its position
+keeps the boot mode. The [Metal build](Metal/README.md) can present the final
+compositor pass at the new resolution. With the standard VZ display, reopen
+the window at its new size for the sharpest text. The host draws the arrow, forwards its position
 to OpenHarmony and maps clicks, drags and scrolling to one touchscreen contact.
 Right click goes back. Use ⌘1 for Home, ⌘2 for Ghostty, ⌘3 for the original
 system launcher and ⌘[ for Back. The adaptive home screen is an ArkUI app.
@@ -59,7 +60,9 @@ The helper links against platform APIs in the tested image. Rebuild and check th
 signatures when changing images. At boot the app uses HDC to start the helper
 after checking the serial session ID. If HDC cannot connect directly, the app
 offers a single loopback connection via macOS nc to the same guest. Interactive
-events travel over the VM consoles.
+events travel over the VM consoles. The host sends the Mac time zone during
+boot. When the input helper exits, the guest replaces its FIFO and restarts
+the helper. The host restores the current viewport and discards stale input.
 
 After a clean shutdown, place private copies of Image, ramdisk.img, system.img,
 vendor.img, updater.img and the prepared userdata.img under
@@ -105,7 +108,8 @@ the page is visible. It never evaluates input as a host or guest script.
 
 Prepare an ARM64 Alpine userland at /data/tools/ghostty in the guest with
 Ghostty, Xvnc, Openbox, X11, D-Bus, Mesa software rendering, xclip, xauth,
-xset, mcookie, BusyBox applets, fonts and their dependencies. Mount points
+xset, mcookie, BusyBox applets, fonts and their dependencies. Include xdotool
+to minimize the hidden X11 window while its shell keeps running. Mount points
 include dev, proc, sys, tmp, run and oh. Build the bridge from Mac with
 
 ```sh

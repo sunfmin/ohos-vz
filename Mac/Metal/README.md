@@ -29,7 +29,10 @@ Launch the executable with `--frame-times` to log completed EGL swaps in
 monotonic nanoseconds. These measure submission to the window. Check Calculator
 digits, a CPU-written surface in Ghostty and repeated resizes back to the
 original size. The guest retains its initial DRM timing. The ArkUI desktop and
-the Metal layer resize on a 64-pixel grid. Extreme resizing can resample text.
+the Metal layer resize on a 64-pixel grid. When Oniro scales a complete frame
+to the boot mode in one draw, the host repeats that draw at the new size.
+It uses the result only for a matching scanout. Other passes and frames in
+transition use the normal DRM buffer, so some text can still be resampled.
 
 From the repository root run
 `Mac/Tests/Metal/bench.sh "$target" "$native" "$angle" --software`

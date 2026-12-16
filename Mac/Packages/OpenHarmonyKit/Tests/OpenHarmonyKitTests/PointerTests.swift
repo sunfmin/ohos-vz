@@ -35,6 +35,22 @@ import Testing
     #expect(Desktop.key(code: 36, text: "\r") == "uinput -K -d 2054 -u 2054")
 }
 
+@Test func onlyGuestNotificationReopensInputAfterTheHelperRestarts() {
+    var console = Readiness()
+    #expect(console.didRestart(Data("# echo OHVZ_INPUT_REOPEN\r\nnoise\nOHVZ_INPUT_".utf8)) == false)
+    #expect(console.didRestart(Data("REOPEN\r\n# ".utf8)) == true)
+    #expect(console.didRestart(Data("OHVZ_INPUT_REOPENED\n".utf8)) == false)
+}
+
+@Test func onlyTimeZoneIdentifiersCanReachTheConsole() {
+    for id in ["Asia/Shanghai", "America/Argentina/Buenos_Aires", "Etc/GMT+8", "UTC"] {
+        #expect(Desktop.timeZone(id)?.contains(id) == true)
+    }
+    for id in ["", "Asia/Shanghai;reboot", "UTC\nexit", "$(pwd)", "../a", "/foo", "foo bar"] {
+        #expect(Desktop.timeZone(id) == nil)
+    }
+}
+
 @Test func nativeGraphicsDoesNotExposePaddedRowsOrColumns() {
     for size in [CGSize(width: 920, height: 690), CGSize(width: 520, height: 772),
                  CGSize(width: 1120, height: 680), CGSize(width: 3000, height: 2200)] {
