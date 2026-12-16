@@ -13,7 +13,13 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
     private var readiness = Readiness()
     var onStatus: (String?) -> Void = { _ in }
 
+    #if OHVZ_GPU
+    private var metal: MetalGPU?
+    static let folder = URL.applicationSupportDirectory.appending(
+        path: "com.sunfmin.openharmony.gpu", directoryHint: .isDirectory)
+    #else
     static let folder = URL.applicationSupportDirectory.appending(path: "com.sunfmin.openharmony", directoryHint: .isDirectory)
+    #endif
 
     var onScanout: (CGSize) -> Void = { _ in }
 
@@ -42,10 +48,16 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
         net.attachment = VZNATNetworkDeviceAttachment()
         c.networkDevices = [net]
         c.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+        #if OHVZ_GPU
+        let gpu = try MetalGPU(display: display, viewport: viewport)
+        metal = gpu
+        c.customVirtioDevices = [gpu.configuration()]
+        #else
         let gpu = VZVirtioGraphicsDeviceConfiguration()
         gpu.scanouts = [VZVirtioGraphicsScanoutConfiguration(
             widthInPixels: viewport.width, heightInPixels: viewport.height)]
         c.graphicsDevices = [gpu]
+        #endif
         try c.validate()
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
@@ -56,7 +68,9 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
         vm = machine
         machine.delegate = self
         machine.graphicsDevices.first?.displays.first?.addObserver(self)
+        #if !OHVZ_GPU
         display.virtualMachine = machine
+        #endif
         machine.start { [weak self] result in
             switch result {
             case .success: self?.prepare()
@@ -81,6 +95,10 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
 
     private func applyViewport() {
         guard !stopping, let viewport else { return }
+        #if OHVZ_GPU
+        onScanout(viewport.pixels)
+        metal?.resize(viewport)
+        #endif
         if let display {
             let current = display.sizeInPixels
             onScanout(current)

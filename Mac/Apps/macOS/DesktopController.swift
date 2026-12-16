@@ -234,7 +234,11 @@ final class DesktopController: NSViewController {
     private var pendingResize: Task<Void, Never>?
     private var previous: Viewport?
     var viewport: Viewport {
+        #if OHVZ_GPU
+        Viewport(touch.bounds.size, scale: view.window?.backingScaleFactor ?? 1, metal: true)
+        #else
         Viewport(touch.bounds.size, scale: view.window?.backingScaleFactor ?? 1)
+        #endif
     }
 
     override func viewDidLayout() {

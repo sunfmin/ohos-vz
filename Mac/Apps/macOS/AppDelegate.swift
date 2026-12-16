@@ -18,7 +18,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if NSClassFromString("XCTestCase") != nil || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
         let screen = DesktopController(machine: machine)
         let window = NSWindow(contentViewController: screen)
+        #if OHVZ_GPU
+        window.title = "OpenHarmony GPU"
+        #else
         window.title = "OpenHarmony"
+        #endif
         window.contentMinSize = DesktopController.minimumSize
         let area = window.screen?.visibleFrame.size ?? CGSize(width: 1280, height: 900)
         window.setContentSize(CGSize(width: min(920, area.width - 80), height: min(738, area.height - 90)))

@@ -19,14 +19,18 @@ public struct Viewport: Equatable, Sendable {
     public let width, height: Int
     private let density: Int
     public var pixels: CGSize { CGSize(width: Double(width), height: Double(height)) }
-    public init(_ size: CGSize, scale backingScale: CGFloat) {
+    public init(_ size: CGSize, scale backingScale: CGFloat, metal: Bool = false) {
         // Limit both the longest edge and total memory of the guest's software buffers.
         let scale = min(backingScale, 3840 / max(1, size.width, size.height),
                         sqrt(8_294_400 / max(1, size.width * size.height)))
         // The guest's DRM timing rounds virtual monitor widths down to 8 pixels.
         // Give the renderer and the device identical dimensions at boot.
-        width = max(8, Int(size.width * scale / 8) * 8)
-        height = max(2, Int(size.height * scale / 2) * 2)
+        // This guest samples native GPU buffers with the padded 64-pixel stride.
+        // Match the compositor size to it so no padding reaches the desktop.
+        let dx = metal ? 64 : 8
+        let dy = metal ? 64 : 2
+        width = max(dx, Int(size.width * scale) / dx * dx)
+        height = max(dy, Int(size.height * scale) / dy * dy)
         density = min(200, max(100, Int((scale * 100).rounded())))
     }
     public var command: String { "echo R \(width) \(height) \(density) >&3" }
