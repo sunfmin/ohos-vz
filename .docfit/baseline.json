@@ -1,0 +1,22 @@
+{
+  "Mac/Metal/README.md": {
+    "paragraph": 811
+  },
+  "Mac/README.md": {
+    "bytes": 10245,
+    "measurements": 2,
+    "paragraph": 982
+  },
+  "README.md": {
+    "measurements": 7,
+    "paragraph": 607,
+    "pointers": [
+      "run-ohos.sh",
+      "run.sh",
+      "tools/revtun"
+    ]
+  },
+  "bench/sieve/README.md": {
+    "measurements": 2
+  }
+}

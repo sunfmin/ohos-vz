@@ -1,0 +1,8 @@
+# This repo's documents, each under its kind (`docfit check --help`).
+[documents]
+"Mac/GLOSSARY.md" = "glossary"
+"Mac/Metal/README.md" = "readme"
+"Mac/README.md" = "readme"
+"Mac/docs/adr/*.md" = "adr"
+"README.md" = "readme"
+"bench/sieve/README.md" = "readme"

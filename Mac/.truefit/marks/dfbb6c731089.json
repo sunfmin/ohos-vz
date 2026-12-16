@@ -1,0 +1,5 @@
+{
+  "mark": "not",
+  "sentence": "`./slow.sh` (`[gate] slow`) runs only release builds not covered by `./gate.sh`: `./scripts/build-launcher.sh` with virtualization entitlement verification and a macOS Release build of `OpenHarmonyMac`.",
+  "source": "docs/adr/0003-root-factorium-gate-and-guest-tests.md:8"
+}

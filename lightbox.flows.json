@@ -1,0 +1,19 @@
+{
+  "kind": "lightbox.flows",
+  "version": 1,
+  "language": "en",
+  "flows": [
+    {
+      "name": "Boot the OpenHarmony desktop",
+      "description": "A developer opens the Mac app and sees the guest desktop window starting with its navigation bar",
+      "steps": [
+        {
+          "name": "Wait for the guest to boot",
+          "description": "The desktop window shows the startup status and the footer buttons for Back, Home and Ghostty",
+          "screen": "desktop",
+          "state": "starting"
+        }
+      ]
+    }
+  ]
+}
