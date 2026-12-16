@@ -25,6 +25,11 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
 
     func boot(into display: VZVirtualMachineView, viewport: Viewport) throws {
         self.viewport = viewport
+        terminal.visibilityChanged = { [weak self] visible in
+            self?.send(Desktop.terminalVisible(visible))
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(syncTimeZone),
+            name: .NSSystemTimeZoneDidChange, object: nil)
         onScanout(viewport.pixels)
         let c = VZVirtualMachineConfiguration()
         let loader = VZLinuxBootLoader(kernelURL: Self.folder.appending(path: "Image"))
@@ -118,7 +123,16 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
     }
 
     private func consume(_ data: Data) {
-        guard waitingForAddress, !stopping, let address = readiness.received(data) else { return }
+        guard !stopping else { return }
+        if ready {
+            if readiness.didRestart(data) {
+                write("exec 3<>/dev/ohvz-input")
+                if let viewport { send(viewport.command) }
+                NSLog("OpenHarmony input reconnected")
+            }
+            return
+        }
+        guard waitingForAddress, let address = readiness.received(data) else { return }
         waitingForAddress = false
         startup?.cancel()
         let tool = Self.folder.appending(path: "hdc")
@@ -138,10 +152,17 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
                 NSLog("OpenHarmony HDC %@", self.relay?.target ?? address)
                 self.write("exec 3<>/dev/ohvz-input")
                 self.ready = true
+                self.write(Desktop.configureTerminal)
                 self.applyViewport()
                 self.send(Desktop.home)
                 self.onStatus(nil)
                 NSLog("OpenHarmony desktop ready")
+                // Xvnc and the first GTK window start asynchronously at boot.
+                for delay in [1, 2, 3] {
+                    try await Task.sleep(for: .seconds(delay))
+                    if self.terminal.active { break }
+                    self.send(Desktop.terminalVisible(false))
+                }
             } catch {
                 if !Task.isCancelled { self?.onStatus(error.localizedDescription) }
             }
@@ -151,8 +172,18 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
     func send(_ command: String) {
         if ready && !stopping { write(command) }
     }
+    @objc private func syncTimeZone() {
+        if !stopping, let command = Desktop.timeZone(TimeZone.autoupdatingCurrent.identifier) {
+            write(command)
+        }
+    }
     private func prepare() {
         startup = Task { [weak self] in
+            // Set the persistent parameter before TimeService caches the zone.
+            for _ in 0..<6 {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                self?.syncTimeZone()
+            }
             for _ in 0..<60 {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 guard let self else { return }

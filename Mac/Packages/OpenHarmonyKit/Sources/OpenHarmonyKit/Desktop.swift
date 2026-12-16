@@ -12,6 +12,27 @@ public enum Desktop {
     public static let home = "echo H >&3"
     public static let systemHome = "uitest uiInput keyEvent Home"
     public static let terminal = "echo G >&3"
+    public static func timeZone(_ id: String) -> String? {
+        guard !id.isEmpty, !id.hasPrefix("/"), !id.contains(".."),
+              id.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0)
+                  || (48...57).contains($0) || "_+-/".utf8.contains($0) }),
+              TimeZone(identifier: id) != nil else { return nil }
+        return "[ \"$(param get persist.time.timezone | xargs)\" = '\(id)' ] || param set persist.time.timezone '\(id)'"
+    }
+
+    // Xvnc keeps repainting even when the guest disconnects its only viewer.
+    // Remember just the visible Ghostty window. Keep its shell and PTY running.
+    public static let configureTerminal = [
+        #"ohx() { nsenter -t "$p" -m -- chroot /data/tools/ghostty /bin/busybox env -i DISPLAY=:8 HOME=/root XAUTHORITY=/root/.Xauthority PATH=/bin:/usr/bin xdotool "$@"; }"#,
+        #"ohterm() { p=$(pidof ghostty) || return; if [ "$1" = show ]; then if [ "$p" = "$ohpid" ] && [ -n "$ohwin" ]; then ohx windowactivate "$ohwin" && ohwin=; fi; return; fi"#,
+        #"[ "$p" = "$ohpid" ] && [ -n "$ohwin" ] && return; w=$(ohx search --onlyvisible --class ghostty | head -1)"#,
+        #"[ -n "$w" ] && ohx windowminimize "$w" && ohwin=$w && ohpid=$p; }"#
+    ].joined(separator: "; ")
+
+    public static func terminalVisible(_ visible: Bool) -> String {
+        visible ? "ohterm show" : "ohterm hide"
+    }
+
     public static func startup(token: String) -> String {
         [
             "if param get bootevent.boot.completed | grep -q true; then if [ ! -f /dev/ohvz-session ]; then sleep 1",
@@ -20,12 +41,21 @@ public enum Desktop {
         ].joined(separator: "; ")
     }
     public static func bootstrap(token: String) -> String {
+        // Rotate the FIFO before notifying the console. Touches written while
+        // the reader was down must never arrive on the new touchscreen.
+        let supervise = [
+            "failures=0", "while [ $failures -lt 3 ]; do /data/tools/ohvz-desktop >/dev/ohvz-status 2>&1",
+            "if grep -q ^OHVZ_TOUCH_READY$ /dev/ohvz-status; then failures=0; else failures=$((failures+1)); fi",
+            "[ $failures -lt 3 ] || exit 1", "sleep .2",
+            "mkfifo /dev/ohvz-new && mv -f /dev/ohvz-new /dev/ohvz-input || exit 1",
+            #"printf "\nOHVZ_INPUT_REOPEN\n" >/dev/hvc0"#, "done"
+        ].joined(separator: "; ")
         // Verify the VM before launching anything on the developer connection.
-        [
+        return [
             "test \"$(cat /dev/ohvz-session)\" = \(token) || exit 1",
             "umask 077", "if [ ! -p /dev/ohvz-input ]; then mkfifo /dev/ohvz-input || exit 1", "fi",
-            "if ! pidof ohvz-desktop >/dev/null; then : > /dev/ohvz-status",
-            "(nohup /data/tools/ohvz-desktop </dev/null >/dev/ohvz-status 2>&1 &)",
+            "if mkdir /dev/ohvz-monitor 2>/dev/null; then : > /dev/ohvz-status",
+            "(nohup sh -c '\(supervise)' </dev/null >/dev/null 2>&1 &)",
             "fi", "n=0", "while [ $n -lt 25 ]; do if grep -q '^OHVZ_TOUCH_READY$' /dev/ohvz-status; then echo OHVZ_TOUCH_READY",
             "break", "fi", "n=$((n+1))", "sleep .1", "done"
         ].joined(separator: "; ")
@@ -46,11 +76,17 @@ public enum Desktop {
 public struct Readiness: Sendable {
     private var partial = ""
     public init() {}
-    public mutating func received(_ data: Data) -> String? {
+    private mutating func completeLines(_ data: Data) -> ArraySlice<String> {
         partial += String(decoding: data, as: UTF8.self).replacingOccurrences(of: "\r", with: "")
         let lines = partial.components(separatedBy: "\n")
         partial = String((lines.last ?? "").suffix(128))
-        for line in lines.dropLast() where line.hasPrefix("OHVZ_IP=192.168.") {
+        return lines.dropLast()
+    }
+    public mutating func didRestart(_ data: Data) -> Bool {
+        completeLines(data).contains("OHVZ_INPUT_REOPEN")
+    }
+    public mutating func received(_ data: Data) -> String? {
+        for line in completeLines(data) where line.hasPrefix("OHVZ_IP=192.168.") {
             let address = line.dropFirst("OHVZ_IP=".count)
             let parts = address.split(separator: ".", omittingEmptySubsequences: false)
             if parts.count == 4 && parts.allSatisfy({ UInt8($0).map(String.init) == String($0) }) {
