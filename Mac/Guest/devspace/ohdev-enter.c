@@ -221,7 +221,7 @@ static void resolve_exec_path(const char *cmd, bool agent_guard, char *out, size
         return;
     }
     static const char *const agent_dirs[] = {
-        "/opt/agent/bin", "/opt/codex/bin", "/opt/dev/bin", "/opt/zig", "/usr/bin", "/bin"
+        "/opt/agent/guard-bin", "/opt/codex/bin", "/opt/dev/bin", "/opt/zig", "/usr/bin", "/bin"
     };
     static const char *const std_dirs[] = {
         "/opt/dev/bin", "/opt/zig", "/opt/codex/bin", "/usr/bin", "/bin"
@@ -252,8 +252,8 @@ static void drop_privileges(uid_t uid, gid_t gid) {
 
 static void usage(void) {
     fprintf(stderr,
-            "Usage: ohdev-enter [--host-root DIR] [--project NAME] [--policy FILE]\n"
-            "                   [--codex-auth DIR] [--task-id ID] [--audit-fd N]\n"
+            "Usage: ohdev-enter [--host-root DIR] [--project NAME] [--policy FILE | --policy-dir DIR]\n"
+            "                   [--workdir DIR] [--codex-auth DIR] [--task-id ID] [--audit-fd N]\n"
             "                   [--agent-guard] [--shell | -- CMD [ARGS...]]\n");
     _exit(2);
 }
@@ -262,6 +262,8 @@ int main(int argc, char **argv) {
     const char *host_root = "/";
     const char *project_arg = NULL;
     const char *policy_file = NULL;
+    const char *policy_dir = NULL;
+    const char *workdir_arg = NULL;
     const char *codex_auth_dir = NULL;
     const char *task_id = NULL;
     int audit_fd = -1;
@@ -279,6 +281,12 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--policy") == 0) {
             if (++i >= argc) usage();
             policy_file = argv[i];
+        } else if (strcmp(argv[i], "--policy-dir") == 0) {
+            if (++i >= argc) usage();
+            policy_dir = argv[i];
+        } else if (strcmp(argv[i], "--workdir") == 0) {
+            if (++i >= argc) usage();
+            workdir_arg = argv[i];
         } else if (strcmp(argv[i], "--codex-auth") == 0) {
             if (++i >= argc) usage();
             codex_auth_dir = argv[i];
@@ -396,9 +404,9 @@ int main(int argc, char **argv) {
         for (int ei = 0; ei < env_count; ++ei) {
             if (strncmp(envp[ei], "PATH=", 5) == 0) {
                 snprintf(env_storage[ei], 256,
-                         "PATH=/opt/agent/bin:/opt/codex/bin:/opt/dev/bin:/opt/zig:/usr/bin:/bin");
+                         "PATH=/opt/agent/guard-bin:/opt/codex/bin:/opt/dev/bin:/opt/zig:/usr/bin:/bin");
             } else if (strncmp(envp[ei], "SHELL=", 6) == 0) {
-                snprintf(env_storage[ei], 256, "SHELL=/opt/agent/bin/ohdev-sh");
+                snprintf(env_storage[ei], 256, "SHELL=/opt/agent/guard-bin/ohdev-sh");
             }
         }
         snprintf(env_storage[env_count], 256, "OHDEV_POLICY=/etc/ohdev/policy.json");
@@ -571,11 +579,15 @@ int main(int argc, char **argv) {
         bind_mount(src, dst, true);
     }
 
-    if (policy_file && is_real_file(policy_file)) {
+    if (policy_dir && is_real_dir(policy_dir)) {
+        snprintf(dst, sizeof(dst), "%s/etc/ohdev", mnt_dir);
+        mkdir_checked(dst, 0755);
+        bind_mount(policy_dir, dst, true);
+    } else if (policy_file && is_real_file(policy_file)) {
         snprintf(dst, sizeof(dst), "%s/etc/ohdev", mnt_dir);
         mkdir_checked(dst, 0755);
         snprintf(dst, sizeof(dst), "%s/etc/ohdev/policy.json", mnt_dir);
-        copy_file_if_present_sized(policy_file, dst, 0644, 65536, 0, 0, false);
+        copy_file_if_present_sized(policy_file, dst, 0644, 262144, 0, 0, false);
     }
 
     snprintf(dst, sizeof(dst), "%s/etc", mnt_dir);
@@ -673,7 +685,20 @@ int main(int argc, char **argv) {
 
     if (chdir(mnt_dir) != 0) die_errno("chdir newroot");
     if (chroot(".") != 0) die_errno("chroot");
-    if (chdir("/workspace") != 0) die_errno("chdir /workspace");
+    if (workdir_arg && workdir_arg[0]) {
+        char target_wd[PATH_MAX];
+        if (workdir_arg[0] == '/') {
+            snprintf(target_wd, sizeof(target_wd), "%s", workdir_arg);
+        } else {
+            snprintf(target_wd, sizeof(target_wd), "/workspace/%s", workdir_arg);
+        }
+        if (!ohdev_path_within_root("/workspace", target_wd)) {
+            die_msg("workdir escapes /workspace");
+        }
+        if (chdir(target_wd) != 0) die_errno("chdir workdir");
+    } else {
+        if (chdir("/workspace") != 0) die_errno("chdir /workspace");
+    }
 
     drop_privileges((uid_t)meta.uid, (gid_t)meta.gid);
 

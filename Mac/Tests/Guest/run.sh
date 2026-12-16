@@ -20,9 +20,6 @@ clang -std=c11 -Wall -Wextra -Werror -O2 "$here/devspace_test.c" -o "$out/devspa
 clang -std=c11 -Wall -Wextra -Werror -O2 "$here/app_release_test.c" -o "$out/app_release_test"
 "$out/app_release_test"
 
-clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/agent_test.cpp" -o "$out/agent_test"
-"$out/agent_test" "$mac/Tests/standins/codex-standin"
-
 clang++ -std=c++17 -Wall -Wextra -Werror -O2 "$mac/Guest/agent/ohdev-guard.cpp" -o "$out/ohdev-guard"
 "$out/ohdev-guard" --check "zig build test" >/dev/null
 if "$out/ohdev-guard" --check "git push origin main" >/dev/null 2>&1; then
@@ -33,6 +30,17 @@ if "$out/ohdev-guard" --check "cat /run/codex-home/auth.json" >/dev/null 2>&1; t
 	echo "ohdev-guard failed to block auth.json read" >&2
 	exit 1
 fi
+if "$out/ohdev-guard" --check "sh -c 'git push origin main'" >/dev/null 2>&1; then
+	echo "ohdev-guard failed to block nested sh -c git push" >&2
+	exit 1
+fi
+if "$out/ohdev-guard" --check "echo '{}' > .ohdev/policy.json" >/dev/null 2>&1; then
+	echo "ohdev-guard failed to block policy file tamper" >&2
+	exit 1
+fi
+
+clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/agent_test.cpp" -o "$out/agent_test"
+"$out/agent_test" "$mac/Tests/standins/codex-standin" "$out/ohdev-guard"
 
 # Check syntax of guest POSIX shell scripts without executing them.
 for script in \

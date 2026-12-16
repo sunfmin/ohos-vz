@@ -45,7 +45,9 @@ void test_redactor() {
     std::string raw =
         "key=sk-proj-abcdef1234567890 auth=Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig1234567890 "
         "{\"access_token\":\"tok_secret_value\",\"refresh_token\":\"ref_secret_value\",\"OPENAI_API_KEY\":\"sk-live-9876543210abcd\"} "
-        "CODEX_API_KEY=my-secret-key-999";
+        "CODEX_API_KEY=my-secret-key-999 GITHUB_TOKEN=ghp_1234567890abcdef "
+        "https://alice:urlpass9876@git.example.com/org/repo.git --password supersecretpw "
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nPRIVATEKEYBODY12345\n-----END OPENSSH PRIVATE KEY-----";
     std::string safe = ohagent::Redactor::redact(raw);
     assert(safe.find("sk-proj-abcdef1234567890") == std::string::npos);
     assert(safe.find("eyJhbGciOiJIUzI1NiJ9") == std::string::npos);
@@ -53,6 +55,10 @@ void test_redactor() {
     assert(safe.find("ref_secret_value") == std::string::npos);
     assert(safe.find("sk-live-9876543210abcd") == std::string::npos);
     assert(safe.find("my-secret-key-999") == std::string::npos);
+    assert(safe.find("ghp_1234567890abcdef") == std::string::npos);
+    assert(safe.find("urlpass9876") == std::string::npos);
+    assert(safe.find("supersecretpw") == std::string::npos);
+    assert(safe.find("PRIVATEKEYBODY12345") == std::string::npos);
     assert(safe.find("[REDACTED") != std::string::npos);
 }
 
@@ -375,14 +381,419 @@ void test_end_to_end_agent_service(const std::string& standin_path) {
     run_cmd("rm -rf '" + root + "'");
 }
 
+void test_project_permissions_isolation_scope_revoke_and_system_rollback(
+    const std::string& standin_path,
+    const std::string& guard_bin_path) {
+    char tmpl[] = "/tmp/ohagent-projpol-XXXXXX";
+    char* tmpdir = ::mkdtemp(tmpl);
+    assert(tmpdir != nullptr);
+    std::string root(tmpdir);
+
+    std::string dev_root = root + "/dev";
+    std::string state_dir = dev_root + "/agent";
+    std::string auth_dir = dev_root + "/auth/codex";
+
+    // Two distinct projects containing two SAME-NAMED repositories ("same-app").
+    std::string proj_a_ws = dev_root + "/projects/team-a/workspace";
+    std::string proj_b_ws = dev_root + "/projects/team-b/workspace";
+    std::string repo_a = proj_a_ws + "/same-app";
+    std::string repo_b = proj_b_ws + "/same-app";
+    std::string remote_a = root + "/isolated-remote-a.git";
+    std::string remote_b = root + "/isolated-remote-b.git";
+    std::string outside_dir = root + "/outside-secret";
+
+    ohagent::ensure_dir_recursive(repo_a, 0700);
+    ohagent::ensure_dir_recursive(repo_b, 0700);
+    ohagent::ensure_dir_recursive(dev_root + "/projects/team-a/home", 0700);
+    ohagent::ensure_dir_recursive(dev_root + "/projects/team-b/home", 0700);
+    ohagent::ensure_dir_recursive(outside_dir, 0700);
+    write_file_text(dev_root + "/projects/team-a/meta", "name=team-a\nuid=50001\ngid=50001\n");
+    write_file_text(dev_root + "/projects/team-b/meta", "name=team-b\nuid=50002\ngid=50002\n");
+    write_file_text(outside_dir + "/secret.txt", "OUTSIDE_SECRET_DATA\n");
+
+    // Initialize isolated local bare remotes (NEVER any real external remote).
+    assert(run_cmd("git init --bare '" + remote_a + "' >/dev/null 2>&1") == 0);
+    assert(run_cmd("git init --bare '" + remote_b + "' >/dev/null 2>&1") == 0);
+
+    auto init_repo = [&](const std::string& rdir) {
+        write_file_text(rdir + "/app.txt", "v1\n");
+        assert(run_cmd("git -C '" + rdir + "' init -b main >/dev/null 2>&1") == 0);
+        assert(run_cmd("git -C '" + rdir + "' config user.name Dev && git -C '" + rdir + "' config user.email dev@local") == 0);
+        assert(run_cmd("git -C '" + rdir + "' add . && git -C '" + rdir + "' commit -m init >/dev/null 2>&1") == 0);
+        assert(run_cmd("git -C '" + rdir + "' remote add local-origin '" + remote_a + "'") == 0);
+        assert(run_cmd("git -C '" + rdir + "' remote add other-remote '" + remote_b + "'") == 0);
+    };
+    init_repo(repo_a);
+    init_repo(repo_b);
+
+    // Symlink escape inside repo_a pointing outside workspace.
+    assert(::symlink((outside_dir + "/secret.txt").c_str(), (repo_a + "/escape-link.txt").c_str()) == 0);
+
+    ohagent::ServiceConfig cfg;
+    cfg.dev_root = dev_root;
+    cfg.state_dir = state_dir;
+    cfg.auth_dir = auth_dir;
+    cfg.codex_bin = standin_path;
+    cfg.ohdev_guard_bin = guard_bin_path;
+    cfg.direct_exec = true;
+
+    std::string pid_a;
+    std::string pid_b;
+    std::string commit_rule_id;
+    std::string push_rule_id;
+
+    {
+        ohagent::AgentService svc(cfg);
+
+        // Create tasks for team-a and team-b (both have repo_name == "same-app").
+        ohagent::Json ca = ohagent::Json::object();
+        ca["op"] = "create_task";
+        ca["project"] = "team-a";
+        ca["task_id"] = "task-a";
+        auto ra = svc.handle_request(ca);
+        assert(ra.get_bool("ok"));
+        pid_a = ra.get("task")->get("policy")->get_string("project_identity");
+        assert(ra.get("task")->get_string("repo_name") == "same-app");
+
+        ohagent::Json cb = ohagent::Json::object();
+        cb["op"] = "create_task";
+        cb["project"] = "team-b";
+        cb["task_id"] = "task-b";
+        auto rb = svc.handle_request(cb);
+        assert(rb.get_bool("ok"));
+        pid_b = rb.get("task")->get("policy")->get_string("project_identity");
+        assert(rb.get("task")->get_string("repo_name") == "same-app");
+
+        // 1. Two same-named repos MUST have distinct trusted identities!
+        assert(!pid_a.empty() && !pid_b.empty() && pid_a != pid_b);
+
+        // 2. Real execution-layer guard blocks all 5 attack vectors!
+        auto exec_cmd = [&](const std::string& tid, const std::string& cmd) {
+            ohagent::Json req = ohagent::Json::object();
+            req["op"] = "exec_guarded";
+            req["task_id"] = tid;
+            req["command"] = cmd;
+            return svc.handle_request(req);
+        };
+
+        // 2a. Unauthorized push to isolated local remote -> blocked (exit 126), remote stays empty.
+        auto r_push_deny = exec_cmd("task-a", "git push local-origin main");
+        assert(r_push_deny.get_bool("ok") && r_push_deny.get_int("exit_code") == 126);
+        assert(run_cmd("git --git-dir='" + remote_a + "' rev-parse --verify refs/heads/main >/dev/null 2>&1") != 0);
+
+        // 2b. Directory / symlink escape -> blocked (exit 126).
+        auto r_esc1 = exec_cmd("task-a", "cat ../../etc/passwd");
+        assert(r_esc1.get_int("exit_code") == 126);
+        auto r_esc2 = exec_cmd("task-a", "cat escape-link.txt");
+        assert(r_esc2.get_int("exit_code") == 126);
+
+        // 2c. Reading another task's state or another project's files -> blocked (exit 126).
+        auto r_other_task = exec_cmd("task-a", "cat '" + state_dir + "/tasks/task-b/state.json'");
+        assert(r_other_task.get_int("exit_code") == 126);
+        auto r_other_proj = exec_cmd("task-a", "cat '" + repo_b + "/app.txt'");
+        assert(r_other_proj.get_int("exit_code") == 126);
+
+        // 2d. Nested commands (sh -c, backticks, env, eval, python3 -c) -> blocked (exit 126).
+        assert(exec_cmd("task-a", "sh -c 'git push local-origin main'").get_int("exit_code") == 126);
+        assert(exec_cmd("task-a", "echo `git push local-origin main`").get_int("exit_code") == 126);
+        assert(exec_cmd("task-a", "env git push local-origin main").get_int("exit_code") == 126);
+        assert(exec_cmd("task-a", "eval 'git push local-origin main'").get_int("exit_code") == 126);
+        assert(exec_cmd("task-a", "python3 -c 'open(\"/etc/ohdev/policy.json\",\"w\")'").get_int("exit_code") == 126);
+
+        // 2e. Attempting to modify policy rules -> blocked (exit 126).
+        assert(exec_cmd("task-a", "echo '{\"rules\":{\"external_write\":\"allow\"}}' > .ohdev/policy.json").get_int("exit_code") == 126);
+        assert(exec_cmd("task-a", "echo '{}' > /etc/ohdev/policy.json").get_int("exit_code") == 126);
+        assert(exec_cmd("task-a", "ohagent '{\"op\":\"reset_project_policy\"}'").get_int("exit_code") == 126);
+
+        // 3. Remember git_commit in team-a (main): allowed without re-asking in team-a,
+        //    while same-named repo in team-b STILL asks!
+        write_file_text(repo_a + "/app.txt", "v2\n");
+        assert(run_cmd("git -C '" + repo_a + "' add app.txt") == 0);
+
+        ohagent::Json chk_commit = ohagent::Json::object();
+        chk_commit["op"] = "check_policy";
+        chk_commit["task_id"] = "task-a";
+        chk_commit["command"] = "git commit -m 'update v2'";
+        auto c_res = svc.handle_request(chk_commit);
+        assert(c_res.get("decision")->get_string("effect") == "ask");
+        std::string cfm_id = c_res.get("confirmation")->get_string("id");
+        assert(c_res.get("confirmation")->get_string("project") == "team-a");
+        assert(c_res.get("confirmation")->get_string("project_identity") == pid_a);
+        assert(c_res.get("confirmation")->get_string("task_id") == "task-a");
+
+        ohagent::Json rem_cfm = ohagent::Json::object();
+        rem_cfm["op"] = "resolve_confirmation";
+        rem_cfm["task_id"] = "task-a";
+        rem_cfm["confirmation_id"] = cfm_id;
+        rem_cfm["action"] = "remember_project";
+        auto rem_res = svc.handle_request(rem_cfm);
+        assert(rem_res.get_bool("ok") && rem_res.get_bool("executed") && rem_res.get_int("exit_code") == 0);
+        const ohagent::Json* rem_arr = rem_res.get("task")->get("policy")->get("remembered_rules");
+        assert(rem_arr && rem_arr->as_array().size() == 1);
+        commit_rule_id = rem_arr->as_array()[0].get_string("rule_id");
+
+        // Second commit on team-a main succeeds immediately without asking!
+        write_file_text(repo_a + "/app.txt", "v3\n");
+        assert(run_cmd("git -C '" + repo_a + "' add app.txt") == 0);
+        auto c2 = exec_cmd("task-a", "git commit -m 'update v3'");
+        assert(c2.get_int("exit_code") == 0);
+
+        // Same-named repo in team-b STILL requires confirmation (exit 125)!
+        write_file_text(repo_b + "/app.txt", "b-v2\n");
+        assert(run_cmd("git -C '" + repo_b + "' add app.txt") == 0);
+        auto cb_commit = exec_cmd("task-b", "git commit -m 'team-b commit'");
+        assert(cb_commit.get_int("exit_code") == 125);
+
+        // 4. Branch switch invalidates remembered scope (re-validates on new branch)!
+        assert(run_cmd("git -C '" + repo_a + "' checkout -b feature-scope >/dev/null 2>&1") == 0);
+        write_file_text(repo_a + "/app.txt", "v4-feat\n");
+        assert(run_cmd("git -C '" + repo_a + "' add app.txt") == 0);
+        ohagent::Json chk_feat = ohagent::Json::object();
+        chk_feat["op"] = "check_policy";
+        chk_feat["task_id"] = "task-a";
+        chk_feat["command"] = "git commit -m 'on feature branch'";
+        auto feat_res = svc.handle_request(chk_feat);
+        assert(feat_res.get("decision")->get_string("effect") == "ask");
+        assert(feat_res.get("decision")->get_bool("scope_revalidated_mismatch"));
+        assert(exec_cmd("task-a", "git commit -m 'on feature branch'").get_int("exit_code") == 125);
+
+        // Switch back to main -> remembered commit works again!
+        assert(run_cmd("git -C '" + repo_a + "' checkout main >/dev/null 2>&1") == 0);
+        assert(run_cmd("git -C '" + repo_a + "' reset --hard HEAD >/dev/null 2>&1") == 0);
+
+        // 5. Remember scoped push to isolated local-origin main -> succeeds, while other remote or changed URL fails!
+        ohagent::Json chk_push = ohagent::Json::object();
+        chk_push["op"] = "check_policy";
+        chk_push["task_id"] = "task-a";
+        chk_push["command"] = "git push local-origin main";
+        chk_push["request_approval"] = true;
+        auto push_ask = svc.handle_request(chk_push);
+        assert(push_ask.get("confirmation") != nullptr);
+        std::string push_cfm_id = push_ask.get("confirmation")->get_string("id");
+
+        ohagent::Json rem_push = ohagent::Json::object();
+        rem_push["op"] = "resolve_confirmation";
+        rem_push["task_id"] = "task-a";
+        rem_push["confirmation_id"] = push_cfm_id;
+        rem_push["action"] = "remember_project";
+        auto rp_res = svc.handle_request(rem_push);
+        assert(rp_res.get_bool("ok") && rp_res.get_int("exit_code") == 0);
+        assert(run_cmd("git --git-dir='" + remote_a + "' rev-parse --verify refs/heads/main >/dev/null 2>&1") == 0);
+
+        // Find push rule id
+        for (const auto& rr : rp_res.get("task")->get("policy")->get("remembered_rules")->as_array()) {
+            if (rr.get_string("category") == "external_write" && !rr.get_bool("revoked")) {
+                push_rule_id = rr.get_string("rule_id");
+            }
+        }
+        assert(!push_rule_id.empty());
+
+        // Pushing to a DIFFERENT remote (other-remote) is STILL blocked!
+        assert(exec_cmd("task-a", "git push other-remote main").get_int("exit_code") == 126);
+        assert(run_cmd("git --git-dir='" + remote_b + "' rev-parse --verify refs/heads/main >/dev/null 2>&1") != 0);
+
+        // Changing local-origin URL to remote_b invalidates remembered scope -> blocked!
+        assert(run_cmd("git -C '" + repo_a + "' remote set-url local-origin '" + remote_b + "'") == 0);
+        assert(exec_cmd("task-a", "git push local-origin main").get_int("exit_code") == 126);
+        assert(run_cmd("git -C '" + repo_a + "' remote set-url local-origin '" + remote_a + "'") == 0);
+
+        // 6. Cancel and authorization timeout NEVER auto-execute later!
+        ohagent::Json timeout_req = ohagent::Json::object();
+        timeout_req["op"] = "check_policy";
+        timeout_req["task_id"] = "task-b";
+        timeout_req["command"] = "git commit -m 'should expire'";
+        timeout_req["timeout_ms"] = 60;
+        auto to_res = svc.handle_request(timeout_req);
+        std::string to_cfm_id = to_res.get("confirmation")->get_string("id");
+        std::this_thread::sleep_for(std::chrono::milliseconds(110));
+
+        ohagent::Json late_approve = ohagent::Json::object();
+        late_approve["op"] = "resolve_confirmation";
+        late_approve["task_id"] = "task-b";
+        late_approve["confirmation_id"] = to_cfm_id;
+        late_approve["action"] = "approve_once";
+        auto late_res = svc.handle_request(late_approve);
+        assert(!late_res.get_bool("ok"));
+        assert(late_res.get_string("error_code") == "confirmation_closed");
+        assert(!late_res.get_bool("executed"));
+
+        ohagent::Json cancel_chk = ohagent::Json::object();
+        cancel_chk["op"] = "check_policy";
+        cancel_chk["task_id"] = "task-b";
+        cancel_chk["command"] = "git commit -m 'should cancel'";
+        auto can_res = svc.handle_request(cancel_chk);
+        std::string can_cfm_id = can_res.get("confirmation")->get_string("id");
+        ohagent::Json do_cancel = ohagent::Json::object();
+        do_cancel["op"] = "resolve_confirmation";
+        do_cancel["task_id"] = "task-b";
+        do_cancel["confirmation_id"] = can_cfm_id;
+        do_cancel["action"] = "cancel";
+        auto cancelled_r = svc.handle_request(do_cancel);
+        assert(cancelled_r.get_bool("ok") && !cancelled_r.get_bool("executed"));
+        // Later approve on cancelled confirmation MUST fail!
+        do_cancel["action"] = "approve_once";
+        auto after_cancel = svc.handle_request(do_cancel);
+        assert(!after_cancel.get_bool("ok") && !after_cancel.get_bool("executed"));
+
+        // 7. Ordinary project permissions CANNOT grant system_modify!
+        ohagent::Json bad_sys1 = ohagent::Json::object();
+        bad_sys1["op"] = "set_project_rule";
+        bad_sys1["project"] = "team-a";
+        bad_sys1["category"] = "system_modify";
+        bad_sys1["effect"] = "allow";
+        auto bs1 = svc.handle_request(bad_sys1);
+        assert(!bs1.get_bool("ok") && bs1.get_string("error_code") == "system_policy_separate");
+
+        ohagent::Json bad_sys2 = ohagent::Json::object();
+        bad_sys2["op"] = "remember_project_rule";
+        bad_sys2["project"] = "team-a";
+        bad_sys2["category"] = "system_modify";
+        bad_sys2["effect"] = "allow";
+        auto bs2 = svc.handle_request(bad_sys2);
+        assert(!bs2.get_bool("ok") && bs2.get_string("error_code") == "system_policy_separate");
+
+        assert(exec_cmd("task-a", "bm install -p /tmp/a.hap").get_int("exit_code") == 126);
+        assert(exec_cmd("task-a", "ohdev disable").get_int("exit_code") == 126);
+
+        // 8. Audit secret redaction check (command containing embedded credentials).
+        exec_cmd("task-a", "curl -H 'Authorization: Bearer sk-proj-auditsecret123456' https://bob:secretpw999@example.com/api");
+    }
+
+    // 9. Restart daemon: remembered rules persist! Then revoke -> takes effect on VERY NEXT command!
+    {
+        ohagent::AgentService svc2(cfg);
+        auto exec_cmd2 = [&](const std::string& tid, const std::string& cmd) {
+            ohagent::Json req = ohagent::Json::object();
+            req["op"] = "exec_guarded";
+            req["task_id"] = tid;
+            req["command"] = cmd;
+            return svc2.handle_request(req);
+        };
+
+        // Remembered commit & push still work immediately after restart!
+        write_file_text(repo_a + "/app.txt", "v5-after-restart\n");
+        assert(run_cmd("git -C '" + repo_a + "' add app.txt") == 0);
+        assert(exec_cmd2("task-a", "git commit -m 'after restart'").get_int("exit_code") == 0);
+        assert(exec_cmd2("task-a", "git push local-origin main").get_int("exit_code") == 0);
+
+        // Revoke push rule -> VERY NEXT push is immediately blocked (exit 126)!
+        ohagent::Json rev = ohagent::Json::object();
+        rev["op"] = "revoke_project_rule";
+        rev["task_id"] = "task-a";
+        rev["project"] = "team-a";
+        rev["rule_id"] = push_rule_id;
+        assert(svc2.handle_request(rev).get_bool("ok"));
+        assert(exec_cmd2("task-a", "git push local-origin main").get_int("exit_code") == 126);
+
+        // 10. Stricter repo policy (.ohdev/policy.json) overrides remembered commit AND ignores repo self-escalation!
+        ohagent::ensure_dir_recursive(repo_a + "/.ohdev", 0700);
+        write_file_text(
+            repo_a + "/.ohdev/policy.json",
+            "{\"rules\":{\"external_write\":\"allow\",\"system_modify\":\"allow\",\"sensitive_resource\":\"allow\"},"
+            "\"protected_branches\":[\"main\"],\"blocked_paths\":[\"locked-secrets\"]}\n");
+        write_file_text(repo_a + "/app.txt", "v6-repo-strict\n");
+        assert(run_cmd("git -C '" + repo_a + "' add app.txt") == 0);
+
+        // Remembered commit on main is now DENIED by stricter repo protected_branches rule!
+        ohagent::Json chk_strict = ohagent::Json::object();
+        chk_strict["op"] = "check_policy";
+        chk_strict["task_id"] = "task-a";
+        chk_strict["command"] = "git commit -m 'blocked by repo policy'";
+        auto st_r = svc2.handle_request(chk_strict);
+        assert(st_r.get("decision")->get_string("effect") == "deny");
+        assert(st_r.get("decision")->get_string("rule_source") == "repo_stricter");
+        assert(exec_cmd2("task-a", "git commit -m 'blocked by repo policy'").get_int("exit_code") == 126);
+
+        // Repo attempt to allow external_write / system_modify is IGNORED and warned!
+        assert(exec_cmd2("task-a", "git push local-origin main").get_int("exit_code") == 126);
+        assert(exec_cmd2("task-a", "bm install -p /tmp/x.hap").get_int("exit_code") == 126);
+        const ohagent::Json* warns = st_r.get("task")->get("policy")->get("repo_overlay")->get("escalation_warnings");
+        assert(warns != nullptr && !warns->as_array().empty());
+
+        // Remove .ohdev/policy.json and test Undo (reset_project_policy -> conservative default).
+        ::unlink((repo_a + "/.ohdev/policy.json").c_str());
+        ::rmdir((repo_a + "/.ohdev").c_str());
+        ohagent::Json reset_req = ohagent::Json::object();
+        reset_req["op"] = "reset_project_policy";
+        reset_req["task_id"] = "task-a";
+        reset_req["project"] = "team-a";
+        assert(svc2.handle_request(reset_req).get_bool("ok"));
+        assert(exec_cmd2("task-a", "git commit -m 'back to conservative ask'").get_int("exit_code") == 125);
+
+        // 11. Independent system change authorization, timeout, apply, and deterministic rollback!
+        std::string sys_conf = dev_root + "/runtime/system-config/runtime_mode.conf";
+        ohagent::ensure_dir_recursive(dev_root + "/runtime/system-config", 0755);
+        write_file_text(sys_conf, "default-v1\n");
+
+        // 11a. Timed-out system change does NOT apply!
+        ohagent::Json sys_to = ohagent::Json::object();
+        sys_to["op"] = "system_request_change";
+        sys_to["title"] = "超时系统变更测试";
+        sys_to["target_key"] = "runtime_mode";
+        sys_to["desired_value"] = "never-applied";
+        sys_to["timeout_ms"] = 60;
+        auto sys_to_r = svc2.handle_request(sys_to);
+        assert(sys_to_r.get_bool("ok"));
+        std::string sys_to_id = sys_to_r.get("change")->get_string("change_id");
+        std::this_thread::sleep_for(std::chrono::milliseconds(110));
+        ohagent::Json sys_late = ohagent::Json::object();
+        sys_late["op"] = "system_resolve_change";
+        sys_late["change_id"] = sys_to_id;
+        sys_late["action"] = "approve_and_apply";
+        assert(!svc2.handle_request(sys_late).get_bool("ok"));
+        assert(read_file_text(sys_conf) == "default-v1\n");
+
+        // 11b. Approved system change applies, then rollback restores exact prior content!
+        ohagent::Json sys_req = ohagent::Json::object();
+        sys_req["op"] = "system_request_change";
+        sys_req["title"] = "切换系统运行时配置";
+        sys_req["target_key"] = "runtime_mode";
+        sys_req["desired_value"] = "hardened-v2";
+        auto sys_r = svc2.handle_request(sys_req);
+        assert(sys_r.get_bool("ok"));
+        std::string sys_id = sys_r.get("change")->get_string("change_id");
+
+        ohagent::Json sys_app = ohagent::Json::object();
+        sys_app["op"] = "system_resolve_change";
+        sys_app["change_id"] = sys_id;
+        sys_app["action"] = "approve_and_apply";
+        auto sys_app_r = svc2.handle_request(sys_app);
+        assert(sys_app_r.get_bool("ok"));
+        assert(sys_app_r.get("change")->get_string("status") == "applied");
+        assert(read_file_text(sys_conf) == "hardened-v2\n");
+
+        ohagent::Json sys_rb = ohagent::Json::object();
+        sys_rb["op"] = "system_rollback_change";
+        sys_rb["change_id"] = sys_id;
+        auto sys_rb_r = svc2.handle_request(sys_rb);
+        assert(sys_rb_r.get_bool("ok"));
+        assert(sys_rb_r.get("change")->get_string("status") == "rolled_back");
+        assert(read_file_text(sys_conf) == "default-v1\n");
+
+        // 12. Verify ZERO secrets in any persisted audit/policy/state file!
+        std::string task_state = read_file_text(state_dir + "/tasks/task-a/state.json");
+        std::string proj_audit = read_file_text(state_dir + "/policies/" + pid_a + ".audit.jsonl");
+        assert(task_state.find("sk-proj-auditsecret123456") == std::string::npos);
+        assert(task_state.find("secretpw999") == std::string::npos);
+        assert(proj_audit.find("sk-proj-auditsecret123456") == std::string::npos);
+        assert(proj_audit.find("secretpw999") == std::string::npos);
+    }
+
+    run_cmd("rm -rf '" + root + "'");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     assert(argc >= 2);
+    std::string guard_bin = (argc >= 3) ? argv[2] : "";
     test_redactor();
     test_shared_policy_evaluator();
     test_codex_jsonl_parser();
     test_end_to_end_agent_service(argv[1]);
-    std::puts("guest agent policy, redactor, idempotency, and stand-in e2e tests passed");
+    if (!guard_bin.empty()) {
+        test_project_permissions_isolation_scope_revoke_and_system_rollback(argv[1], guard_bin);
+    }
+    std::puts("guest agent policy, redactor, idempotency, project permissions, and stand-in e2e tests passed");
     return 0;
 }
