@@ -34,3 +34,14 @@ import Testing
     #expect(command?.contains("pwd") == false)
     #expect(Desktop.key(code: 36, text: "\r") == "uinput -K -d 2054 -u 2054")
 }
+
+@Test func nativeGraphicsDoesNotExposePaddedRowsOrColumns() {
+    for size in [CGSize(width: 920, height: 690), CGSize(width: 520, height: 772),
+                 CGSize(width: 1120, height: 680), CGSize(width: 3000, height: 2200)] {
+        let mode = Viewport(size, scale: 2, metal: true)
+        #expect(mode.width % 64 == 0)
+        #expect(mode.height % 64 == 0)
+        #expect(mode.width * mode.height <= 8_294_400)
+    }
+    #expect(Viewport(CGSize(width: 920, height: 690), scale: 2, metal: true).command == "echo R 1792 1344 200 >&3")
+}
