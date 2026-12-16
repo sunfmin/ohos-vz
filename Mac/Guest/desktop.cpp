@@ -77,12 +77,13 @@ public:
 };
 }
 
-static void resize(int width, int height) {
+static void resize(int width, int height, int density) {
+    if (density < 100 || density > 200) return;
     if (width < 1 || width > 4096 || height < 1 || height > 4096) return;
     auto& screen = OHOS::Rosen::ScreenManagerAdapter::GetInstance();
-    int result = screen.SetResolution(0, width, height, 1.0f);
+    int result = screen.SetResolution(0, width, height, density / 100.0f);
     if (!result) { logicalWidth = width; logicalHeight = height; }
-    printf("display %d %d %d\n", width, height, result);
+    printf("display %d %d %d %d\n", width, height, density, result);
     fflush(stdout);
 }
 
@@ -120,16 +121,16 @@ int main(void) {
     fflush(stdout);
     char line[128];
     while (fgets(line, sizeof(line), stream)) {
-        int x, y;
+        int x, y, density = 100;
         if (sscanf(line, "P %d %d", &x, &y) == 2 && x >= 0 && x <= 32767 && y >= 0 && y <= 32767) {
             contact(x, y, 1);
         } else if (sscanf(line, "M %d %d", &x, &y) == 2) {
             move(x, y);
         } else if (line[0] == 'U') {
             contact(0, 0, 0);
-        } else if (sscanf(line, "R %d %d", &x, &y) == 2) {
+        } else if (sscanf(line, "R %d %d %d", &x, &y, &density) >= 2) {
             contact(0, 0, 0);
-            resize(x, y);
+            resize(x, y, density);
         } else if (line[0] == 'G') {
             system("aa start -a EntryAbility -b com.sunfmin.ghostty -u 100");
         } else if (line[0] == 'Q') break;

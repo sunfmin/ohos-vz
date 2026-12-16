@@ -1,7 +1,6 @@
 import Foundation
 
 public enum Desktop {
-    public static let scanout = 1344
     public static let kernel = [
         "ip=dhcp loglevel=3 console=hvc0 panic=5 init=init root=/dev/ram0 rw",
         "ohos.boot.hardware=emulator ohos.boot.timeout_ratio=1 ohos.boot.appfreeze_ratio=1000",

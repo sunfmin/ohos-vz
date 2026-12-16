@@ -28,7 +28,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = menu(screen)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
-        do { try machine.boot(into: screen.display) }
+        screen.view.layoutSubtreeIfNeeded()
+        do { try machine.boot(into: screen.display, viewport: screen.viewport) }
         catch { machine.onStatus(error.localizedDescription) }
     }
 
@@ -41,6 +42,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let edit = NSMenu(title: "编辑")
         edit.addItem(withTitle: "复制", action: #selector(DesktopController.copySelection), keyEquivalent: "c").target = screen
         edit.addItem(withTitle: "粘贴", action: #selector(DesktopController.pasteText), keyEquivalent: "v").target = screen
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "放大终端字体", action: #selector(DesktopController.zoomIn), keyEquivalent: "=").target = screen
+        edit.addItem(withTitle: "缩小终端字体", action: #selector(DesktopController.zoomOut), keyEquivalent: "-").target = screen
+        edit.addItem(withTitle: "恢复终端字号", action: #selector(DesktopController.resetZoom), keyEquivalent: "0").target = screen
         let device = NSMenu(title: "设备")
         device.addItem(withTitle: "返回", action: #selector(DesktopController.back), keyEquivalent: "[").target = screen
         device.addItem(withTitle: "桌面", action: #selector(DesktopController.home), keyEquivalent: "1").target = screen

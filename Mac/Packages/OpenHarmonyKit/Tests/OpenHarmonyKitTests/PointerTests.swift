@@ -11,9 +11,13 @@ import Testing
 }
 
 @Test func desktopFollowsEachWindowDimensionWithinThePixelBudget() {
-    #expect(Viewport(CGSize(width: 800, height: 600)).command == "echo R 1200 900 >&3")
-    #expect(Viewport(CGSize(width: 600, height: 800)).command == "echo R 900 1200 >&3")
-    #expect(Viewport(CGSize(width: 4000, height: 2000)).command == "echo R 2560 1280 >&3")
+    let size = CGSize(width: 800, height: 600)
+    #expect(Viewport(size, scale: 1).command == "echo R 800 600 100 >&3")
+    #expect(Viewport(size, scale: 2).command == "echo R 1600 1200 200 >&3")
+    #expect(Viewport(CGSize(width: 600, height: 800), scale: 2).command == "echo R 1200 1600 200 >&3")
+    #expect(Viewport(CGSize(width: 4000, height: 2000), scale: 2).command == "echo R 3840 1920 100 >&3")
+    #expect(Viewport(CGSize(width: 1622, height: 997), scale: 2).command == "echo R 3240 1994 200 >&3")
+    #expect(Viewport(CGSize(width: 3000, height: 3000), scale: 2).width == 2880)
 }
 
 @Test func onlyACompleteLocalAddressFromTheConsoleStartsTheBridge() {

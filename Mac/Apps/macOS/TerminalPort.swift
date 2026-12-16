@@ -2,15 +2,32 @@ import AppKit
 import OpenHarmonyKit
 import Virtualization
 
+private actor TerminalWriter {
+    func write(_ packets: AsyncStream<Data>, to handle: FileHandle) async {
+        for await packet in packets {
+            do { try handle.write(contentsOf: packet) }
+            catch { break }
+        }
+    }
+}
+
 @MainActor
 final class TerminalPort {
     private let input = Pipe()
     private let output = Pipe()
-    private let writer = DispatchQueue(label: "com.sunfmin.openharmony.terminal")
+    private let packets = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(256))
     private var stream = Terminal()
     private var copyDeadline: Date?
     private(set) var active = false
     var focus: () -> Void = {}
+
+    init() {
+        let handle = input.fileHandleForWriting
+        let stream = packets.stream
+        Task { await TerminalWriter().write(stream, to: handle) }
+    }
+
+    deinit { packets.continuation.finish() }
 
     func configure() -> VZVirtioConsoleDeviceSerialPortConfiguration {
         let port = VZVirtioConsoleDeviceSerialPortConfiguration()
@@ -42,9 +59,8 @@ final class TerminalPort {
 
     func send(_ packet: String) {
         guard active else { return }
-        let handle = input.fileHandleForWriting
         let data = Data((packet + "\n").utf8)
-        writer.async { try? handle.write(contentsOf: data) }
+        if case .dropped = packets.continuation.yield(data) { NSSound.beep() }
     }
 
     func copy() {

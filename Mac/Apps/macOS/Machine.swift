@@ -3,7 +3,7 @@ import Virtualization
 import OpenHarmonyKit
 
 @MainActor
-final class Machine: NSObject, VZVirtualMachineDelegate {
+final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserver {
     private let input = Pipe()
     private let output = Pipe()
     let terminal = TerminalPort()
@@ -15,7 +15,11 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
 
     static let folder = URL.applicationSupportDirectory.appending(path: "com.sunfmin.openharmony", directoryHint: .isDirectory)
 
-    func boot(into display: VZVirtualMachineView) throws {
+    var onScanout: (CGSize) -> Void = { _ in }
+
+    func boot(into display: VZVirtualMachineView, viewport: Viewport) throws {
+        self.viewport = viewport
+        onScanout(viewport.pixels)
         let c = VZVirtualMachineConfiguration()
         let loader = VZLinuxBootLoader(kernelURL: Self.folder.appending(path: "Image"))
         loader.initialRamdiskURL = Self.folder.appending(path: "ramdisk.img")
@@ -40,7 +44,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         c.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
         let gpu = VZVirtioGraphicsDeviceConfiguration()
         gpu.scanouts = [VZVirtioGraphicsScanoutConfiguration(
-            widthInPixels: Desktop.scanout, heightInPixels: Desktop.scanout)]
+            widthInPixels: viewport.width, heightInPixels: viewport.height)]
         c.graphicsDevices = [gpu]
         try c.validate()
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -51,6 +55,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         let machine = VZVirtualMachine(configuration: c)
         vm = machine
         machine.delegate = self
+        machine.graphicsDevices.first?.displays.first?.addObserver(self)
         display.virtualMachine = machine
         machine.start { [weak self] result in
             switch result {
@@ -63,13 +68,35 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
     private let session = UUID().uuidString
     private var waitingForAddress = true
     private var ready = false
+    private var relay: GuestRelay?
     private var viewport: Viewport?
 
-    func resize(_ size: CGSize) {
-        let next = Viewport(size)
+    func resize(_ next: Viewport) {
         guard next != viewport else { return }
         viewport = next
-        if ready { send(next.command) }
+        if ready { applyViewport() }
+    }
+
+    private var display: VZGraphicsDisplay? { vm?.graphicsDevices.first?.displays.first }
+
+    private func applyViewport() {
+        guard !stopping, let viewport else { return }
+        if let display {
+            let current = display.sizeInPixels
+            onScanout(current)
+            do { try display.reconfigure(sizeInPixels: viewport.pixels) }
+            catch { NSLog("Display mode request failed: %@", error.localizedDescription) }
+            NSLog("OpenHarmony viewport %.0fx%.0f, scanout %.0fx%.0f", viewport.pixels.width,
+                  viewport.pixels.height, current.width, current.height)
+        }
+        send(viewport.command)
+    }
+
+    nonisolated func displayDidEndReconfiguration(_ display: VZGraphicsDisplay) {
+        Task { @MainActor [weak self] in
+            guard let self, let size = self.display?.sizeInPixels else { return }
+            self.onScanout(size)
+        }
     }
 
     private func consume(_ data: Data) {
@@ -80,11 +107,20 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         let command = Desktop.bootstrap(token: session)
         startup = Task { [weak self] in
             do {
-                try await GuestConnection.start(tool: tool, address: address, command: command)
-                guard let self, !Task.isCancelled else { return }
+                guard let self else { return }
+                do {
+                    try await GuestConnection.start(tool: tool, address: address, command: command)
+                } catch {
+                    try Task.checkCancellation()
+                    let relay = try GuestRelay(address: address)
+                    self.relay = relay
+                    try await GuestConnection.start(tool: tool, address: relay.target, command: command)
+                }
+                guard !Task.isCancelled else { return }
+                NSLog("OpenHarmony HDC %@", self.relay?.target ?? address)
                 self.write("exec 3<>/dev/ohvz-input")
                 self.ready = true
-                if let viewport = self.viewport { self.send(viewport.command) }
+                self.applyViewport()
                 self.onStatus(nil)
                 NSLog("OpenHarmony desktop ready")
             } catch {

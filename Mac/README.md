@@ -1,8 +1,11 @@
 # OpenHarmony desktop on Apple silicon
 
 The AppKit window runs an ARM64 Oniro development image in Virtualization.framework.
-Drag any edge. The guest changes its logical resolution while the physical
-virtio scanout stays fixed. The host draws the arrow, forwards its position
+Drag any edge. At boot, the virtio display uses the window's backing pixels
+within a 3840-pixel edge and a 4K pixel budget. On resize the host requests a
+new virtio mode and updates the guest's logical resolution. This Oniro image
+keeps the boot mode until the next launch. For the sharpest text after a
+large resize, quit and reopen at the new size. The host draws the arrow, forwards its position
 to OpenHarmony and maps clicks, drags and scrolling to one touchscreen contact.
 Right click goes back. Use ⌘1 for Home, ⌘2 for Ghostty and ⌘[ for Back.
 
@@ -51,7 +54,9 @@ Guest/build.sh "$native" .build/guest/libdm.z.so .build/guest/libmmi-client.z.so
 
 The helper links against platform APIs in the tested image. Rebuild and check their
 signatures when changing images. At boot the app uses HDC to start the helper
-after checking the serial session ID. Interactive events travel over the VM consoles.
+after checking the serial session ID. If HDC cannot connect directly, the app
+offers a single loopback connection via macOS nc to the same guest. Interactive
+events travel over the VM consoles.
 
 After a clean shutdown, place private copies of Image, ramdisk.img, system.img,
 vendor.img, updater.img and the prepared userdata.img under
@@ -63,6 +68,7 @@ own updater and userdata images.
 ## Live Ghostty
 
 Open Ghostty from the launcher or with ⌘2. Type directly into the terminal.
+Use ⌘= to enlarge the type, ⌘− to shrink it and ⌘0 to reset it.
 Drag to select, use ⌘C to copy the X primary selection, ⌘V to paste plain text,
 and Control-C to interrupt a process. Clipboard transfers are user-initiated
 and limited to 64 KiB. Scroll to browse history. Returning Home disconnects

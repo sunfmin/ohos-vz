@@ -135,15 +135,21 @@ final class TouchSurface: NSView {
     }
 }
 
-// Rosen maps the logical display onto the full, fixed virtio scanout. Keep
-// the VZ view in scanout coordinates, then map its bounds back to the window.
+// The guest can keep its old scanout after a mode request. Match the VZ view
+// to the actual frames so its internal aspect fit adds no bars.
 @MainActor
 private final class Canvas: NSView {
     let display = VZVirtualMachineView()
+    var scanout: CGSize = .zero { didSet { needsLayout = true } }
+    var backingChanged: () -> Void = {}
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        backingChanged()
+    }
     override func layout() {
         super.layout()
-        let side = CGFloat(Desktop.scanout)
-        let plane = CGRect(x: 0, y: 0, width: side, height: side)
+        guard scanout.width > 0, scanout.height > 0 else { return }
+        let plane = CGRect(origin: .zero, size: scanout)
         if bounds != plane { bounds = plane }
         display.frame = plane
     }
@@ -211,6 +217,8 @@ final class DesktopController: NSViewController {
             label.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
             label.centerYAnchor.constraint(equalTo: touch.centerYAnchor)
         ])
+        canvas.backingChanged = { [weak self] in self?.scheduleResize() }
+        machine?.onScanout = { [weak canvas] size in canvas?.scanout = size }
         touch.terminal = machine?.terminal
         machine?.terminal.focus = { [weak touch] in
             guard let touch else { return }
@@ -224,20 +232,26 @@ final class DesktopController: NSViewController {
     }
 
     private var pendingResize: Task<Void, Never>?
-    private var priorSize: CGSize = .zero
+    private var previous: Viewport?
+    var viewport: Viewport {
+        Viewport(touch.bounds.size, scale: view.window?.backingScaleFactor ?? 1)
+    }
 
     override func viewDidLayout() {
         super.viewDidLayout()
-        let size = touch.bounds.size
-        guard size != priorSize, size.width > 0, size.height > 0 else { return }
-        priorSize = size
+        scheduleResize()
+    }
+
+    private func scheduleResize() {
+        guard touch.bounds.width > 0, touch.bounds.height > 0, previous != viewport else { return }
+        previous = viewport
         touch.cancelTouch()
         guard pendingResize == nil else { return }
         pendingResize = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(100))
             guard let self else { return }
             self.pendingResize = nil
-            self.machine?.resize(self.priorSize)
+            self.machine?.resize(self.viewport)
         }
     }
 
@@ -251,6 +265,9 @@ final class DesktopController: NSViewController {
         b.setAccessibilityIdentifier("desktop." + id)
         return b
     }
+    @objc func zoomIn() { machine?.terminal.send("K 61 1") }
+    @objc func zoomOut() { machine?.terminal.send("K 45 1") }
+    @objc func resetZoom() { machine?.terminal.send("K 48 1") }
     @objc func copySelection() { machine?.terminal.copy() }
     @objc func pasteText() { machine?.terminal.paste() }
     @objc func back() { machine?.send(Desktop.back) }

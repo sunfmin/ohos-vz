@@ -16,12 +16,18 @@ public struct Touch: Equatable, Sendable {
 }
 
 public struct Viewport: Equatable, Sendable {
-    let width, height: Int
-    public init(_ size: CGSize) {
-        let scale = min(1.5, 2560 / max(1, size.width, size.height))
-        func pixels(_ points: Double) -> Int { max(2, Int((points * scale / 2).rounded()) * 2) }
-        width = pixels(size.width)
-        height = pixels(size.height)
+    public let width, height: Int
+    private let density: Int
+    public var pixels: CGSize { CGSize(width: Double(width), height: Double(height)) }
+    public init(_ size: CGSize, scale backingScale: CGFloat) {
+        // Limit both the longest edge and total memory of the guest's software buffers.
+        let scale = min(backingScale, 3840 / max(1, size.width, size.height),
+                        sqrt(8_294_400 / max(1, size.width * size.height)))
+        // The guest's DRM timing rounds virtual monitor widths down to 8 pixels.
+        // Give the renderer and the device identical dimensions at boot.
+        width = max(8, Int(size.width * scale / 8) * 8)
+        height = max(2, Int(size.height * scale / 2) * 2)
+        density = min(200, max(100, Int((scale * 100).rounded())))
     }
-    public var command: String { "echo R \(width) \(height) >&3" }
+    public var command: String { "echo R \(width) \(height) \(density) >&3" }
 }
