@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Ship an owned pure-Zig focus timer (`Mac/Guest/devspace/focus-timer/`, packaged as read-only `/sources/focus-timer.git`) with unit/layout tests, monotonic-anchored countdown persistence, PNG rendering, and an RFB 3.8 server on a project-private Unix socket.",
+  "source": "docs/adr/0005-reversible-device-app-preview.md:7",
+  "why": "guest Zig focus timer and RFB server enforced by Mac/Tests/Guest/run.sh rather than Swift OpenHarmonyKit"
+}

@@ -16,6 +16,30 @@
       ]
     },
     {
+      "name": "Try and revert a focus timer update",
+      "description": "A developer runs the on-device focus timer, previews a candidate edit in place, and keeps or reverts it",
+      "steps": [
+        {
+          "name": "Run the stable focus timer",
+          "description": "The focus timer counts down on device with preset, pause, reset, and theme controls",
+          "screen": "focus-timer",
+          "state": "running"
+        },
+        {
+          "name": "Preview a candidate edit",
+          "description": "The modified control layout and label run in trial mode with keep and undo actions while timing continues",
+          "screen": "focus-timer",
+          "state": "candidate-trial"
+        },
+        {
+          "name": "Keep the promoted update",
+          "description": "The kept candidate replaces stable without losing timer state or uncommitted edits",
+          "screen": "focus-timer",
+          "state": "kept"
+        }
+      ]
+    },
+    {
       "name": "Fix a project with Codex on OpenHarmony",
       "description": "A developer opens the Chinese touch chat app bound to a non-privileged project copy, sends a repair request to Codex, and inspects real test exit codes and git diff",
       "steps": [

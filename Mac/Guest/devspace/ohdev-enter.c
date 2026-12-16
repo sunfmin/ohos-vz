@@ -343,14 +343,24 @@ int main(int argc, char **argv) {
     struct ohdev_project_meta meta;
     if (!ohdev_parse_meta(meta_buf, project, &meta)) die_msg("invalid project metadata");
 
-    char proj_ws_rel[PATH_MAX], proj_home_rel[PATH_MAX];
-    char proj_ws[PATH_MAX], proj_home[PATH_MAX];
+    char proj_ws_rel[PATH_MAX], proj_home_rel[PATH_MAX], proj_app_rel[PATH_MAX];
+    char proj_ws[PATH_MAX], proj_home[PATH_MAX], proj_app[PATH_MAX];
     snprintf(proj_ws_rel, sizeof(proj_ws_rel), "/data/dev/projects/%s/workspace", project);
     snprintf(proj_home_rel, sizeof(proj_home_rel), "/data/dev/projects/%s/home", project);
+    snprintf(proj_app_rel, sizeof(proj_app_rel), "/data/dev/projects/%s/app", project);
     join_path(proj_ws, sizeof(proj_ws), host_root, proj_ws_rel);
     join_path(proj_home, sizeof(proj_home), host_root, proj_home_rel);
+    join_path(proj_app, sizeof(proj_app), host_root, proj_app_rel);
     verify_project_dir(proj_ws, (uid_t)meta.uid, (gid_t)meta.gid);
     verify_project_dir(proj_home, (uid_t)meta.uid, (gid_t)meta.gid);
+    bool has_proj_app = false;
+    {
+        struct stat app_st;
+        if (lstat(proj_app, &app_st) == 0) {
+            verify_project_dir(proj_app, (uid_t)meta.uid, (gid_t)meta.gid);
+            has_proj_app = true;
+        }
+    }
 
     // Prefer reusing existing ARM64 Alpine userland under /data/tools/ghostty;
     // fall back to standalone runtime base when installed on a bare image.
@@ -650,6 +660,11 @@ int main(int argc, char **argv) {
     bind_mount(proj_ws, dst, false);
     snprintf(dst, sizeof(dst), "%s/home/dev", mnt_dir);
     bind_mount(proj_home, dst, false);
+    if (has_proj_app) {
+        snprintf(dst, sizeof(dst), "%s/app", mnt_dir);
+        mkdir_checked(dst, 0755);
+        bind_mount(proj_app, dst, false);
+    }
 
     // Lock newroot itself read-only before entering it.
     if (mount(NULL, mnt_dir, NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) != 0) {

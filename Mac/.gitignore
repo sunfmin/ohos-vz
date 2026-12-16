@@ -16,6 +16,13 @@
 /Guest/Terminal/**/.cxx/
 /Guest/Terminal/**/.preview/
 
+/Guest/Preview/**/.hvigor/
+/Guest/Preview/**/build/
+/Guest/Preview/**/oh_modules/
+/Guest/Preview/local.properties
+/Guest/Preview/**/.cxx/
+/Guest/Preview/**/.preview/
+
 /Guest/AgentChat/**/.hvigor/
 /Guest/AgentChat/**/build/
 /Guest/AgentChat/**/oh_modules/

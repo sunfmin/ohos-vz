@@ -1,6 +1,6 @@
 {
   "mark": "not",
   "sentence": "Isolate engines behind `EngineAdapter`, starting with `CodexAdapter` running cached ARM64 `codex-cli 0.177.4` (`codex`, `codex-code-mode-host`, `codex-exec-server`, `rg`) under `/data/dev/runtime/codex`. Only model HTTPS leaves the device; files, commands, tests, and processes stay in `ohdev-enter` under UID `50001..59999`.",
-  "source": "docs/adr/0005-on-device-codex-project-chat.md:8",
+  "source": "docs/adr/0006-on-device-codex-project-chat.md:8",
   "why": "guest Linux C/C++ Codex isolation enforced by Mac/Tests/Guest/agent_test.cpp and Mac/Tests/Guest/devspace_test.c in Mac/Tests/Guest/run.sh rather than Swift OpenHarmonyKit"
 }
