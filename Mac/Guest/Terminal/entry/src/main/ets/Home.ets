@@ -1,4 +1,6 @@
 import terminal from 'libterminal.so'
+import { KeyboardAvoidMode } from '@kit.ArkUI'
+import TerminalKeyboard from './TerminalKeyboard'
 
 @Entry
 @Component
@@ -9,6 +11,7 @@ struct Home {
   private timer: number = -1
   private columnsPx: number = 0
   private rowsPx: number = 0
+  private keyboard: TerminalKeyboard = new TerminalKeyboard()
   @State connected: boolean = false
 
   private start(): void {
@@ -20,13 +23,18 @@ struct Home {
   }
 
   private stop(): void {
+    this.keyboard.close()
     clearInterval(this.timer)
     this.timer = -1
     terminal.close()
     this.connected = false
   }
 
-  onPageShow(): void { this.visible = true; this.start() }
+  onPageShow(): void {
+    this.visible = true
+    this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE)
+    this.start()
+  }
   onPageHide(): void { this.visible = false; this.stop() }
 
   build() {
@@ -46,6 +54,9 @@ struct Home {
           terminal.touch(this.getUIContext().vp2px(p.x), this.getUIContext().vp2px(p.y),
             e.type === TouchType.Up || e.type === TouchType.Cancel ? 0 : 1)
         })
+        .parallelGesture(TapGesture({ distanceThreshold: 8 }).onAction(() => {
+          if (this.visible) this.keyboard.show()
+        }))
       if (!this.connected) {
         Text('正在连接 Ghostty…').fontColor('#C9D2DE').fontSize(16)
           .hitTestBehavior(HitTestMode.None)
