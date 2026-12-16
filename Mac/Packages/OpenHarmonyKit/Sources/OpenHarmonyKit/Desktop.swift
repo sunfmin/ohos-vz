@@ -8,9 +8,12 @@ public enum Desktop {
         "ohos.required_mount.vendor=/dev/block/vdc@/vendor@ext4@ro,barrier=1@wait,required",
         "ohos.required_mount.misc=/dev/block/vda@/misc@none@none=@wait,required"
     ].joined(separator: " ")
-    public static let back = "uitest uiInput keyEvent Back"
+    private static let keyboard = "/dev/ohvz-monitor/keys"
+    public static let connectKeyboard = "exec 4<>\(keyboard)"
+    private static func keyPress(_ id: Int) -> String { "echo K \(id) >&4" }
+    public static let back = keyPress(2)
     public static let home = "echo H >&3"
-    public static let systemHome = "uitest uiInput keyEvent Home"
+    public static let systemHome = keyPress(1)
     public static let terminal = "echo G >&3"
     // This is the host's private command console. Leave the user's PTY alone.
     // Without line editing, the console can also work on images without stty.
@@ -40,11 +43,19 @@ public enum Desktop {
     public static func startup(token: String) -> String {
         [
             "if param get bootevent.boot.completed | grep -q true; then if [ ! -f /dev/ohvz-session ]; then sleep 1",
-            "sh /data/tools/ghostty/start", systemHome, "echo \(token) >/dev/ohvz-session", "fi",
+            "sh /data/tools/ghostty/start", "uitest uiInput keyEvent Home", "echo \(token) >/dev/ohvz-session", "fi",
             #"ifconfig eth0 | sed -n 's/.*inet addr:\([0-9.]*\).*/OHVZ_IP=\1/p'"#, "fi"
         ].joined(separator: "; ")
     }
     public static func bootstrap(token: String) -> String {
+        // Start uinput in the verified HDC session. The boot console only
+        // writes framed keystrokes. No typed text becomes shell source.
+        let keys = [
+            "while read -r kind data; do case \"$kind\" in",
+            #"K) uinput -K -d "$data" -u "$data" </dev/null ;;"#,
+            #"T) uinput -K -t "$(echo "$data" | base64 -d)" </dev/null ;;"#,
+            "esac; done"
+        ].joined(separator: " ")
         // Rotate the FIFO before notifying the console. Touches written while
         // the reader was down must never arrive on the new touchscreen.
         let supervise = [
@@ -59,6 +70,8 @@ public enum Desktop {
             "test \"$(cat /dev/ohvz-session)\" = \(token) || exit 1",
             "umask 077", "if [ ! -p /dev/ohvz-input ]; then mkfifo /dev/ohvz-input || exit 1", "fi",
             "if mkdir /dev/ohvz-monitor 2>/dev/null; then : > /dev/ohvz-status",
+            "mkfifo \(keyboard) || exit 1",
+            "(nohup sh -c '\(keys)' <>\(keyboard) >/dev/null 2>&1 &)",
             "(nohup sh -c '\(supervise)' </dev/null >/dev/null 2>&1 &)",
             "fi", "n=0", "while [ $n -lt 25 ]; do if grep -q '^OHVZ_TOUCH_READY$' /dev/ohvz-status; then echo OHVZ_TOUCH_READY",
             "break", "fi", "n=$((n+1))", "sleep .1", "done"
@@ -69,10 +82,10 @@ public enum Desktop {
     public static func key(code: UInt16, text: String) -> String? {
         let special: [UInt16: Int] = [36: 2054, 76: 2054, 51: 2055, 53: 2070,
                                       48: 2049, 123: 2014, 124: 2015, 125: 2013, 126: 2012]
-        if let id = special[code] { return "uinput -K -d \(id) -u \(id)" }
+        if let id = special[code] { return keyPress(id) }
         guard !text.isEmpty, text.utf8.count <= 64 else { return nil }
         let data = Data(text.utf8).base64EncodedString()
-        return "uinput -K -t \"$(echo \(data) | base64 -d)\""
+        return "echo T \(data) >&4"
     }
 }
 

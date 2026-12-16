@@ -93,7 +93,16 @@ import Testing
 @Test func typingCannotInsertShellSyntax() {
     let command = Desktop.key(code: 0, text: "'$(pwd)'")
     #expect(command?.contains("pwd") == false)
-    #expect(Desktop.key(code: 36, text: "\r") == "uinput -K -d 2054 -u 2054")
+    #expect(Desktop.key(code: 36, text: "\r") == "echo K 2054 >&4")
+}
+
+@Test func appKeysAndNativeHomeUseTheVerifiedKeyboardReader() {
+    #expect(Desktop.key(code: 32, text: "u") == "echo T dQ== >&4")
+    #expect(Desktop.key(code: 7, text: "x") == "echo T eA== >&4")
+    #expect(Desktop.key(code: 51, text: "\u{7f}") == "echo K 2055 >&4")
+    #expect(Desktop.systemHome == "echo K 1 >&4")
+    #expect(Desktop.back == "echo K 2 >&4")
+    #expect(Desktop.startup(token: "abcd").contains(">&4") == false)
 }
 
 @Test func onlyGuestNotificationReopensInputAfterTheHelperRestarts() {
