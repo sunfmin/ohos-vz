@@ -1,0 +1,25 @@
+cache = [".build", "Mac/Packages/OpenHarmonyKit/.build", "Mac/.build"]
+
+[gate]
+fast = "./gate.sh"
+fast_limit = 600
+slow = "./slow.sh"
+slow_limit = 1200
+regenerated = [".slimfit/baseline.json", ".docfit/baseline.json"]
+
+[gate.needs]
+xcode = "xcodebuild -version >/dev/null 2>&1 || { echo 'install Xcode and select it with xcode-select -s' >&2; exit 1; }"
+xcodegen = "command -v xcodegen >/dev/null 2>&1 || { echo 'brew install xcodegen' >&2; exit 1; }"
+swift = "command -v swift >/dev/null 2>&1 || { echo 'install Xcode or Swift toolchain' >&2; exit 1; }"
+clang = "command -v clang >/dev/null 2>&1 && command -v clang++ >/dev/null 2>&1 || { echo 'install Xcode Command Line Tools' >&2; exit 1; }"
+python3 = "command -v python3 >/dev/null 2>&1 || { echo 'brew install python' >&2; exit 1; }"
+jq = "command -v jq >/dev/null 2>&1 || { echo 'brew install jq' >&2; exit 1; }"
+slimfit = "command -v slimfit >/dev/null 2>&1 || { echo 'brew install sunfmin/tap/slimfit' >&2; exit 1; }"
+docfit = "command -v docfit >/dev/null 2>&1 || { echo 'brew install sunfmin/tap/docfit' >&2; exit 1; }"
+truefit = "v=$(truefit --version 2>/dev/null | sed -n 's/^truefit \\([0-9]*\\.[0-9]*\\.[0-9]*\\).*/\\1/p'); test -n \"$v\" && [ \"$(printf '0.1.44\\n%s\\n' \"$v\" | sort -t. -k1,1n -k2,2n -k3,3n | head -n 1)\" = 0.1.44 ] || { echo 'brew upgrade sunfmin/tap/truefit' >&2; exit 1; }"
+agent_xcode = "command -v agent-xcode >/dev/null 2>&1 || { echo 'brew install sunfmin/tap/agent-xcode' >&2; exit 1; }"
+
+[idle]
+tasks = "slimfit --version && slimfit next --all && docfit next --all && (cd Mac && truefit next --all) && agent-xcode next --all --dir Mac && lightbox next --all"
+every = 86400
+limit = 3600

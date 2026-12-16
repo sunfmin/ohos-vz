@@ -1,0 +1,11 @@
+{
+  "kind": "lightbox.excuses",
+  "version": 1,
+  "no_flow": [],
+  "no_variant": [
+    {
+      "screen": "desktop",
+      "reason": "the screen is the OpenHarmony virtual desktop window itself, not a viewport size variant"
+    }
+  ]
+}

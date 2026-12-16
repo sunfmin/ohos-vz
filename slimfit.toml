@@ -1,0 +1,7 @@
+[check]
+mutants_target = "origin/main"
+
+[[suite]]
+name = "openharmony-kit"
+preset = "swift"
+root = "Mac/Packages/OpenHarmonyKit"
