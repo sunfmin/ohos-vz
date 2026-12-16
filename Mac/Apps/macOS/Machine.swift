@@ -184,9 +184,10 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
                 do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
                 self?.syncTimeZone()
             }
-            for _ in 0..<60 {
+            for attempt in 0..<60 {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 guard let self else { return }
+                if attempt == 0 { self.syncTimeZone() }
                 self.write(Desktop.startup(token: self.session))
             }
             self?.onStatus("系统启动超时，请退出并重新打开。")
