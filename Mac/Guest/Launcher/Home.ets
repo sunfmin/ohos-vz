@@ -18,15 +18,19 @@ struct Home {
     return this.w >= 540 || this.h < 400 ? 5 : 4
   }
 
+  private labelSpace(): number {
+    return this.h < 400 ? 26 : 38
+  }
+
   private iconSize(): number {
     const rows = Math.ceil((apps.length - 4) / this.columns()) + 1
     return Math.max(36, Math.min(84, Math.floor(this.w / this.columns() * 0.59),
-      Math.floor((this.h - 44) / rows) - 38))
+      Math.floor((this.h - 44) / rows) - this.labelSpace()))
   }
 
   @Builder
   tile(app: App) {
-    Column({ space: 7 }) {
+    Column({ space: this.h < 400 ? 3 : 7 }) {
       Stack() {
         Image(app.icon).width('100%').height('100%').objectFit(ImageFit.Cover)
         if (app.layered) {
@@ -39,7 +43,7 @@ struct Home {
       Text(app.title).fontSize(this.w < 500 ? 12 : 15).minFontSize(10).maxFontSize(this.w < 500 ? 12 : 15).fontColor(Color.White).fontWeight(FontWeight.Medium)
         .maxLines(1).textShadow({ radius: 4, color: '#CC00102A', offsetY: 1 })
     }
-    .width('100%').height(this.iconSize() + 38).justifyContent(FlexAlign.Center)
+    .width('100%').height(this.iconSize() + this.labelSpace()).justifyContent(FlexAlign.Center)
     .accessibilityText(app.title)
     .onClick(() => this.open(app))
     .stateStyles({ pressed: { .opacity(0.68) } })
