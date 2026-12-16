@@ -20,6 +20,7 @@ MAC_DIR = HERE.parents[1]
 REPO_ROOT = MAC_DIR.parent
 GHOSTTY_SRC = HERE.parent / "ghostty"
 SAMPLE_REPO_SRC = HERE / "sample-repo"
+FOCUS_TIMER_SRC = HERE / "focus-timer"
 
 ALPINE_EDGE_MAIN_URL = "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64"
 
@@ -154,7 +155,7 @@ def extract_apk(apk_path: Path, dest_dir: Path) -> None:
     )
 
 
-def build_ohdev_enter(out_bin: Path) -> None:
+def build_static_c(src_file: Path, out_bin: Path) -> None:
     out_bin.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [
@@ -168,7 +169,7 @@ def build_ohdev_enter(out_bin: Path) -> None:
             "-Wall",
             "-Wextra",
             "-Werror",
-            str(HERE / "ohdev-enter.c"),
+            str(src_file),
             "-o",
             str(out_bin),
         ],
@@ -176,10 +177,18 @@ def build_ohdev_enter(out_bin: Path) -> None:
     )
 
 
-def build_sample_bare_repo(dest_bare: Path) -> None:
+def build_ohdev_enter(out_bin: Path) -> None:
+    build_static_c(HERE / "ohdev-enter.c", out_bin)
+
+
+def build_bare_repo_from_dir(src_dir: Path, dest_bare: Path, repo_name: str, message: str) -> None:
     with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp) / "zig-math"
-        shutil.copytree(SAMPLE_REPO_SRC, work)
+        work = Path(tmp) / repo_name
+        shutil.copytree(
+            src_dir,
+            work,
+            ignore=shutil.ignore_patterns(".zig-cache", "zig-out", ".DS_Store"),
+        )
         env = {
             **os.environ,
             "GIT_AUTHOR_NAME": "OpenHarmony Dev",
@@ -192,7 +201,7 @@ def build_sample_bare_repo(dest_bare: Path) -> None:
         subprocess.run(["git", "-C", str(work), "init", "-b", "main"], check=True, env=env, stdout=subprocess.DEVNULL)
         subprocess.run(["git", "-C", str(work), "add", "."], check=True, env=env)
         subprocess.run(
-            ["git", "-C", str(work), "commit", "-m", "Initial zig-math sample repository"],
+            ["git", "-C", str(work), "commit", "-m", message],
             check=True,
             env=env,
             stdout=subprocess.DEVNULL,
@@ -204,6 +213,24 @@ def build_sample_bare_repo(dest_bare: Path) -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+
+
+def build_sample_bare_repo(dest_bare: Path) -> None:
+    build_bare_repo_from_dir(
+        SAMPLE_REPO_SRC,
+        dest_bare,
+        "zig-math",
+        "Initial zig-math sample repository",
+    )
+
+
+def build_focus_timer_bare_repo(dest_bare: Path) -> None:
+    build_bare_repo_from_dir(
+        FOCUS_TIMER_SRC,
+        dest_bare,
+        "focus-timer",
+        "Initial focus-timer sample application",
+    )
 
 
 def write_install_script(dest: Path) -> None:
@@ -231,7 +258,10 @@ rm -rf "$RUNTIME"
 mkdir -p "$RUNTIME/bin" "$RUNTIME/.mnt"
 cp "$SRC_DIR/runtime/bin/ohdev-enter" "$RUNTIME/bin/ohdev-enter"
 cp "$SRC_DIR/runtime/bin/ohdev" "$RUNTIME/bin/ohdev"
-chmod 0755 "$RUNTIME/bin/ohdev-enter" "$RUNTIME/bin/ohdev"
+cp "$SRC_DIR/runtime/bin/ohapp-ctl" "$RUNTIME/bin/ohapp-ctl"
+cp "$SRC_DIR/runtime/bin/ohpreview-relay" "$RUNTIME/bin/ohpreview-relay"
+cp "$SRC_DIR/runtime/bin/ohapp" "$RUNTIME/bin/ohapp"
+chmod 0755 "$RUNTIME/bin/ohdev-enter" "$RUNTIME/bin/ohdev" "$RUNTIME/bin/ohapp-ctl" "$RUNTIME/bin/ohpreview-relay" "$RUNTIME/bin/ohapp"
 chmod 0700 "$RUNTIME/.mnt"
 
 cp -RP "$SRC_DIR/runtime/tools" "$RUNTIME/tools"
@@ -252,14 +282,17 @@ chmod -R go-w "$RUNTIME"
 chmod 0755 "$RUNTIME" "$RUNTIME/bin" "$RUNTIME/tools" "$RUNTIME/zig"
 chmod 0700 "$RUNTIME/.mnt"
 
-if [ -d "$SRC_DIR/sources/zig-math.git" ]; then
-  rm -rf "$SOURCES/zig-math.git"
-  cp -RP "$SRC_DIR/sources/zig-math.git" "$SOURCES/zig-math.git"
-  chown -R 0:0 "$SOURCES/zig-math.git"
-  chmod -R a+rX,go-w "$SOURCES/zig-math.git"
-fi
+for repo in zig-math.git focus-timer.git; do
+  if [ -d "$SRC_DIR/sources/$repo" ]; then
+    rm -rf "$SOURCES/$repo"
+    cp -RP "$SRC_DIR/sources/$repo" "$SOURCES/$repo"
+    chown -R 0:0 "$SOURCES/$repo"
+    chmod -R a+rX,go-w "$SOURCES/$repo"
+  fi
+done
 
 ln -sf "$RUNTIME/bin/ohdev" /data/tools/ohdev
+ln -sf "$RUNTIME/bin/ohapp" /data/tools/ohapp
 
 # Hook Ghostty's session wrapper while leaving /root/talk untouched.
 if [ -d "$GHOSTTY_DIR/root" ]; then
@@ -334,8 +367,12 @@ def cmd_build(args: argparse.Namespace) -> Path:
         (rt / "bin").mkdir(parents=True)
 
         build_ohdev_enter(rt / "bin/ohdev-enter")
+        build_static_c(HERE / "ohapp-ctl.c", rt / "bin/ohapp-ctl")
+        build_static_c(HERE / "ohpreview-relay.c", rt / "bin/ohpreview-relay")
         shutil.copy2(HERE / "ohdev", rt / "bin/ohdev")
         (rt / "bin/ohdev").chmod(0o755)
+        shutil.copy2(HERE / "ohapp", rt / "bin/ohapp")
+        (rt / "bin/ohapp").chmod(0o755)
 
         tools_dir = rt / "tools"
         for apk_name, digest in GIT_APKS.items():
@@ -369,8 +406,9 @@ def cmd_build(args: argparse.Namespace) -> Path:
         # Drop huge HTML docs to keep on-device footprint compact.
         shutil.rmtree(rt / "zig/doc", ignore_errors=True)
 
-        # Sample read-only bare git repository for local offline clone/test workflow.
+        # Sample read-only bare git repositories for local offline clone/test/preview workflows.
         build_sample_bare_repo(stage / "sources/zig-math.git")
+        build_focus_timer_bare_repo(stage / "sources/focus-timer.git")
 
         # Ghostty session integration scripts (never overwrites /root/talk).
         gh = stage / "ghostty"

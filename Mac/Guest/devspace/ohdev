@@ -95,7 +95,7 @@ cmd_init() {
     return 0
   fi
   uid=$(next_uid)
-  mkdir -p "$pdir/workspace" "$pdir/home/.cache/zig"
+  mkdir -p "$pdir/workspace" "$pdir/home/.cache/zig" "$pdir/app/state" "$pdir/app/releases" "$pdir/app/preview"
   chmod 0755 "$pdir"
   chown 0:0 "$pdir"
   tmp_meta="$pdir/.meta.tmp.$$"
@@ -107,9 +107,10 @@ cmd_init() {
   if [ ! -f "$pdir/home/.gitconfig" ]; then
     printf '[init]\n\tdefaultBranch = main\n[core]\n\tpager = cat\n[safe]\n\tdirectory = /sources/*\n[user]\n\tname = Developer\n\temail = dev@openharmony.local\n' > "$pdir/home/.gitconfig"
   fi
-  chown -R "$uid:$uid" "$pdir/workspace" "$pdir/home"
-  chmod 0700 "$pdir/workspace" "$pdir/home"
+  chown -R "$uid:$uid" "$pdir/workspace" "$pdir/home" "$pdir/app"
+  chmod 0700 "$pdir/workspace" "$pdir/home" "$pdir/app"
   chmod 0700 "$pdir/home/.cache" "$pdir/home/.cache/zig"
+  chmod 0700 "$pdir/app/state" "$pdir/app/releases" "$pdir/app/preview"
   chmod 0600 "$pdir/home/.gitconfig"
   printf 'initialized project %s (uid=%s, path=%s/workspace)\n' "$name" "$uid" "$pdir"
 }
@@ -216,9 +217,18 @@ cmd_uninstall() {
   if [ -f "$RUNTIME/enabled" ]; then
     rm -f "$RUNTIME/enabled"
   fi
+  if [ -s "$RUNTIME/preview-relay.pid" ]; then
+    rpid=$(cat "$RUNTIME/preview-relay.pid" 2>/dev/null || true)
+    if [ -n "$rpid" ] && kill -0 "$rpid" 2>/dev/null; then
+      kill -TERM "$rpid" 2>/dev/null || true
+    fi
+  fi
   restart_ghostty_if_installed
   if [ -L /data/tools/ohdev ] || [ -f /data/tools/ohdev ]; then
     rm -f /data/tools/ohdev
+  fi
+  if [ -L /data/tools/ohapp ] || [ -f /data/tools/ohapp ]; then
+    rm -f /data/tools/ohapp
   fi
   rm -rf "$RUNTIME"
   printf 'dev workspace runtime removed; projects preserved at %s\n' "$PROJECTS"

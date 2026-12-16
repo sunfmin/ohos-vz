@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Provide a generic ArkUI `XComponent` RFB 3.8 viewer (`Mac/Guest/Preview`, `com.sunfmin.preview`, reusing `rfb.h`) bridged by `ohpreview-relay` over a `0600` app-owned socket and nonce-validated `keep`/`rollback` taps; editing the Zig app never rebuilds a HAP or invokes Mac builds.",
+  "source": "docs/adr/0005-reversible-device-app-preview.md:10",
+  "why": "guest ArkUI preview viewer and relay enforced by Mac/Tests/Guest/run.sh and isolated VM acceptance rather than Swift OpenHarmonyKit"
+}

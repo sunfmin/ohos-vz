@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+project(preview)
+add_library(preview SHARED preview.cpp)
+target_include_directories(preview PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../Terminal/entry/src/main/cpp")
+target_compile_features(preview PRIVATE cxx_std_17)
+target_compile_options(preview PRIVATE -O2 -Wall -Wextra -Werror -Qunused-arguments)
+target_link_libraries(preview PUBLIC libace_napi.z.so libnative_window.so libnative_buffer.so libhilog_ndk.z.so)
