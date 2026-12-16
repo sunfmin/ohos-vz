@@ -1,1 +1,1 @@
-{"name":"entry","version":"1.0.0","description":"Ghostty","dependencies":{}}
+{"name":"entry","version":"1.0.0","description":"Ghostty","dependencies":{"libterminal.so":"file:./src/main/cpp/types/libterminal"}}

@@ -12,3 +12,6 @@
 /Guest/Terminal/**/build/
 /Guest/Terminal/**/oh_modules/
 /Guest/Terminal/local.properties
+
+/Guest/Terminal/**/.cxx/
+/Guest/Terminal/**/.preview/

@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(terminal)
+add_library(terminal SHARED terminal.cpp)
+target_compile_features(terminal PRIVATE cxx_std_17)
+target_compile_options(terminal PRIVATE -O2 -Wall -Wextra -Werror -Qunused-arguments)
+target_link_libraries(terminal PUBLIC libace_napi.z.so libnative_window.so libnative_buffer.so libhilog_ndk.z.so)

@@ -23,9 +23,11 @@ public enum Desktop {
         // Verify the VM before launching anything on the developer connection.
         [
             "test \"$(cat /dev/ohvz-session)\" = \(token) || exit 1",
-            "umask 077", "mkfifo /dev/ohvz-input || exit 1",
+            "umask 077", "if [ ! -p /dev/ohvz-input ]; then mkfifo /dev/ohvz-input || exit 1", "fi",
+            "if ! pidof ohvz-desktop >/dev/null; then : > /dev/ohvz-status",
             "(nohup /data/tools/ohvz-desktop </dev/null >/dev/ohvz-status 2>&1 &)",
-            "sleep .3", "head -1 /dev/ohvz-status"
+            "fi", "n=0", "while [ $n -lt 25 ]; do if grep -q '^OHVZ_TOUCH_READY$' /dev/ohvz-status; then echo OHVZ_TOUCH_READY",
+            "break", "fi", "n=$((n+1))", "sleep .1", "done"
         ].joined(separator: "; ")
     }
 

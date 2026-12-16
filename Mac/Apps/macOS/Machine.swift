@@ -6,6 +6,7 @@ import OpenHarmonyKit
 final class Machine: NSObject, VZVirtualMachineDelegate {
     private let input = Pipe()
     private let output = Pipe()
+    let terminal = TerminalPort()
     private(set) var vm: VZVirtualMachine?
     private var startup: Task<Void, Never>?
     private var stopping = false
@@ -32,7 +33,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate {
         serial.attachment = VZFileHandleSerialPortAttachment(
             fileHandleForReading: input.fileHandleForReading,
             fileHandleForWriting: output.fileHandleForWriting)
-        c.serialPorts = [serial]
+        c.serialPorts = [serial, terminal.configure()]
         let net = VZVirtioNetworkDeviceConfiguration()
         net.attachment = VZNATNetworkDeviceAttachment()
         c.networkDevices = [net]

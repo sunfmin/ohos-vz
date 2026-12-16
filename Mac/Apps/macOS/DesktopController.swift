@@ -6,9 +6,22 @@ import Virtualization
 final class TouchSurface: NSView {
     override var isFlipped: Bool { true }
     var send: (String) -> Void = { _ in }
+    weak var terminal: TerminalPort?
+    private var wheel = 0.0
     override var acceptsFirstResponder: Bool { true }
     override func keyDown(with event: NSEvent) {
         if event.modifierFlags.contains(.command) { super.keyDown(with: event); return }
+        if let terminal, terminal.active {
+            let flags = event.modifierFlags
+            let control = flags.contains(.control)
+            let option = flags.contains(.option)
+            let text = (control || option ? event.charactersIgnoringModifiers : event.characters) ?? ""
+            if let packet = Terminal.key(code: event.keyCode, text: text, control: control,
+                                         shift: flags.contains(.shift), option: option) {
+                terminal.send(packet)
+            }
+            return
+        }
         if let command = Desktop.key(code: event.keyCode, text: event.characters ?? "") { send(command) }
     }
     private var pressed = false
@@ -92,6 +105,16 @@ final class TouchSurface: NSView {
         send(Desktop.back)
     }
     override func scrollWheel(with event: NSEvent) {
+        if let terminal, terminal.active {
+            if event.phase == .began { wheel = 0 }
+            wheel += event.scrollingDeltaY / (event.hasPreciseScrollingDeltas ? 26 : 1)
+            let steps = Int(wheel)
+            if steps != 0 {
+                terminal.send("W " + String(steps))
+                wheel -= Double(steps)
+            }
+            return
+        }
         guard scrollPoint != nil || !pressed else { return }
         let scale = event.hasPreciseScrollingDeltas ? 1.0 : 32.0
         let dx = event.scrollingDeltaX * scale
@@ -188,6 +211,11 @@ final class DesktopController: NSViewController {
             label.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
             label.centerYAnchor.constraint(equalTo: touch.centerYAnchor)
         ])
+        touch.terminal = machine?.terminal
+        machine?.terminal.focus = { [weak touch] in
+            guard let touch else { return }
+            touch.window?.makeFirstResponder(touch)
+        }
         touch.send = { [weak self] in self?.machine?.send($0) }
         machine?.onStatus = { [weak self] value in
             self?.label.stringValue = value ?? ""
@@ -223,6 +251,8 @@ final class DesktopController: NSViewController {
         b.setAccessibilityIdentifier("desktop." + id)
         return b
     }
+    @objc func copySelection() { machine?.terminal.copy() }
+    @objc func pasteText() { machine?.terminal.paste() }
     @objc func back() { machine?.send(Desktop.back) }
     @objc func home() { machine?.send(Desktop.home) }
     @objc func terminal() { machine?.send(Desktop.terminal) }

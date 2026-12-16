@@ -51,7 +51,7 @@ Guest/build.sh "$native" .build/guest/libdm.z.so .build/guest/libmmi-client.z.so
 
 The helper links against platform APIs in the tested image. Rebuild and check their
 signatures when changing images. At boot the app uses HDC to start the helper
-after checking the serial session ID. Interactive events travel over the VM console.
+after checking the serial session ID. Interactive events travel over the VM consoles.
 
 After a clean shutdown, place private copies of Image, ramdisk.img, system.img,
 vendor.img, updater.img and the prepared userdata.img under
@@ -60,20 +60,42 @@ Copy hdc and libusb_shared.dylib from the same SDK toolchains directory there to
 Never share writable images with a running VM. The desktop writes directly to its
 own updater and userdata images.
 
-## Optional Ghostty integration
+## Live Ghostty
 
-Build Guest/Terminal with DevEco Studio (SDK 26) and install the entry HAP on
-the development guest. This ArkUI app displays a real Ghostty session and
-sends text or shortcut keys to it. It requires a separately prepared ARM64
-Alpine userland at /data/tools/ghostty, with Ghostty, Xvnc, Openbox, D-Bus,
-Mesa software rendering, X11, Imlib2 with PNG support, xclip, xdotool,
-xauth, xset, mcookie, fonts and their dependencies.
+Open Ghostty from the launcher or with ⌘2. Type directly into the terminal.
+Drag to select, use ⌘C to copy the X primary selection, ⌘V to paste plain text,
+and Control-C to interrupt a process. Clipboard transfers are user-initiated
+and limited to 64 KiB. Scroll to browse history. Returning Home disconnects
+the page from the input port and leaves the shell running.
 
-Place start and enter from Guest/ghostty in that directory. Put launch,
-startghost, talk and a musl build of frames.c linked against X11 and Imlib2 in
-its root subdirectory. The mount points include dev, proc, sys, tmp, run and oh.
-The private mount namespace exposes the guest filesystem to the terminal.
-Xvnc uses a local socket with TCP disabled. The terminal picture is 720 × 1080
-and fits inside the ArkUI window. Type in its command field and press Return.
-This terminal runs a privileged shell inside the development guest. Use only
-trusted software and keep credentials out of shared images.
+The ArkTS page presents an XComponent. Its C++ renderer receives changed
+rectangles over a private Unix socket using RFB 3.8 and presents them to
+a native window. ExtendedDesktopSize changes the actual terminal geometry.
+The second virtio console carries key, scroll and clipboard messages while
+the page is visible. It never evaluates input as a host or guest script.
+
+Prepare an ARM64 Alpine userland at /data/tools/ghostty in the guest with
+Ghostty, Xvnc, Openbox, X11, D-Bus, Mesa software rendering, xclip, xauth,
+xset, mcookie, BusyBox applets, fonts and their dependencies. Mount points
+include dev, proc, sys, tmp, run and oh. Build the bridge from Mac with
+
+```sh
+zig cc -target aarch64-linux-musl -static -O2 Guest/ghostty/bridge.c -o .build/guest/bridge
+```
+
+Install start and enter from Guest/ghostty in the Alpine directory. Put
+launch, startghost, talk and the executable bridge in its root subdirectory.
+Build Guest/Terminal using DevEco Studio SDK 26 with the matching native SDK.
+Run `ohpm install` in Guest/Terminal to resolve the local native type definitions,
+then build the entry HAP with Hvigor and install it with HDC on the guest.
+Start the Mac host with the updated disk. The scripts wait for the ArkUI
+application files directory before launching Xvnc. TCP is disabled.
+The terminal runs a privileged shell in a private mount namespace with
+access to the guest filesystem. Only use trusted software. Account files
+and machine-specific network settings must stay outside Git.
+
+To check a new image, type a short command with a correction, confirm
+that the shell receives it on Return, select the output and copy it, and
+paste non-ASCII text. Print enough lines to scroll, resize from portrait
+to landscape and verify the PTY changes rows and columns. Check that
+Home restores ordinary desktop input and reopening retains shell state.
