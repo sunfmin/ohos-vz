@@ -29,6 +29,10 @@ apps = [
     ('相机', 'com.ohos.camera', 'com.ohos.camera.MainAbility', 'adaptive_icon_phone_launcher'),
     ('Ghostty', 'com.sunfmin.ghostty', 'EntryAbility', 'term'),
 ]
+samples = [
+    ('待办事项', 'com.huawei.todolist', 'EntryAbility', 'ic_icon'),
+    ('健康生活', 'com.huawei.healthylife', 'EntryAbility', 'layered_image'),
+]
 
 
 def write(path, data):
@@ -74,7 +78,11 @@ media = project / 'AppScope/resources/base/media'
 receive('/system/resource/themes/theme/default/home/base/resources/oniro_wallpaper.jpeg', media / 'desktop.jpeg')
 packages = {}
 catalog = []
-for index, (label, bundle, entry, icon) in enumerate(apps):
+# Keep resource IDs stable across rebuilds, including when only one sample is installed.
+installed = set(subprocess.check_output(tools + ['shell', 'bm dump -a'], text=True, timeout=5).split())
+tiles = list(enumerate(apps))
+tiles[-4:-4] = [(i, app) for i, app in enumerate(samples, len(apps)) if app[1] in installed]
+for index, (label, bundle, entry, icon) in tiles:
     with zipfile.ZipFile(package(bundle)) as hap:
         key = f'item_{index}'
         layered = icon in ('layered_image', 'adaptive_icon_phone_launcher')
