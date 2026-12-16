@@ -4,7 +4,7 @@
 set -eu
 queue=/dev/ohvz-input
 test -p "$queue"
-original=$(grep '^display .* 0$' /dev/ohvz-status | tail -1 | cut -d' ' -f2,3)
+original=$(grep '^display .* 0$' /dev/ohvz-status | tail -1 | cut -d' ' -f2- | sed 's/ 0$//')
 test -n "$original"
 trap 'echo R "$original" >"$queue"' EXIT
 check() {

@@ -1,7 +1,6 @@
 import Foundation
 
 public enum Desktop {
-    public static let scanout = 1344
     public static let kernel = [
         "ip=dhcp loglevel=3 console=hvc0 panic=5 init=init root=/dev/ram0 rw",
         "ohos.boot.hardware=emulator ohos.boot.timeout_ratio=1 ohos.boot.appfreeze_ratio=1000",
@@ -10,12 +9,13 @@ public enum Desktop {
         "ohos.required_mount.misc=/dev/block/vda@/misc@none@none=@wait,required"
     ].joined(separator: " ")
     public static let back = "uitest uiInput keyEvent Back"
-    public static let home = "uitest uiInput keyEvent Home"
+    public static let home = "echo H >&3"
+    public static let systemHome = "uitest uiInput keyEvent Home"
     public static let terminal = "echo G >&3"
     public static func startup(token: String) -> String {
         [
             "if param get bootevent.boot.completed | grep -q true; then if [ ! -f /dev/ohvz-session ]; then sleep 1",
-            "sh /data/tools/ghostty/start", home, "echo \(token) >/dev/ohvz-session", "fi",
+            "sh /data/tools/ghostty/start", systemHome, "echo \(token) >/dev/ohvz-session", "fi",
             #"ifconfig eth0 | sed -n 's/.*inet addr:\([0-9.]*\).*/OHVZ_IP=\1/p'"#, "fi"
         ].joined(separator: "; ")
     }
@@ -23,9 +23,11 @@ public enum Desktop {
         // Verify the VM before launching anything on the developer connection.
         [
             "test \"$(cat /dev/ohvz-session)\" = \(token) || exit 1",
-            "umask 077", "mkfifo /dev/ohvz-input || exit 1",
+            "umask 077", "if [ ! -p /dev/ohvz-input ]; then mkfifo /dev/ohvz-input || exit 1", "fi",
+            "if ! pidof ohvz-desktop >/dev/null; then : > /dev/ohvz-status",
             "(nohup /data/tools/ohvz-desktop </dev/null >/dev/ohvz-status 2>&1 &)",
-            "sleep .3", "head -1 /dev/ohvz-status"
+            "fi", "n=0", "while [ $n -lt 25 ]; do if grep -q '^OHVZ_TOUCH_READY$' /dev/ohvz-status; then echo OHVZ_TOUCH_READY",
+            "break", "fi", "n=$((n+1))", "sleep .1", "done"
         ].joined(separator: "; ")
     }
 
