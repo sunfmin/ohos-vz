@@ -89,6 +89,8 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
     private var ready = false
     private var relay: GuestRelay?
     private var viewport: Viewport?
+    private var hover = HoverBuffer()
+    private var settlePointer: Task<Void, Never>?
 
     func resize(_ next: Viewport) {
         guard next != viewport else { return }
@@ -112,7 +114,21 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
             NSLog("OpenHarmony viewport %.0fx%.0f, scanout %.0fx%.0f", viewport.pixels.width,
                   viewport.pixels.height, current.width, current.height)
         }
-        send(viewport.command)
+        restoreInput(viewport)
+    }
+
+    private func restoreInput(_ viewport: Viewport) {
+        settlePointer?.cancel()
+        write(viewport.command)
+        guard let point = hover.reposition() else { return }
+        write(point.move)
+        // The window manager can rescale the previous pointer after the
+        // resolution call returns. Only correct it once the resize settles.
+        settlePointer = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+            guard let self, !self.stopping else { return }
+            self.write(point.move)
+        }
     }
 
     nonisolated func displayDidEndReconfiguration(_ display: VZGraphicsDisplay) {
@@ -127,7 +143,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
         if ready {
             if readiness.didRestart(data) {
                 write("exec 3<>/dev/ohvz-input")
-                if let viewport { send(viewport.command) }
+                if let viewport { restoreInput(viewport) }
                 NSLog("OpenHarmony input reconnected")
             }
             return
@@ -150,6 +166,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
                 }
                 guard !Task.isCancelled else { return }
                 NSLog("OpenHarmony HDC %@", self.relay?.target ?? address)
+                self.write(Desktop.quietConsole)
                 self.write("exec 3<>/dev/ohvz-input")
                 self.ready = true
                 self.write(Desktop.configureTerminal)
@@ -169,8 +186,24 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
         }
     }
 
+    func move(_ point: Touch?) {
+        settlePointer?.cancel()
+        guard ready, !stopping, let first = hover.offer(point) else { return }
+        write(first.move)
+        Task { [weak self] in
+            while true {
+                try? await Task.sleep(for: .milliseconds(16))
+                guard let self, !self.stopping, let next = self.hover.tick() else { return }
+                self.write(next.move)
+            }
+        }
+    }
+
     func send(_ command: String) {
-        if ready && !stopping { write(command) }
+        guard ready, !stopping else { return }
+        settlePointer?.cancel()
+        if let point = hover.flush() { write(point.move) }
+        write(command)
     }
     @objc private func syncTimeZone() {
         if !stopping, let command = Desktop.timeZone(TimeZone.autoupdatingCurrent.identifier) {

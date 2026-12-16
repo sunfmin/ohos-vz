@@ -6,6 +6,7 @@ import Virtualization
 final class TouchSurface: NSView {
     override var isFlipped: Bool { true }
     var send: (String) -> Void = { _ in }
+    var hover: (Touch?) -> Void = { _ in }
     weak var terminal: TerminalPort?
     private var wheel = 0.0
     override var acceptsFirstResponder: Bool { true }
@@ -68,9 +69,9 @@ final class TouchSurface: NSView {
     private func move(to point: CGPoint) {
         if let hotspot { setNeedsDisplay(arrowRect(hotspot).integral) }
         hotspot = bounds.contains(point) ? point : nil
-        guard let hotspot else { return }
+        guard let hotspot else { hover(nil); return }
         setNeedsDisplay(arrowRect(hotspot).integral)
-        if !pressed { send(Touch(point: point, in: bounds.size).move) }
+        hover(pressed ? nil : Touch(point: point, in: bounds.size))
     }
     private func track(_ event: NSEvent) { move(to: convert(event.locationInWindow, from: nil)) }
     override func mouseEntered(with event: NSEvent) { track(event) }
@@ -225,6 +226,7 @@ final class DesktopController: NSViewController {
             touch.window?.makeFirstResponder(touch)
         }
         touch.send = { [weak self] in self?.machine?.send($0) }
+        touch.hover = { [weak self] in self?.machine?.move($0) }
         machine?.onStatus = { [weak self] value in
             self?.label.stringValue = value ?? ""
             self?.label.isHidden = value == nil
