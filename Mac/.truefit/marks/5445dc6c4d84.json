@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Merge repo-local `.ohdev/policy.json` monotonically stricter-only (`allow -> ask -> deny`, protected branches, blocked paths/commands), logging and ignoring any attempt to loosen rules.",
+  "source": "docs/adr/0007-project-agent-permissions-and-audit.md:9",
+  "why": "guest C++ monotonic stricter repo policy merge enforced by Mac/Tests/Guest/agent_test.cpp in Mac/Tests/Guest/run.sh rather than Swift OpenHarmonyKit"
+}

@@ -142,23 +142,43 @@ struct StepRecord {
 struct PendingConfirmation {
     std::string id;
     std::string idempotency_key;
+    std::string project;
+    std::string project_identity;
+    std::string task_id;
     std::string category;
     std::string category_zh;
     std::string command;
+    std::string scope;
+    std::string scope_branch;
+    std::string scope_target;
+    std::string scope_workspace;
     std::string reason;
-    std::string status = "pending";  // pending | approved | rejected
+    bool rememberable = true;
+    std::string status = "pending";  // pending | approved_once | remembered | rejected | cancelled | expired
     int64_t created_at = 0;
+    int64_t expires_at = 0;
+    int64_t resolved_at = 0;
 
     Json to_json() const {
         Json j = Json::object();
         j["id"] = id;
         j["idempotency_key"] = idempotency_key;
+        j["project"] = project;
+        j["project_identity"] = project_identity;
+        j["task_id"] = task_id;
         j["category"] = category;
         j["category_zh"] = category_zh;
         j["command"] = Redactor::redact(command);
+        j["scope"] = Redactor::redact(scope);
+        j["scope_branch"] = scope_branch;
+        j["scope_target"] = Redactor::redact(scope_target);
+        j["scope_workspace"] = scope_workspace;
         j["reason"] = Redactor::redact(reason);
+        j["rememberable"] = rememberable;
         j["status"] = status;
         j["created_at"] = created_at;
+        j["expires_at"] = expires_at;
+        j["resolved_at"] = resolved_at;
         return j;
     }
 
@@ -166,12 +186,22 @@ struct PendingConfirmation {
         PendingConfirmation c;
         c.id = j.get_string("id");
         c.idempotency_key = j.get_string("idempotency_key");
+        c.project = j.get_string("project");
+        c.project_identity = j.get_string("project_identity");
+        c.task_id = j.get_string("task_id");
         c.category = j.get_string("category");
         c.category_zh = j.get_string("category_zh");
         c.command = j.get_string("command");
+        c.scope = j.get_string("scope");
+        c.scope_branch = j.get_string("scope_branch");
+        c.scope_target = j.get_string("scope_target");
+        c.scope_workspace = j.get_string("scope_workspace");
         c.reason = j.get_string("reason");
+        c.rememberable = j.get_bool("rememberable", true);
         c.status = j.get_string("status", "pending");
         c.created_at = j.get_int("created_at", 0);
+        c.expires_at = j.get_int("expires_at", 0);
+        c.resolved_at = j.get_int("resolved_at", 0);
         return c;
     }
 };
@@ -412,23 +442,67 @@ struct TaskState {
         updated_at = m.timestamp_ms;
     }
 
-    void add_pending_confirmation(const std::string& category,
-                                  const std::string& category_zh,
-                                  const std::string& command,
-                                  const std::string& reason) {
-        std::string key = "confirm:" + fnv1a_hex(task_id + "|" + category + "|" + command);
-        if (has_pending_confirmation(key)) return;
+    PendingConfirmation* add_pending_confirmation(const std::string& category,
+                                                  const std::string& category_zh,
+                                                  const std::string& command,
+                                                  const std::string& reason,
+                                                  const std::string& scope = "",
+                                                  const std::string& scope_branch = "",
+                                                  const std::string& scope_target = "",
+                                                  int64_t timeout_ms = 120000) {
+        std::string key = "confirm:" + fnv1a_hex(task_id + "|" + category + "|" + scope_branch +
+                                                 "|" + scope_target + "|" + command);
+        for (auto& existing : pending_confirmations) {
+            if (existing.status == "pending" && existing.idempotency_key == key) {
+                return &existing;
+            }
+        }
+        ActionCategory cat = ActionCategory::SensitiveResource;
+        bool can_remember = parse_category(category, cat) && is_project_configurable_category(cat);
+        int64_t now = epoch_ms();
         PendingConfirmation pc;
         pc.id = "cfm-" + std::to_string(pending_confirmations.size() + 1);
         pc.idempotency_key = key;
+        pc.project = project;
+        pc.project_identity = policy.project_identity;
+        pc.task_id = task_id;
         pc.category = category;
         pc.category_zh = category_zh;
         pc.command = Redactor::redact(command);
+        pc.scope = Redactor::redact(scope.empty() ? policy.workspace_root : scope);
+        pc.scope_branch = scope_branch.empty() ? branch : scope_branch;
+        pc.scope_target = Redactor::redact(scope_target);
+        pc.scope_workspace = policy.workspace_root;
         pc.reason = Redactor::redact(reason);
+        pc.rememberable = can_remember;
         pc.status = "pending";
-        pc.created_at = epoch_ms();
+        pc.created_at = now;
+        pc.expires_at = (timeout_ms > 0) ? (now + timeout_ms) : 0;
         pending_confirmations.push_back(std::move(pc));
-        updated_at = epoch_ms();
+        updated_at = now;
+        return &pending_confirmations.back();
+    }
+
+    // Expire any pending confirmations past expires_at; expired confirmations can NEVER auto-execute.
+    bool expire_pending_confirmations(std::vector<PendingConfirmation>& newly_expired) {
+        int64_t now = epoch_ms();
+        bool changed = false;
+        for (auto& c : pending_confirmations) {
+            if (c.status == "pending" && c.expires_at > 0 && now >= c.expires_at) {
+                c.status = "expired";
+                c.resolved_at = now;
+                newly_expired.push_back(c);
+                add_message("policy", "授权已超时（未自动执行）",
+                            "[" + c.category_zh + "] 超时未确认，操作不会在稍后自动执行。",
+                            c.command, -1);
+                changed = true;
+            }
+        }
+        if (changed && count_pending_confirmations() == 0 && status == "waiting_confirm") {
+            status = "idle";
+        }
+        if (changed) updated_at = now;
+        return changed;
     }
 
     // Compact verbose message stream while strictly preserving:
@@ -586,18 +660,28 @@ public:
         return root_dir_ + "/tasks/" + task_id;
     }
 
+    std::string policy_dir(const std::string& task_id) const {
+        return task_dir(task_id) + "/policy";
+    }
+
     std::string policy_path(const std::string& task_id) const {
-        return task_dir(task_id) + "/policy.json";
+        return policy_dir(task_id) + "/policy.json";
     }
 
     std::string audit_path(const std::string& task_id) const {
         return task_dir(task_id) + "/audit.jsonl";
     }
 
+    bool write_live_policy(const std::string& task_id, const PolicyConfig& policy) const {
+        std::string pdir = policy_dir(task_id);
+        if (!ensure_dir_recursive(pdir, 0755)) return false;
+        return atomic_write_file(pdir + "/policy.json", policy.to_json().dump() + "\n", 0644);
+    }
+
     bool save(const TaskState& state) const {
         std::string dir = task_dir(state.task_id);
         if (!ensure_dir_recursive(dir, 0755)) return false;
-        if (!atomic_write_file(dir + "/policy.json", state.policy.to_json().dump() + "\n", 0644)) {
+        if (!write_live_policy(state.task_id, state.policy)) {
             return false;
         }
         return atomic_write_file(dir + "/state.json", state.to_json().dump() + "\n", 0644);

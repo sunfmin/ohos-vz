@@ -18,8 +18,8 @@ int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
 }
 
-ohagent::PolicyConfig load_policy() {
-    const char* path = std::getenv("OHDEV_POLICY");
+ohagent::PolicyConfig load_policy(const char* override_path = nullptr) {
+    const char* path = (override_path && override_path[0]) ? override_path : std::getenv("OHDEV_POLICY");
     if (!path || !path[0]) path = "/etc/ohdev/policy.json";
     std::ifstream in(path);
     if (in) {
@@ -46,7 +46,8 @@ void write_audit(const ohagent::PolicyConfig& policy, const ohagent::PolicyDecis
     if (!fd_str || !fd_str[0]) return;
     int fd = std::atoi(fd_str);
     if (fd < 3) return;
-    std::string line = decision.to_audit_json(policy.project, policy.task_id, now_ms()).dump();
+    std::string line =
+        decision.to_audit_json(policy.project, policy.task_id, now_ms(), policy.project_identity).dump();
     line.push_back('\n');
     const char* p = line.data();
     size_t left = line.size();
@@ -82,23 +83,62 @@ std::string resolve_real_binary(const std::string& name) {
 int main(int argc, char** argv) {
     if (argc < 1) return 2;
     std::string prog = ohagent::SharedPolicyEvaluator::basename_of(argv[0]);
-    ohagent::PolicyConfig policy = load_policy();
+
+    int arg_start = 1;
+    const char* override_policy = nullptr;
+    if (prog == "ohdev-guard" && argc >= 3 && std::strcmp(argv[1], "--policy") == 0) {
+        override_policy = argv[2];
+        arg_start = 3;
+    }
+
+    ohagent::PolicyConfig policy = load_policy(override_policy);
 
     char cwd_buf[PATH_MAX];
     std::string cwd = ::getcwd(cwd_buf, sizeof(cwd_buf)) ? cwd_buf : policy.workspace_root;
 
-    // Support direct test mode: ohdev-guard --check <command...>
-    if (prog == "ohdev-guard" && argc >= 3 && std::strcmp(argv[1], "--check") == 0) {
+    // Support direct test mode: ohdev-guard [--policy FILE] --check <command...>
+    if (prog == "ohdev-guard" && argc >= arg_start + 2 && std::strcmp(argv[arg_start], "--check") == 0) {
         std::string cmd;
-        for (int i = 2; i < argc; ++i) {
-            if (i > 2) cmd.push_back(' ');
+        for (int i = arg_start + 1; i < argc; ++i) {
+            if (i > arg_start + 1) cmd.push_back(' ');
             cmd += argv[i];
         }
         auto d = ohagent::SharedPolicyEvaluator::evaluate_command(policy, cmd, cwd);
         write_audit(policy, d);
-        std::printf("%s\n", d.to_audit_json(policy.project, policy.task_id, now_ms()).dump().c_str());
+        std::printf("%s\n", d.to_audit_json(policy.project, policy.task_id, now_ms(), policy.project_identity).dump().c_str());
         return d.effect == ohagent::PolicyEffect::Allow ? 0
              : (d.effect == ohagent::PolicyEffect::Ask ? 125 : 126);
+    }
+
+    // Support guarded shell execution mode: ohdev-guard [--policy FILE] --exec <shell-command>
+    if (prog == "ohdev-guard" && argc >= arg_start + 2 && std::strcmp(argv[arg_start], "--exec") == 0) {
+        std::string cmd;
+        for (int i = arg_start + 1; i < argc; ++i) {
+            if (i > arg_start + 1) cmd.push_back(' ');
+            cmd += argv[i];
+        }
+        auto decision = ohagent::SharedPolicyEvaluator::evaluate_command(policy, cmd, cwd);
+        write_audit(policy, decision);
+        if (decision.effect == ohagent::PolicyEffect::Deny) {
+            std::fprintf(stderr, "POLICY_DENIED [%s]: %s\n",
+                         ohagent::category_name(decision.category), decision.reason.c_str());
+            return 126;
+        }
+        if (decision.effect == ohagent::PolicyEffect::Ask) {
+            std::fprintf(stderr, "POLICY_PENDING_CONFIRMATION [%s]: %s\n",
+                         ohagent::category_name(decision.category), decision.reason.c_str());
+            return 125;
+        }
+        const char* sh_bin = "/bin/sh";
+        char* exec_argv[] = {
+            const_cast<char*>("sh"),
+            const_cast<char*>("-c"),
+            const_cast<char*>(cmd.c_str()),
+            nullptr
+        };
+        ::execv(sh_bin, exec_argv);
+        std::fprintf(stderr, "ohdev-guard: exec %s failed: %s\n", sh_bin, std::strerror(errno));
+        return 127;
     }
 
     std::vector<std::string> tokens;

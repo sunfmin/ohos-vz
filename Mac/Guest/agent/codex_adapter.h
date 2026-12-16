@@ -57,6 +57,7 @@ struct EngineTurnRequest {
     std::string workspace_host_path;
     std::string repo_subdir;   // relative subdir inside workspace (e.g. "zig-math" or ".")
     std::string policy_file;
+    std::string policy_dir;
     std::string audit_file;
     std::string auth_dir;
     std::string prompt;
@@ -332,7 +333,10 @@ public:
             argv.push_back(ohdev_enter_bin_);
             argv.push_back("--project");
             argv.push_back(req.project);
-            if (!req.policy_file.empty()) {
+            if (!req.policy_dir.empty()) {
+                argv.push_back("--policy-dir");
+                argv.push_back(req.policy_dir);
+            } else if (!req.policy_file.empty()) {
                 argv.push_back("--policy");
                 argv.push_back(req.policy_file);
             }

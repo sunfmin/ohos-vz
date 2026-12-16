@@ -100,7 +100,7 @@ void usage() {
     std::fprintf(stderr,
                  "Usage: ohagentd [--socket PATH] [--app-socket PATH] [--dev-root DIR]\n"
                  "                [--state-dir DIR] [--auth-dir DIR] [--ohdev-enter BIN]\n"
-                 "                [--codex-bin BIN] [--direct-exec]\n");
+                 "                [--ohdev-guard BIN] [--codex-bin BIN] [--direct-exec]\n");
     std::exit(2);
 }
 
@@ -128,6 +128,8 @@ int main(int argc, char** argv) {
             cfg.auth_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--ohdev-enter") == 0 && i + 1 < argc) {
             cfg.ohdev_enter_bin = argv[++i];
+        } else if (std::strcmp(argv[i], "--ohdev-guard") == 0 && i + 1 < argc) {
+            cfg.ohdev_guard_bin = argv[++i];
         } else if (std::strcmp(argv[i], "--codex-bin") == 0 && i + 1 < argc) {
             cfg.codex_bin = argv[++i];
         } else if (std::strcmp(argv[i], "--direct-exec") == 0) {
