@@ -14,12 +14,17 @@ clang++ -std=c++17 -Wall -Wextra -Werror -O2 "$here/rfb_test.cpp" -o "$out/rfb_t
 clang -std=c11 -Wall -Wextra -Werror -Wno-unknown-warning-option -Wno-unterminated-string-initialization -O2 "$here/audio_adapter_test.c" -o "$out/audio_adapter_test"
 "$out/audio_adapter_test"
 
+clang -std=c11 -Wall -Wextra -Werror -O2 "$here/devspace_test.c" -o "$out/devspace_test"
+"$out/devspace_test"
+
 # Check syntax of guest POSIX shell scripts without executing them.
 for script in \
 	"$mac/Guest/build.sh" \
 	"$mac/Guest/check-pointer.sh" \
+	"$mac/Guest/devspace/ohdev" \
 	"$mac/Guest/ghostty/enter" \
 	"$mac/Guest/ghostty/launch" \
+	"$mac/Guest/ghostty/session" \
 	"$mac/Guest/ghostty/start" \
 	"$mac/Guest/ghostty/startghost" \
 	"$mac/Guest/ghostty/talk"; do
@@ -27,7 +32,7 @@ for script in \
 done
 
 # Check syntax of guest Python preparation scripts without writing __pycache__ into the tree.
-python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" <<'PY'
+python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" "$mac/Guest/devspace/prepare.py" <<'PY'
 import os
 import py_compile
 import sys
@@ -36,5 +41,40 @@ out_dir = sys.argv[1]
 for index, path in enumerate(sys.argv[2:]):
     cfile = os.path.join(out_dir, f"guest_script_{index}.pyc")
     py_compile.compile(path, cfile=cfile, doraise=True)
+PY
+
+# Verify devspace helper logic and sample bare repo generation offline.
+python3 -B - "$mac/Guest/devspace" <<'PY'
+import importlib.util
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+devspace_dir = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("devspace_prepare", devspace_dir / "prepare.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+assert mod.apk_package_name("bash-5.3.9-r2.apk") == "bash"
+assert mod.apk_package_name("bash-binsh-5.3.9-r2.apk") == "bash-binsh"
+assert mod.apk_package_name("git-2.56.1-r0.apk") == "git"
+assert mod.apk_package_name("git-init-template-2.56.1-r0.apk") == "git-init-template"
+assert mod.apk_package_name("ca-certificates-bundle-20261020-r0.apk") == "ca-certificates-bundle"
+assert mod.apk_package_name("not-an-apk") is None
+
+with tempfile.TemporaryDirectory() as tmp:
+    bare = Path(tmp) / "zig-math.git"
+    mod.build_sample_bare_repo(bare)
+    assert (bare / "HEAD").is_file()
+    files = subprocess.check_output(
+        ["git", "--git-dir", str(bare), "ls-tree", "-r", "--name-only", "main"],
+        text=True,
+    ).splitlines()
+    assert "build.zig" in files and "src/math.zig" in files
+    inst = Path(tmp) / "install.sh"
+    mod.write_install_script(inst)
+    subprocess.run(["sh", "-n", str(inst)], check=True)
+print("guest devspace packaging checks passed")
 PY
 echo "guest script syntax checks passed"

@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Assign each project a persistent unique non-root UID/GID in `50001..59999` (disjoint from OpenHarmony system UIDs `0..10000` and user-100 app UIDs `20010000+`), enforce `0700` ownership on `/data/dev/projects/<name>/{workspace,home}`, mount only the selected project's directories into `/workspace` and `/home/dev`, close file descriptors `>= 3`, clear all capability sets, set `PR_SET_NO_NEW_PRIVS`, and pass a whitelisted environment.",
+  "source": "docs/adr/0004-non-privileged-dev-workspace.md:10",
+  "why": "guest Linux UID/env policy enforced by Mac/Tests/Guest/devspace_test.c rather than Swift OpenHarmonyKit"
+}

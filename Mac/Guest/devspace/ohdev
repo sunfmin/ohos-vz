@@ -1,0 +1,256 @@
+#!/bin/sh
+# Non-privileged developer Linux workspace manager on OpenHarmony.
+# Runtime lives in /data/dev/runtime; persistent projects live in /data/dev/projects.
+# Uninstalling removes /data/dev/runtime and reverts Ghostty to /root/talk while
+# preserving /data/dev/projects intact.
+set -eu
+
+DEV_ROOT="${OHDEV_ROOT:-/data/dev}"
+RUNTIME="$DEV_ROOT/runtime"
+PROJECTS="$DEV_ROOT/projects"
+GHOSTTY_DIR="${OHDEV_GHOSTTY_DIR:-/data/tools/ghostty}"
+UID_MIN=50001
+UID_MAX=59999
+
+die() {
+  printf 'ohdev: %s\n' "$*" >&2
+  exit 1
+}
+
+valid_name() {
+  case "$1" in
+    ''|*[!a-z0-9._-]*|*..*|-*|.*) return 1 ;;
+  esac
+  [ "${#1}" -le 64 ] || return 1
+  case "$1" in
+    [a-z0-9]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+require_runtime() {
+  [ -x "$RUNTIME/bin/ohdev-enter" ] || die "runtime not installed at $RUNTIME"
+}
+
+next_uid() {
+  used=" "
+  if [ -d "$PROJECTS" ]; then
+    for meta in "$PROJECTS"/*/meta; do
+      [ -f "$meta" ] || continue
+      u=$(sed -n 's/^uid=//p' "$meta" | head -n 1)
+      [ -n "$u" ] && used="${used}${u} "
+    done
+  fi
+  u=$UID_MIN
+  while [ "$u" -le "$UID_MAX" ]; do
+    case "$used" in
+      *" $u "*) u=$((u + 1)) ;;
+      *) printf '%s\n' "$u"; return 0 ;;
+    esac
+  done
+  die "no free UID in $UID_MIN..$UID_MAX"
+}
+
+stop_ghostty() {
+  [ -d "$GHOSTTY_DIR/root" ] || return 0
+  for pidfile in desktop.pid bridge.pid wm.pid x.pid; do
+    f="$GHOSTTY_DIR/root/$pidfile"
+    if [ -s "$f" ]; then
+      pid=$(cat "$f" 2>/dev/null || true)
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null || true
+      fi
+      rm -f "$f"
+    fi
+  done
+  i=0
+  while [ "$i" -lt 25 ]; do
+    pidof ghostty >/dev/null 2>&1 || break
+    sleep 0.1
+    i=$((i + 1))
+  done
+}
+
+restart_ghostty_if_installed() {
+  [ -x "$GHOSTTY_DIR/start" ] || return 0
+  was_running=0
+  if pidof ghostty >/dev/null 2>&1 || [ -s "$GHOSTTY_DIR/root/desktop.pid" ]; then
+    was_running=1
+  fi
+  if [ "$was_running" -eq 1 ]; then
+    stop_ghostty
+    sh "$GHOSTTY_DIR/start"
+  fi
+}
+
+cmd_init() {
+  name="${1:-}"
+  valid_name "$name" || die "invalid project name '$name' (use lowercase [a-z0-9][a-z0-9._-]*)"
+  mkdir -p "$PROJECTS"
+  chmod 0755 "$PROJECTS"
+  pdir="$PROJECTS/$name"
+  if [ -f "$pdir/meta" ]; then
+    uid=$(sed -n 's/^uid=//p' "$pdir/meta" | head -n 1)
+    printf 'project %s already initialized (uid=%s)\n' "$name" "$uid"
+    return 0
+  fi
+  uid=$(next_uid)
+  mkdir -p "$pdir/workspace" "$pdir/home/.cache/zig"
+  chmod 0755 "$pdir"
+  chown 0:0 "$pdir"
+  tmp_meta="$pdir/.meta.tmp.$$"
+  printf 'name=%s\nuid=%s\ngid=%s\n' "$name" "$uid" "$uid" > "$tmp_meta"
+  chmod 0644 "$tmp_meta"
+  chown 0:0 "$tmp_meta"
+  mv -f "$tmp_meta" "$pdir/meta"
+
+  if [ ! -f "$pdir/home/.gitconfig" ]; then
+    printf '[init]\n\tdefaultBranch = main\n[core]\n\tpager = cat\n[safe]\n\tdirectory = /sources/*\n[user]\n\tname = Developer\n\temail = dev@openharmony.local\n' > "$pdir/home/.gitconfig"
+  fi
+  chown -R "$uid:$uid" "$pdir/workspace" "$pdir/home"
+  chmod 0700 "$pdir/workspace" "$pdir/home"
+  chmod 0700 "$pdir/home/.cache" "$pdir/home/.cache/zig"
+  chmod 0600 "$pdir/home/.gitconfig"
+  printf 'initialized project %s (uid=%s, path=%s/workspace)\n' "$name" "$uid" "$pdir"
+}
+
+cmd_list() {
+  active=""
+  if [ -f "$RUNTIME/active-project" ]; then
+    IFS= read -r active < "$RUNTIME/active-project" || true
+  fi
+  if [ ! -d "$PROJECTS" ]; then
+    exit 0
+  fi
+  for meta in "$PROJECTS"/*/meta; do
+    [ -f "$meta" ] || continue
+    name=$(sed -n 's/^name=//p' "$meta" | head -n 1)
+    uid=$(sed -n 's/^uid=//p' "$meta" | head -n 1)
+    mark=" "
+    [ "$name" = "$active" ] && mark="*"
+    printf '%s %-20s uid=%-6s %s/%s/workspace\n' "$mark" "$name" "$uid" "$PROJECTS" "$name"
+  done
+}
+
+cmd_use() {
+  require_runtime
+  name="${1:-}"
+  valid_name "$name" || die "invalid project name '$name'"
+  [ -f "$PROJECTS/$name/meta" ] || die "project '$name' does not exist; run: ohdev init $name"
+  printf '%s\n' "$name" > "$RUNTIME/active-project"
+  chmod 0644 "$RUNTIME/active-project"
+  printf 'active project set to %s\n' "$name"
+}
+
+cmd_enter() {
+  require_runtime
+  if [ $# -ge 1 ]; then
+    exec "$RUNTIME/bin/ohdev-enter" --project "$1" --shell
+  fi
+  exec "$RUNTIME/bin/ohdev-enter" --shell
+}
+
+cmd_exec() {
+  require_runtime
+  [ $# -ge 2 ] || die "usage: ohdev exec <project> -- <command...>"
+  name="$1"
+  shift
+  if [ "${1:-}" = "--" ]; then
+    shift
+  fi
+  [ $# -ge 1 ] || die "missing command for ohdev exec"
+  exec "$RUNTIME/bin/ohdev-enter" --project "$name" -- "$@"
+}
+
+cmd_enable() {
+  require_runtime
+  if [ ! -f "$RUNTIME/active-project" ]; then
+    [ -f "$PROJECTS/default/meta" ] || cmd_init default
+    printf 'default\n' > "$RUNTIME/active-project"
+    chmod 0644 "$RUNTIME/active-project"
+  fi
+  : > "$RUNTIME/enabled"
+  chmod 0644 "$RUNTIME/enabled"
+  restart_ghostty_if_installed
+  printf 'dev workspace terminal entry enabled\n'
+}
+
+cmd_disable() {
+  if [ -f "$RUNTIME/enabled" ]; then
+    rm -f "$RUNTIME/enabled"
+  fi
+  restart_ghostty_if_installed
+  printf 'dev workspace terminal entry disabled (Ghostty uses /root/talk)\n'
+}
+
+cmd_status() {
+  if [ -x "$RUNTIME/bin/ohdev-enter" ]; then
+    printf 'runtime: installed (%s)\n' "$RUNTIME"
+  else
+    printf 'runtime: absent\n'
+    return 0
+  fi
+  if [ -f "$RUNTIME/enabled" ]; then
+    printf 'ghostty-entry: enabled\n'
+  else
+    printf 'ghostty-entry: disabled\n'
+  fi
+  if [ -f "$GHOSTTY_DIR/bin/busybox" ]; then
+    printf 'base-userland: ghostty (%s)\n' "$GHOSTTY_DIR"
+  elif [ -f "$RUNTIME/base/bin/busybox" ]; then
+    printf 'base-userland: standalone (%s/base)\n' "$RUNTIME"
+  else
+    printf 'base-userland: missing\n'
+  fi
+  active="default"
+  if [ -f "$RUNTIME/active-project" ]; then
+    IFS= read -r active < "$RUNTIME/active-project" || active="default"
+  fi
+  printf 'active-project: %s\n' "$active"
+  if [ -f "$PROJECTS/$active/meta" ]; then
+    "$RUNTIME/bin/ohdev-enter" --project "$active" -- sh -c 'id; uname -srm; git --version; printf "zig %s\n" "$(zig version)"'
+  fi
+}
+
+cmd_uninstall() {
+  if [ -f "$RUNTIME/enabled" ]; then
+    rm -f "$RUNTIME/enabled"
+  fi
+  restart_ghostty_if_installed
+  if [ -L /data/tools/ohdev ] || [ -f /data/tools/ohdev ]; then
+    rm -f /data/tools/ohdev
+  fi
+  rm -rf "$RUNTIME"
+  printf 'dev workspace runtime removed; projects preserved at %s\n' "$PROJECTS"
+}
+
+usage() {
+  printf '%s\n' \
+    'Usage: ohdev <command> [args...]' \
+    '  init <project>            Create isolated non-root project workspace' \
+    '  list                      List initialized projects' \
+    '  use <project>             Select active project for Ghostty terminal' \
+    '  enter [project]           Open interactive shell in project workspace' \
+    '  exec <project> -- <cmd>   Run command inside project workspace' \
+    '  enable                    Route Ghostty terminal to dev workspace' \
+    '  disable                   Route Ghostty terminal back to debug /root/talk' \
+    '  status                    Show runtime, active project, and tool versions' \
+    '  uninstall                 Remove dev runtime and keep /data/dev/projects' >&2
+  exit 2
+}
+
+sub="${1:-}"
+[ -n "$sub" ] || usage
+shift
+case "$sub" in
+  init) cmd_init "$@" ;;
+  list) cmd_list "$@" ;;
+  use) cmd_use "$@" ;;
+  enter) cmd_enter "$@" ;;
+  exec) cmd_exec "$@" ;;
+  enable) cmd_enable "$@" ;;
+  disable) cmd_disable "$@" ;;
+  status) cmd_status "$@" ;;
+  uninstall) cmd_uninstall "$@" ;;
+  *) usage ;;
+esac

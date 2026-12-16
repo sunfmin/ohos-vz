@@ -16,5 +16,7 @@ test -S "$files/rfb.sock"
 chown -h "$owner" "$files/rfb.sock"
 xset s off
 openbox >/root/wm.log 2>&1 &
+echo $! >/root/wm.pid
 (cd "$files" && exec /root/bridge) >/root/bridge.log 2>&1 &
+echo $! >/root/bridge.pid
 exec /bin/sh /root/startghost

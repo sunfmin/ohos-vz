@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "**Reuse the existing Ghostty root debug shell**: zero setup cost, but exposes `uid=0`, `/dev/hvc*`, `/oh`, and every project to all build and test commands.",
+  "source": "docs/adr/0004-non-privileged-dev-workspace.md:16",
+  "why": "rejected considered option, not a system promise"
+}

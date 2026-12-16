@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "`python3 Mac/Guest/devspace/prepare.py build`: 7.96s cold, produces 370 MiB sector-padded bundle tar reusing `/data/tools/ghostty` (`git 2.56.1`, `zig 0.16.0`, static `ohdev-enter`, read-only `zig-math.git`); `--standalone-base` builds in 7.42s (389 MiB).",
+  "source": "docs/adr/0004-non-privileged-dev-workspace.md:24",
+  "why": "recorded build measurement, not a runtime invariant"
+}

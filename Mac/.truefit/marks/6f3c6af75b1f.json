@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Mount a private `/dev` containing only `null`, `zero`, `full`, `random`, `urandom`, `tty`, `pts` (`newinstance`), `shm`, and `fd`/`stdin`/`stdout`/`stderr` symlinks; host serial consoles (`hvc*`), `uinput`, `ohvz-*` FIFOs, `/oh`, `/system`, `/vendor`, and `/data` are absent.",
+  "source": "docs/adr/0004-non-privileged-dev-workspace.md:9",
+  "why": "guest Linux /dev allowlist enforced by Mac/Tests/Guest/devspace_test.c rather than Swift OpenHarmonyKit"
+}

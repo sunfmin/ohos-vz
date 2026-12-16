@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "**Require overlayfs**: unavailable on the Oniro 6.6.101 emulator kernel (`/proc/filesystems` has no `overlay`), so read-only `tmpfs` + two-step `MS_BIND`/`MS_REMOUNT|MS_RDONLY` mounts are used instead.",
+  "source": "docs/adr/0004-non-privileged-dev-workspace.md:18",
+  "why": "rejected considered option explaining kernel filesystem constraint"
+}
