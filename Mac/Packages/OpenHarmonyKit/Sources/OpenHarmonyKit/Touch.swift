@@ -15,6 +15,43 @@ public struct Touch: Equatable, Sendable {
     public static let release = "echo U >&3"
 }
 
+// SceneBoard claims a touch that starts on the navigation bar. Hold the
+// initial press there until it resolves to Home, a tap or a horizontal drag.
+public struct TouchDrag: Sendable {
+    public private(set) var active = false
+    private var edge: CGPoint?
+    public init() {}
+
+    public mutating func begin(_ point: CGPoint, in size: CGSize) -> [String] {
+        active = true
+        edge = point.y >= size.height - 16 ? point : nil
+        return edge == nil ? [Touch(point: point, in: size).command] : []
+    }
+
+    public mutating func move(_ point: CGPoint, in size: CGSize) -> [String] {
+        guard active else { return [] }
+        if let edge {
+            guard abs(point.x - edge.x) > max(12, edge.y - point.y) else { return [] }
+            self.edge = nil
+            return [Touch(point: edge, in: size).command, Touch(point: point, in: size).command]
+        }
+        return [Touch(point: point, in: size).command]
+    }
+
+    public mutating func finish(_ point: CGPoint, in size: CGSize) -> [String] {
+        guard let edge else { return cancel() }
+        self = TouchDrag()
+        let rise = edge.y - point.y
+        if rise >= 44 && rise > abs(point.x - edge.x) { return [Desktop.home] }
+        return [Touch(point: edge, in: size).command, Touch.release]
+    }
+
+    public mutating func cancel() -> [String] {
+        defer { self = TouchDrag() }
+        return active && edge == nil ? [Touch.release] : []
+    }
+}
+
 // The Mac draws the pointer immediately. Only hover can be coalesced on the
 // way to the guest. A click must never overtake a queued position.
 public struct HoverBuffer: Sendable {

@@ -52,7 +52,8 @@ final class TouchSurface: NSView {
         }
         if let command = Desktop.key(code: event.keyCode, text: event.characters ?? "") { send(command) }
     }
-    private var pressed = false
+    private var drag = TouchDrag()
+    private var pressed: Bool { drag.active || scrollPoint != nil }
     private var scrollPoint: CGPoint?
     private var scrollEnd: Task<Void, Never>?
 
@@ -112,22 +113,24 @@ final class TouchSurface: NSView {
     }
     func cancelTouch() {
         scrollEnd?.cancel()
+        if scrollPoint != nil { send(Touch.release) }
         scrollPoint = nil
-        if pressed { send(Touch.release) }
-        pressed = false
+        drag.cancel().forEach(send)
     }
     override func mouseDown(with event: NSEvent) {
         cancelTouch()
         window?.makeFirstResponder(self)
-        pressed = true
+        drag.begin(convert(event.locationInWindow, from: nil), in: bounds.size).forEach(send)
         track(event)
-        contact(convert(event.locationInWindow, from: nil))
     }
     override func mouseDragged(with event: NSEvent) {
         track(event)
-        if pressed { contact(convert(event.locationInWindow, from: nil)) }
+        drag.move(convert(event.locationInWindow, from: nil), in: bounds.size).forEach(send)
     }
-    override func mouseUp(with event: NSEvent) { cancelTouch(); track(event) }
+    override func mouseUp(with event: NSEvent) {
+        drag.finish(convert(event.locationInWindow, from: nil), in: bounds.size).forEach(send)
+        track(event)
+    }
     override func rightMouseDown(with event: NSEvent) {
         cancelTouch()
         send(Desktop.back)
@@ -149,7 +152,7 @@ final class TouchSurface: NSView {
         let dy = event.scrollingDeltaY * scale
         guard dx != 0 || dy != 0 else { return }
         var p = scrollPoint ?? convert(event.locationInWindow, from: nil)
-        if scrollPoint == nil { contact(p); pressed = true }
+        if scrollPoint == nil { contact(p); scrollPoint = p }
         p.x += dx
         p.y += dy
         contact(p)

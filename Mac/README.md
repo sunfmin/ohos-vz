@@ -8,7 +8,8 @@ keeps the boot mode. The [Metal build](Metal/README.md) can present the final
 compositor pass at the new resolution. With the standard VZ display, reopen
 the window at its new size for the sharpest text. The host draws the arrow, forwards its position
 to OpenHarmony and maps clicks, drags and scrolling to one touchscreen contact.
-Right click goes back. Use ⌘1 for Home, ⌘2 for Ghostty, ⌘3 for the original
+Right click goes back. Swipe up from the bottom edge or use ⌘1 for Home.
+Use ⌘2 for Ghostty, ⌘3 for the original
 system launcher and ⌘[ for Back. The adaptive home screen is an ArkUI app.
 It keeps all 14 entries from the tested image accessible at 2× density.
 The original SceneBoard launcher retains its portrait layout in landscape.
@@ -139,6 +140,8 @@ working tile remains. Check a malformed file leaves Home unchanged.
 ## Live Ghostty
 
 Open Ghostty from the launcher or with ⌘2. Type directly into the terminal.
+Tap the terminal for the guest keyboard. The terminal resizes above it.
+Use the keyboard's down arrow to dismiss it and tap again to reopen it.
 Use ⌘= to enlarge the type, ⌘− to shrink it and ⌘0 to reset it.
 Drag to select, use ⌘C to copy the X primary selection, ⌘V to paste plain text,
 and Control-C to interrupt a process. Clipboard transfers are user-initiated
@@ -177,3 +180,6 @@ that the shell receives it on Return, select the output and copy it, and
 paste non-ASCII text. Print enough lines to scroll, resize from portrait
 to landscape and verify the PTY changes rows and columns. Check that
 Home restores ordinary desktop input and reopening retains shell state.
+With no host keyboard, tap the prompt, type `pwx`, backspace, type `d` and
+press Return. Repeat in portrait. Check that dragging to select leaves the
+keyboard hidden and that a background command finishes across app switches.

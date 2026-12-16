@@ -182,6 +182,7 @@ final class Machine: NSObject, VZVirtualMachineDelegate, VZGraphicsDisplayObserv
                     self.write("chmod 600 /dev/hvc2 /dev/hvc3 && chown audio_host /dev/hvc2 /dev/hvc3")
                 }
                 self.write("exec 3<>/dev/ohvz-input")
+                self.write(Desktop.connectKeyboard)
                 self.ready = true
                 self.write(Desktop.configureTerminal)
                 self.applyViewport()
