@@ -1,6 +1,0 @@
-{
-  "mark": "not",
-  "sentence": "Bind persistent project policies to a root-computed trusted project identity (`project_identity` in `Mac/Guest/agent/project_policy_store.h`, hashed from project name, UID, canonical workspace/repo paths, and directory inodes) outside `/workspace`, so two same-named repositories never share remembered rules and project files or Agent output cannot escalate privileges.",
-  "source": "docs/adr/0007-project-agent-permissions-and-audit.md:7",
-  "why": "guest C++ trusted project identity and policy store enforced by Mac/Tests/Guest/agent_test.cpp in Mac/Tests/Guest/run.sh rather than Swift OpenHarmonyKit"
-}

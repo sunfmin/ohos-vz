@@ -1,6 +1,0 @@
-{
-  "mark": "not",
-  "sentence": "Mount per-task live policy read-only at `/etc/ohdev` via `ohdev-enter --policy-dir` and keep sandbox wrappers in `/opt/agent/guard-bin` separate from host tools in `/data/dev/runtime/agent/bin`. Revoking a rule atomically rewrites `policy.json` and applies to the very next command.",
-  "source": "docs/adr/0007-project-agent-permissions-and-audit.md:10",
-  "why": "guest Linux C ohdev-enter --policy-dir read-only bind mount and guard-bin separation enforced by Mac/Tests/Guest/run.sh and isolated VM acceptance rather than Swift OpenHarmonyKit"
-}

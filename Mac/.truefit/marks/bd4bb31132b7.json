@@ -1,6 +1,0 @@
-{
-  "mark": "not",
-  "sentence": "Extend `Mac/Guest/agent/agent_policy.h` across `read_only`, `local_edit_exec`, `git_commit`, `external_write`, `sensitive_resource`, and `system_modify`. Support one-time approval, scoped project remember (`project_identity` + live Git branch + remote/target), reject, cancel, expiry timeout (never auto-executed later), and immediate revoke/reset to conservative defaults.",
-  "source": "docs/adr/0007-project-agent-permissions-and-audit.md:8",
-  "why": "guest C++ action categories, scope revalidation, timeout/cancel, and revocation enforced by Mac/Tests/Guest/agent_test.cpp in Mac/Tests/Guest/run.sh rather than Swift OpenHarmonyKit"
-}
