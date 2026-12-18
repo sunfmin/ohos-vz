@@ -31,6 +31,23 @@ import Testing
     #expect(drag.cancel() == [Touch.release])
 }
 
+@Test func horizontalDragFromBottomEdgeReplaysHeldPressThenStreamsMoves() {
+    let size = CGSize(width: 920, height: 690)
+    let edge = CGPoint(x: 400, y: 684)
+    let slight = CGPoint(x: 410, y: 684)
+    let sideways = CGPoint(x: 420, y: 680)
+    let further = CGPoint(x: 460, y: 680)
+    var drag = TouchDrag()
+    #expect(drag.begin(edge, in: size).isEmpty)
+    #expect(drag.move(slight, in: size).isEmpty)
+    #expect(drag.move(sideways, in: size) == [
+        Touch(point: edge, in: size).command,
+        Touch(point: sideways, in: size).command
+    ])
+    #expect(drag.move(further, in: size) == [Touch(point: further, in: size).command])
+    #expect(drag.finish(further, in: size) == [Touch.release])
+}
+
 @Test func touchCoordinatesStayAlignedWhenChangingShape() {
     for size in [CGSize(width: 360, height: 720), CGSize(width: 1200, height: 800)] {
         #expect(Touch(point: CGPoint(x: size.width / 4, y: size.height / 2), in: size).move == "echo M 8192 16384 >&3")
