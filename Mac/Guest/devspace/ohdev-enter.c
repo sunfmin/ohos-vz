@@ -453,7 +453,7 @@ int main(int argc, char **argv) {
             "OHOS_BASE_SDK_HOME=/opt/ohsdk/sdk",
             "HVIGOR_USER_HOME=/home/dev/.hvigor",
             "NODE_PATH=/opt/ohsdk/node_modules:/opt/ohsdk/hvigor/hvigor/node_modules:/opt/ohsdk/hvigor/hvigor-ohos-plugin/node_modules",
-            "LD_LIBRARY_PATH=/opt/ohsdk/usr/lib:/opt/ohsdk/lib:/opt/ohsdk/usr/lib/jvm/java-17-openjdk/lib:/opt/ohsdk/usr/lib/jvm/java-17-openjdk/lib/server",
+            "LD_LIBRARY_PATH=/opt/ohsdk/usr/lib:/opt/ohsdk/usr/lib/llvm21/lib:/opt/ohsdk/lib:/opt/ohsdk/usr/lib/jvm/java-17-openjdk/lib:/opt/ohsdk/usr/lib/jvm/java-17-openjdk/lib/server",
             "ICU_DATA=/opt/ohsdk/usr/share/icu/78.3",
             "NODE_ICU_DATA=/opt/ohsdk/usr/share/icu/78.3",
             "TZ=UTC",
