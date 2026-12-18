@@ -1,0 +1,5 @@
+{
+  "mark": "not",
+  "sentence": "Developers need AI conversation as the default on-device home so unplugging a keyboard shows only AI chat and plugging one in does not interrupt thought, while explicit shortcuts or touch controls tile the task's terminal, real file editor, diff, and live preview.",
+  "source": "docs/adr/0013-on-device-dev-desktop-and-tiling.md:3"
+}

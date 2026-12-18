@@ -8,6 +8,10 @@ export default class EntryAbility extends UIAbility {
     if (theme === 'dark' || theme === 'light') {
       AppStorage.setOrCreate('forcedTheme', theme)
     }
+    const entry = want.parameters?.['entry']
+    if (typeof entry === 'string' && entry.length > 0) {
+      AppStorage.setOrCreate('requestedEntry', entry)
+    }
     const taskId = want.parameters?.['taskId']
     if (typeof taskId === 'string' && taskId.length > 0) {
       AppStorage.setOrCreate('requestedTaskId', taskId)
@@ -20,11 +24,27 @@ export default class EntryAbility extends UIAbility {
     if (mode === 'coordinator' || mode === 'task') {
       AppStorage.setOrCreate('requestedMode', mode)
     }
+    const tile = want.parameters?.['tile']
+    if (tile === 'yes' || tile === 'no') {
+      AppStorage.setOrCreate('requestedTile', tile)
+    }
+    const panes = want.parameters?.['panes']
+    if (typeof panes === 'string') {
+      AppStorage.setOrCreate('requestedPanes', panes)
+    }
     const openAuth = want.parameters?.['openAuth']
     if (openAuth === 'yes') {
       AppStorage.setOrCreate('requestedAuthOpen', 1)
     } else if (openAuth === 'no') {
       AppStorage.setOrCreate('requestedAuthOpen', 0)
+    }
+    const openShortcuts = want.parameters?.['openShortcuts']
+    if (openShortcuts === 'yes' || openShortcuts === 'no') {
+      AppStorage.setOrCreate('requestedShortcuts', openShortcuts)
+    }
+    const openApps = want.parameters?.['openApps']
+    if (openApps === 'yes' || openApps === 'no') {
+      AppStorage.setOrCreate('requestedApps', openApps)
     }
     AppStorage.setOrCreate('wantRevision', Date.now())
   }
@@ -46,7 +66,7 @@ export default class EntryAbility extends UIAbility {
 
   onWindowStageCreate(stage: window.WindowStage): void {
     stage.loadContent('Home').catch((error: BusinessError) => {
-      console.error('Cannot load Agent Home: ' + error.code)
+      console.error('Cannot load Dev Desktop Home: ' + error.code)
     })
   }
 }
