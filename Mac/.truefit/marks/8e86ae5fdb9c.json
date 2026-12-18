@@ -1,6 +1,0 @@
-{
-  "mark": "not",
-  "sentence": "Separate **screen lock** (`screen_locked`), **task pause** (`draining_to_pause`, `paused_power`, `paused_suspend`, `paused_manual`), and **system suspend** (`system_suspended`) in `ohagentd` (`Mac/Guest/agent/power_scheduler.h`, `task_store.h`, `agent_service.h`) for every running task.",
-  "source": "docs/adr/0010-lockscreen-power-aware-task-scheduling.md:7",
-  "why": "Guest-side C++ power/lock-screen scheduler invariant verified by Mac/Tests/Guest/power_scheduler_test.cpp and scripts/verify-lockscreen-power.py (not a Swift OpenHarmonyKit test)"
-}

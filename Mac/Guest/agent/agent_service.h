@@ -8,7 +8,9 @@
 #include "project_policy_store.h"
 #include "redactor.h"
 #include "selection_handoff.h"
+#include "system_capture.h"
 #include "task_store.h"
+#include "voice_asr.h"
 
 #include <atomic>
 #include <chrono>
@@ -40,6 +42,9 @@ struct ServiceConfig {
     std::string ohdev_guard_bin = "/data/dev/runtime/agent/bin/ohdev-guard";
     std::string codex_bin = "/opt/codex/bin/codex";
     std::string sysfs_root = "/sys";
+    std::string whisper_bin = "/data/dev/runtime/speech/bin/whisper-cli";
+    std::string whisper_model = "/data/dev/runtime/speech/models/ggml-base.bin";
+    std::string capture_files_dir = "/data/app/el2/100/base/com.sunfmin.capture/haps/entry/files";
     bool direct_exec = false;  // true only in offline host tests
 };
 
@@ -56,6 +61,7 @@ struct SelectionTurnCtx {
     std::string turn_id;
     std::string snap_dir;
     std::string repo_host_dir;
+    std::string evidence_image_path;
 };
 
 struct TaskWorker {
@@ -158,6 +164,18 @@ public:
         if (op == "rollback_candidate") return op_rollback_candidate(req);
         if (op == "recover_preview") return op_recover_preview(req);
         if (op == "set_handoff_enabled") return op_set_handoff_enabled(req);
+        if (op == "get_system_capture_status") return op_get_system_capture_status(req);
+        if (op == "set_system_entry_enabled") return op_set_system_entry_enabled(req);
+        if (op == "set_voice_enabled") return op_set_voice_enabled(req);
+        if (op == "record_recent_action") return op_record_recent_action(req);
+        if (op == "start_system_capture") return op_start_system_capture(req);
+        if (op == "get_system_capture_session") return op_get_system_capture_session(req);
+        if (op == "prepare_system_capture_crop") return op_prepare_system_capture_crop(req);
+        if (op == "transcribe_voice") return op_transcribe_voice(req);
+        if (op == "cancel_voice") return op_cancel_voice(req);
+        if (op == "cancel_system_capture") return op_cancel_system_capture(req);
+        if (op == "submit_system_capture") return op_submit_system_capture(req);
+        if (op == "return_to_source_app") return op_return_to_source_app(req);
         if (op == "get_coordinator") return op_get_coordinator();
         if (op == "set_coordinator_enabled") return op_set_coordinator_enabled(req);
         if (op == "coordinator_dispatch") return op_coordinator_dispatch(req);
@@ -214,8 +232,14 @@ private:
     CoordinatorState coordinator_;
     PowerRuntimeState power_;
     std::map<std::string, SelectionDraft> drafts_;
+    std::map<std::string, SystemCaptureSession> capture_sessions_;
+    std::map<std::string, Json> capture_layouts_;
+    std::string latest_capture_session_id_;
+    std::map<std::string, std::vector<RecentActionEntry>> recent_actions_;
     std::string active_task_id_;
     int64_t cancelled_selections_ = 0;
+    int64_t cancelled_system_captures_ = 0;
+    std::atomic<bool> voice_cancel_flag_{false};
 
     mutable std::mutex workers_mu_;
     std::map<std::string, std::shared_ptr<TaskWorker>> workers_;
@@ -689,6 +713,13 @@ private:
         if (task.isolated_workspace && task.task_branch.empty()) task.task_branch = live_branch;
         StoredProjectPolicy stored = policy_store_.load_or_default(id);
         PolicyConfig next_pol = stored.build_effective_policy(task.task_id, ws_root, live_branch, primary_repo_dir);
+        if (task.project == "ask-only") {
+            next_pol.rules["local_edit_exec"] = PolicyEffect::Deny;
+            next_pol.rules["git_commit"] = PolicyEffect::Deny;
+            next_pol.rules["external_write"] = PolicyEffect::Deny;
+            next_pol.rules["sensitive_resource"] = PolicyEffect::Deny;
+            next_pol.rules["system_modify"] = PolicyEffect::Deny;
+        }
 
         // Log any newly detected repo policy privilege-escalation attempts once into audit.
         for (const auto& warn : next_pol.repo_overlay.escalation_warnings) {
@@ -1496,6 +1527,7 @@ private:
                 er.policy_dir = store_.policy_dir(tid);
                 er.audit_file = store_.audit_path(tid);
                 er.auth_dir = cfg_.auth_dir;
+                er.evidence_image_path = sel_ctx.evidence_image_path;
                 er.prompt = prompt;
                 er.resume_thread_id = resume_tid;
                 er.model = model;
@@ -3653,6 +3685,954 @@ private:
         r["current"] = cur_json;
         r["scene"] = scene_json;
         if (!tid.empty() && tasks_.count(tid)) r["task"] = tasks_[tid].to_json();
+        return r;
+    }
+
+    // ---- Cross-App System Capture & Voice Entry ----
+
+    bool system_entry_enabled() const {
+        return !is_file(cfg_.state_dir + "/system-entry.disabled");
+    }
+
+    bool voice_enabled() const {
+        return !is_file(cfg_.state_dir + "/voice.disabled");
+    }
+
+    std::string resolve_whisper_model() const {
+        if (!cfg_.whisper_model.empty() && ::access(cfg_.whisper_model.c_str(), R_OK) == 0) {
+            return cfg_.whisper_model;
+        }
+        std::string tiny = cfg_.dev_root + "/runtime/speech/models/ggml-tiny.bin";
+        if (::access(tiny.c_str(), R_OK) == 0) return tiny;
+        std::string base = cfg_.dev_root + "/runtime/speech/models/ggml-base.bin";
+        if (::access(base.c_str(), R_OK) == 0) return base;
+        return cfg_.whisper_model;
+    }
+
+    int run_host_cmd_capture(const std::vector<std::string>& cmd_argv, std::string& out) const {
+        int pipefd[2];
+        if (::pipe(pipefd) != 0) return -1;
+        pid_t pid = ::fork();
+        if (pid < 0) {
+            ::close(pipefd[0]);
+            ::close(pipefd[1]);
+            return -1;
+        }
+        if (pid == 0) {
+            ::dup2(pipefd[1], STDOUT_FILENO);
+            ::dup2(pipefd[1], STDERR_FILENO);
+            ::close(pipefd[0]);
+            ::close(pipefd[1]);
+            std::vector<char*> cargv;
+            for (const auto& s : cmd_argv) cargv.push_back(const_cast<char*>(s.c_str()));
+            cargv.push_back(nullptr);
+            ::execvp(cargv[0], cargv.data());
+            _exit(127);
+        }
+        ::close(pipefd[1]);
+        out.clear();
+        char buf[4096];
+        for (;;) {
+            ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            if (out.size() < 262144) out.append(buf, static_cast<size_t>(n));
+        }
+        ::close(pipefd[0]);
+        int st = 0;
+        while (::waitpid(pid, &st, 0) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    }
+
+    void append_system_capture_audit(const std::string& event,
+                                     const WindowContext& ctx,
+                                     const std::string& status,
+                                     const std::string& detail) const {
+        Json a = Json::object();
+        a["timestamp_ms"] = epoch_ms();
+        a["event"] = event;
+        a["bundle_name"] = ctx.bundle_name;
+        a["ability_name"] = ctx.ability_name;
+        a["window_id"] = ctx.window_id;
+        a["trigger_source"] = ctx.trigger_source;
+        a["status"] = status;
+        a["detail"] = Redactor::redact(detail);
+        std::string path = cfg_.state_dir + "/system_capture_audit.jsonl";
+        int fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            std::string line = a.dump() + "\n";
+            (void)::write(fd, line.data(), line.size());
+            ::close(fd);
+        }
+    }
+
+    WindowContext probe_live_foreground_window(const std::string& trigger_source) const {
+        WindowContext ctx;
+        ctx.trigger_source = trigger_source;
+        if (cfg_.direct_exec) return ctx;
+
+        std::string wms_out;
+        if (run_host_cmd_capture({"hidumper", "-s", "WindowManagerService", "-a", "-a"}, wms_out) == 0) {
+            SystemCaptureEngine::parse_wms_dump(wms_out, ctx);
+        }
+        std::string aa_out;
+        if (run_host_cmd_capture({"aa", "dump", "-a"}, aa_out) == 0) {
+            SystemCaptureEngine::parse_aa_dump(aa_out, ctx);
+        }
+        if (!ctx.window_id.empty()) {
+            std::string wdetail;
+            if (run_host_cmd_capture({"hidumper", "-s", "WindowManagerService", "-a", "-w " + ctx.window_id}, wdetail) == 0) {
+                SystemCaptureEngine::parse_wms_dump(wdetail, ctx);
+            }
+        }
+        // On OpenHarmony, /proc/<pid>/cmdline of the focused window process is the authoritative bundleName.
+        if (ctx.window_pid > 0 && ctx.bundle_name.empty()) {
+            std::ifstream proc_in("/proc/" + std::to_string(ctx.window_pid) + "/cmdline", std::ios::binary);
+            if (proc_in) {
+                std::string cmd;
+                std::getline(proc_in, cmd, '\0');
+                if (cmd.find('.') != std::string::npos &&
+                    cmd != "com.sunfmin.capture" && cmd != "com.ohos.sceneboard") {
+                    ctx.bundle_name = cmd;
+                }
+            }
+        }
+        if (!ctx.bundle_name.empty()) {
+            std::string bm_out;
+            if (run_host_cmd_capture({"bm", "dump", "-n", ctx.bundle_name}, bm_out) == 0) {
+                ctx.app_version = SystemCaptureEngine::parse_bm_version(bm_out);
+            }
+        }
+        if (ctx.app_name.empty()) {
+            if (ctx.bundle_name == "com.sunfmin.preview") ctx.app_name = "Focus Timer (样例预览)";
+            else if (ctx.bundle_name == "com.sunfmin.memo") ctx.app_name = "随手记 (MemoBoard)";
+            else if (ctx.bundle_name == "com.sunfmin.ghostty") ctx.app_name = "Ghostty 终端";
+            else if (ctx.bundle_name == "com.sunfmin.agent") ctx.app_name = "项目代理对话";
+            else if (ctx.bundle_name == "com.ohos.calculator") ctx.app_name = "计算器";
+            else if (ctx.bundle_name == "com.ohos.settings") ctx.app_name = "设置";
+            else ctx.app_name = ctx.bundle_name;
+        }
+        ctx.is_terminal = ctx.is_terminal || SystemCaptureEngine::is_terminal_bundle(ctx.bundle_name);
+        return ctx;
+    }
+
+    ProjectRoutingResult compute_routing(const WindowContext& ctx) const {
+        auto projects = scan_projects();
+        std::vector<ProjectBindingCandidate> all_cands;
+        std::map<std::string, std::vector<std::string>> proj_bundles;
+
+        for (const auto& p : projects) {
+            if (p.name == "ask-only") continue;
+            ProjectBindingCandidate c;
+            c.project = p.name;
+            c.project_identity = p.identity.identity_id;
+            c.repo_path = "/workspace/" + (p.repo_subdir == "." ? p.name : p.repo_subdir);
+            c.branch = p.branch;
+            all_cands.push_back(c);
+
+            std::vector<std::string> bundles;
+            Json scene_j;
+            if (load_app_scene(p.name, scene_j)) {
+                std::string sb = scene_j.get_string("bundle", "com.sunfmin.preview");
+                if (!sb.empty()) bundles.push_back(sb);
+            }
+            std::string repo_dir = repo_host_dir_for(p);
+            std::string app_j5 = SystemCaptureEngine::extract_bundle_from_app_json5(repo_dir + "/AppScope/app.json5");
+            if (!app_j5.empty()) bundles.push_back(app_j5);
+            for (const auto& b : SystemCaptureEngine::extract_bundles_from_ohdev_app(repo_dir + "/.ohdev/app.json")) {
+                bundles.push_back(b);
+            }
+            if (!bundles.empty()) {
+                proj_bundles[p.name] = std::move(bundles);
+            }
+        }
+        std::string active_preview = resolve_preview_project("");
+        return SystemCaptureEngine::route_project(ctx, all_cands, proj_bundles, active_preview);
+    }
+
+    bool ensure_ask_only_project(ProjectInfo& out) const {
+        std::string base = cfg_.dev_root + "/projects/ask-only";
+        std::string ws = base + "/workspace";
+        std::string home = base + "/home";
+        if (!ensure_dir_recursive(base, 0755)) return false;
+        if (!ensure_dir_recursive(ws, 0700) || !ensure_dir_recursive(home, 0700)) return false;
+        ::chmod(ws.c_str(), 0700);
+        ::chmod(home.c_str(), 0700);
+        const int uid = 59990;
+        const int gid = 59990;
+        if (::geteuid() == 0) {
+            (void)::chown(ws.c_str(), static_cast<uid_t>(uid), static_cast<gid_t>(gid));
+            (void)::chown(home.c_str(), static_cast<uid_t>(uid), static_cast<gid_t>(gid));
+        }
+        std::ostringstream meta;
+        meta << "name=ask-only\nuid=" << uid << "\ngid=" << gid << "\n";
+        if (!atomic_write_file(base + "/meta", meta.str(), 0644)) return false;
+        return find_project_info("ask-only", out);
+    }
+
+    std::string resolve_capture_app_path(const std::string& p) const {
+        static const std::string kSandboxPrefix = "/data/storage/el2/base/haps/entry/files";
+        if (!cfg_.capture_files_dir.empty() && p.rfind(kSandboxPrefix, 0) == 0) {
+            return cfg_.capture_files_dir + p.substr(kSandboxPrefix.size());
+        }
+        return p;
+    }
+
+    void cleanup_capture_session_files(SystemCaptureSession& sess, bool delete_crop) const {
+        if (!sess.snapshot_path.empty()) {
+            ::unlink(sess.snapshot_path.c_str());
+            sess.full_snapshot_deleted = true;
+            sess.snapshot_path.clear();
+        }
+        if (delete_crop && !sess.cropped_image_path.empty()) {
+            ::unlink(sess.cropped_image_path.c_str());
+            sess.cropped_image_path.clear();
+        }
+    }
+
+    Json op_get_system_capture_status(const Json&) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string model = resolve_whisper_model();
+        bool speech_ready = !cfg_.whisper_bin.empty() && ::access(cfg_.whisper_bin.c_str(), X_OK) == 0 &&
+                            !model.empty() && ::access(model.c_str(), R_OK) == 0;
+        Json r = Json::object();
+        r["ok"] = true;
+        r["system_entry_enabled"] = system_entry_enabled();
+        r["voice_enabled"] = voice_enabled();
+        r["handoff_enabled"] = handoff_enabled();
+        r["speech_ready"] = speech_ready;
+        r["speech_engine"] = speech_ready ? "whisper.cpp" : "none";
+        r["speech_model"] = model;
+        r["cancelled_system_captures"] = cancelled_system_captures_;
+        r["running"] = any_task_running();
+        r["auth"] = engine_->check_auth(cfg_.auth_dir, cfg_.direct_exec).to_json();
+        if (!latest_capture_session_id_.empty() && capture_sessions_.count(latest_capture_session_id_)) {
+            r["active_session"] = capture_sessions_[latest_capture_session_id_].to_json();
+        }
+        return r;
+    }
+
+    Json op_set_system_entry_enabled(const Json& req) {
+        bool enabled = req.get_bool("enabled", true);
+        bool also_voice = req.get_bool("set_voice", false);
+        bool voice_val = req.get_bool("voice_enabled", enabled);
+        std::string flag = cfg_.state_dir + "/system-entry.disabled";
+        if (enabled) {
+            ::unlink(flag.c_str());
+        } else {
+            ensure_dir_recursive(cfg_.state_dir, 0755);
+            atomic_write_file(flag, "disabled\n", 0644);
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& kv : capture_sessions_) {
+                cleanup_capture_session_files(kv.second, true);
+                if (kv.second.state == "selecting" || kv.second.state == "ready") {
+                    kv.second.state = "cancelled";
+                }
+            }
+        }
+        if (also_voice) {
+            std::string vflag = cfg_.state_dir + "/voice.disabled";
+            if (voice_val) ::unlink(vflag.c_str());
+            else atomic_write_file(vflag, "disabled\n", 0644);
+        }
+        Json r = Json::object();
+        r["ok"] = true;
+        r["system_entry_enabled"] = system_entry_enabled();
+        r["voice_enabled"] = voice_enabled();
+        r["handoff_enabled"] = handoff_enabled();
+        r["message"] = enabled
+                           ? "已启用全局系统圈选与语音入口。"
+                           : "已关闭全局系统圈选入口；应用内圈选与独立文本项目对话仍保持可用。";
+        return r;
+    }
+
+    Json op_set_voice_enabled(const Json& req) {
+        bool enabled = req.get_bool("enabled", true);
+        std::string vflag = cfg_.state_dir + "/voice.disabled";
+        if (enabled) {
+            ::unlink(vflag.c_str());
+        } else {
+            ensure_dir_recursive(cfg_.state_dir, 0755);
+            atomic_write_file(vflag, "disabled\n", 0644);
+            voice_cancel_flag_.store(true);
+        }
+        Json r = Json::object();
+        r["ok"] = true;
+        r["voice_enabled"] = voice_enabled();
+        r["message"] = enabled ? "已启用设备端中文语音转写。" : "已关闭语音录音与转写授权，仍可直接输入文字。";
+        return r;
+    }
+
+    Json op_record_recent_action(const Json& req) {
+        std::string bundle = req.get_string("bundle_name");
+        std::string desc = trim(req.get_string("description"));
+        if (bundle.empty() || desc.empty()) {
+            return error_resp("invalid_action", "缺少应用包名或操作描述");
+        }
+        if (SystemCaptureEngine::is_terminal_bundle(bundle) ||
+            SystemCaptureEngine::is_sensitive_bundle_or_window(bundle, desc)) {
+            Json r = Json::object();
+            r["ok"] = true;
+            r["recorded"] = false;
+            r["reason"] = "终端与敏感窗口操作不记入最近操作缓冲";
+            return r;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        auto& vec = recent_actions_[bundle];
+        RecentActionEntry e;
+        e.id = "act-" + std::to_string(epoch_ms() % 10000000);
+        e.bundle_name = bundle;
+        e.description = Redactor::redact(desc);
+        e.timestamp_ms = epoch_ms();
+        vec.push_back(std::move(e));
+        if (vec.size() > 6) vec.erase(vec.begin());
+        Json r = Json::object();
+        r["ok"] = true;
+        r["recorded"] = true;
+        r["count"] = static_cast<int64_t>(vec.size());
+        return r;
+    }
+
+    Json op_start_system_capture(const Json& req) {
+        std::string trigger = req.get_string("source", "shortcut");
+        WindowContext ctx;
+        if (const Json* wj = req.get("window"); wj && wj->is_object()) {
+            ctx = WindowContext::from_json(*wj);
+            if (ctx.trigger_source.empty()) ctx.trigger_source = trigger;
+        } else {
+            ctx = probe_live_foreground_window(trigger);
+        }
+        if (ctx.display_w > 0 && ctx.display_h > 0 && ctx.orientation.empty()) {
+            ctx.orientation = (ctx.display_w > ctx.display_h) ? "landscape" : "portrait";
+        }
+        ctx.is_terminal = ctx.is_terminal || SystemCaptureEngine::is_terminal_bundle(ctx.bundle_name);
+
+        PrivacyDecision pd = SystemCaptureEngine::evaluate_privacy(ctx, system_entry_enabled());
+        std::string sid = "cap-" + fnv1a_hex(ctx.bundle_name + "|" + std::to_string(epoch_ms())).substr(0, 12);
+
+        SystemCaptureSession sess;
+        sess.session_id = sid;
+        sess.source = ctx;
+        sess.privacy = pd;
+        sess.input_modality = trigger;
+        sess.terminal_history_excluded = ctx.is_terminal;
+        sess.created_at = epoch_ms();
+
+        if (!pd.allowed) {
+            sess.state = "blocked";
+            sess.full_snapshot_deleted = true;
+            append_system_capture_audit("start_capture", ctx, pd.error_code, pd.reason_zh);
+            std::lock_guard<std::mutex> lk(mu_);
+            capture_sessions_[sid] = sess;
+            latest_capture_session_id_ = sid;
+            Json r = Json::object();
+            r["ok"] = false;
+            r["model_invoked"] = false;
+            r["error_code"] = pd.error_code;
+            r["error"] = pd.reason_zh;
+            r["session"] = sess.to_json();
+            return r;
+        }
+
+        // Capture a local-only temporary frame (never uploaded; deleted immediately after crop/cancel).
+        std::string snap_path = req.get_string("snapshot_path");
+        Json layout_tree;
+        if (const Json* lj = req.get("layout_tree"); lj && lj->is_object() && !ctx.is_terminal) {
+            layout_tree = *lj;
+        }
+
+        if (snap_path.empty() && !cfg_.direct_exec) {
+            // Write snapshot into Capture app's private staging subdir if available (readable by Capture UI),
+            // otherwise state_dir/capture-tmp.
+            std::string stage_dir = cfg_.state_dir + "/capture-tmp";
+            struct stat cap_st {};
+            if (!cfg_.capture_files_dir.empty() && ::stat(cfg_.capture_files_dir.c_str(), &cap_st) == 0 &&
+                S_ISDIR(cap_st.st_mode)) {
+                stage_dir = cfg_.capture_files_dir + "/capture-tmp";
+            }
+            ensure_dir_recursive(stage_dir, 0700);
+            if (!cfg_.capture_files_dir.empty() && ::stat(cfg_.capture_files_dir.c_str(), &cap_st) == 0) {
+                (void)::chown(stage_dir.c_str(), cap_st.st_uid, cap_st.st_gid);
+            }
+            std::string tmp_snap = "/data/local/tmp/" + sid + "-full.jpeg";
+            std::string raw_snap = stage_dir + "/" + sid + "-full.jpeg";
+            std::string snap_out;
+            int rc = run_host_cmd_capture({"snapshot_display", "-f", tmp_snap}, snap_out);
+            bool copied = (rc == 0 && is_file(tmp_snap) &&
+                           WorkspaceSnapshot::copy_file_raw(tmp_snap, raw_snap, 0600));
+            ::unlink(tmp_snap.c_str());
+            if (!copied || !is_file(raw_snap)) {
+                sess.state = "blocked";
+                sess.privacy.allowed = false;
+                sess.privacy.error_code = "capture_permission_denied";
+                sess.privacy.reason_zh = "系统截屏服务拒绝或不可用，未捕获画面，不绕过系统限制。";
+                sess.full_snapshot_deleted = true;
+                append_system_capture_audit("start_capture", ctx, "capture_permission_denied", snap_out);
+                std::lock_guard<std::mutex> lk(mu_);
+                capture_sessions_[sid] = sess;
+                latest_capture_session_id_ = sid;
+                Json r = Json::object();
+                r["ok"] = false;
+                r["model_invoked"] = false;
+                r["error_code"] = sess.privacy.error_code;
+                r["error"] = sess.privacy.reason_zh;
+                r["session"] = sess.to_json();
+                return r;
+            }
+            if (!cfg_.capture_files_dir.empty() && ::stat(cfg_.capture_files_dir.c_str(), &cap_st) == 0) {
+                (void)::chown(raw_snap.c_str(), cap_st.st_uid, cap_st.st_gid);
+                (void)::chmod(raw_snap.c_str(), 0600);
+            }
+            snap_path = raw_snap;
+
+            // Dump layout tree ONLY for non-terminal allowed windows (strictly filtered to crop rect later!).
+            if (!ctx.is_terminal) {
+                std::string lpath = stage_dir + "/" + sid + "-layout.json";
+                std::string lout;
+                if (run_host_cmd_capture({"uitest", "dumpLayout", "-p", lpath}, lout) == 0) {
+                    (void)read_json_file(lpath, layout_tree);
+                }
+                ::unlink(lpath.c_str());
+                // Infer display size from root layout bounds if WMS did not report it.
+                if ((ctx.display_w <= 0 || ctx.display_h <= 0) && layout_tree.is_object()) {
+                    if (const Json* attrs = layout_tree.get("attributes")) {
+                        RectI rb;
+                        if (SystemCaptureEngine::parse_bounds_str(attrs->get_string("bounds"), rb)) {
+                            ctx.display_w = rb.w;
+                            ctx.display_h = rb.h;
+                            ctx.orientation = (ctx.display_w > ctx.display_h) ? "landscape" : "portrait";
+                            sess.source = ctx;
+                        }
+                    }
+                }
+            }
+        }
+
+        sess.snapshot_path = snap_path;
+        sess.routing = compute_routing(ctx);
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!ctx.is_terminal && recent_actions_.count(ctx.bundle_name)) {
+                sess.available_recent_actions = recent_actions_[ctx.bundle_name];
+            }
+            if (capture_sessions_.size() > 16) {
+                auto oldest = capture_sessions_.begin();
+                cleanup_capture_session_files(oldest->second, true);
+                capture_layouts_.erase(oldest->first);
+                capture_sessions_.erase(oldest);
+            }
+            capture_sessions_[sid] = sess;
+            if (layout_tree.is_object()) capture_layouts_[sid] = std::move(layout_tree);
+            latest_capture_session_id_ = sid;
+        }
+        append_system_capture_audit("start_capture", ctx, "selecting", "local temporary capture prepared");
+
+        Json r = Json::object();
+        r["ok"] = true;
+        r["model_invoked"] = false;
+        r["session"] = sess.to_json();
+        return r;
+    }
+
+    Json op_get_system_capture_session(const Json& req) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string sid = req.get_string("session_id", latest_capture_session_id_);
+        Json r = Json::object();
+        r["ok"] = true;
+        r["system_entry_enabled"] = system_entry_enabled();
+        r["voice_enabled"] = voice_enabled();
+        std::string model = resolve_whisper_model();
+        r["speech_ready"] = !cfg_.whisper_bin.empty() && ::access(cfg_.whisper_bin.c_str(), X_OK) == 0 &&
+                            !model.empty() && ::access(model.c_str(), R_OK) == 0;
+        r["auth"] = engine_->check_auth(cfg_.auth_dir, cfg_.direct_exec).to_json();
+        std::string stid_chk = (!sid.empty() && capture_sessions_.count(sid))
+                                   ? capture_sessions_[sid].submitted_task_id
+                                   : "";
+        r["running"] = !stid_chk.empty() ? is_task_running(stid_chk) : any_task_running();
+        if (!sid.empty() && capture_sessions_.count(sid)) {
+            r["session"] = capture_sessions_[sid].to_json();
+            const std::string& stid = capture_sessions_[sid].submitted_task_id;
+            if (!stid.empty() && tasks_.count(stid)) {
+                r["task"] = tasks_[stid].to_json();
+            }
+        }
+        return r;
+    }
+
+    Json op_prepare_system_capture_crop(const Json& req) {
+        if (!system_entry_enabled()) {
+            return error_resp("system_entry_disabled", "全局系统圈选入口已停用");
+        }
+        std::string sid = req.get_string("session_id", latest_capture_session_id_);
+        SystemCaptureSession sess;
+        Json layout_tree;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = capture_sessions_.find(sid);
+            if (it == capture_sessions_.end()) {
+                return error_resp("session_not_found", "未找到系统圈选会话，请重新触发圈选");
+            }
+            sess = it->second;
+            if (sess.state == "blocked") {
+                return error_resp(sess.privacy.error_code, sess.privacy.reason_zh);
+            }
+            if (capture_layouts_.count(sid)) layout_tree = capture_layouts_[sid];
+        }
+        if (const Json* lj = req.get("layout_tree"); lj && lj->is_object() && !sess.source.is_terminal) {
+            layout_tree = *lj;
+        }
+
+        int vp_w = static_cast<int>(req.get_int("viewport_w", sess.source.display_w));
+        int vp_h = static_cast<int>(req.get_int("viewport_h", sess.source.display_h));
+        int screen_w = static_cast<int>(req.get_int("screen_w", sess.source.display_w > 0 ? sess.source.display_w : vp_w));
+        int screen_h = static_cast<int>(req.get_int("screen_h", sess.source.display_h > 0 ? sess.source.display_h : vp_h));
+        RectI raw_rect{
+            static_cast<int>(req.get_int("x", 0)),
+            static_cast<int>(req.get_int("y", 0)),
+            static_cast<int>(req.get_int("w", 0)),
+            static_cast<int>(req.get_int("h", 0)),
+        };
+
+        RectI screen_crop;
+        std::string err_code, err_msg;
+        if (!SystemCaptureEngine::map_and_validate_crop(raw_rect, vp_w, vp_h, screen_w, screen_h,
+                                                        screen_crop, err_code, err_msg)) {
+            return error_resp(err_code, err_msg);
+        }
+
+        sess.source.display_w = screen_w;
+        sess.source.display_h = screen_h;
+        sess.source.orientation = (screen_w > screen_h) ? "landscape" : "portrait";
+        sess.viewport_w = vp_w;
+        sess.viewport_h = vp_h;
+        sess.viewport_rect = SelectionHandoff::normalize_rect(raw_rect);
+        sess.screen_crop_rect = screen_crop;
+        sess.input_modality = req.get_string("input_modality", sess.input_modality);
+
+        // Record cropped image path (generated by ArkUI ImageKit or provided by offline test).
+        std::string crop_path = resolve_capture_app_path(req.get_string("cropped_image_path"));
+        int cw = static_cast<int>(req.get_int("crop_width", screen_crop.w));
+        int ch = static_cast<int>(req.get_int("crop_height", screen_crop.h));
+        if (!crop_path.empty() && is_file(crop_path)) {
+            int pw = 0, ph = 0;
+            if (SystemCaptureEngine::read_png_dimensions(crop_path, pw, ph)) {
+                cw = pw;
+                ch = ph;
+            }
+            sess.cropped_image_path = crop_path;
+        }
+        sess.crop_width = cw;
+        sess.crop_height = ch;
+
+        // Immediately delete the temporary full-screen snapshot now that crop is bounded!
+        if (!sess.snapshot_path.empty()) {
+            ::unlink(sess.snapshot_path.c_str());
+            sess.snapshot_path.clear();
+        }
+        sess.full_snapshot_deleted = true;
+
+        // Strictly filter layout nodes to ONLY inside `screen_crop` (and NEVER for terminal windows!).
+        sess.region_nodes.clear();
+        if (!sess.source.is_terminal && layout_tree.is_object()) {
+            SystemCaptureEngine::extract_region_nodes(layout_tree, screen_crop, false, sess.region_nodes);
+        }
+
+        // Refresh project routing & preview control matching (if preview app).
+        sess.routing = compute_routing(sess.source);
+        sess.has_control_match = false;
+        sess.source_snippet.clear();
+        if (sess.source.bundle_name == "com.sunfmin.preview" &&
+            sess.routing.status == "matched" && !sess.routing.recommended_project.empty()) {
+            std::string p = sess.routing.recommended_project;
+            Json scene_j, ctrl_j;
+            if (load_app_scene(p, scene_j)) {
+                sess.base_release = scene_j.get_string("active_release");
+                sess.base_stable = scene_j.get_string("stable_release");
+                if (sess.source.app_version.empty()) sess.source.app_version = sess.base_release;
+            }
+            if (load_app_controls(p, ctrl_j)) {
+                RectI mapped;
+                ControlMatch cm;
+                std::vector<std::string> ov;
+                if (SelectionHandoff::resolve_selection_against_controls(
+                        screen_crop, screen_w, screen_h, ctrl_j, mapped, cm, ov)) {
+                    sess.has_control_match = true;
+                    sess.matched_control = cm;
+                    ProjectInfo pi;
+                    if (find_project_info(p, pi) && !cm.source_file.empty()) {
+                        sess.source_snippet = SelectionHandoff::extract_safe_source_snippet(
+                            repo_host_dir_for(pi), cm.source_file, cm.source_line, 8);
+                    }
+                }
+            }
+        }
+
+        if (sess.routing.status == "matched") {
+            sess.selected_mode = "project";
+            sess.selected_project = sess.routing.recommended_project;
+        } else if (sess.routing.status == "unmapped") {
+            sess.selected_mode = "ask_only";
+            sess.selected_project.clear();
+        } else {
+            // Ambiguous: require explicit disambiguation before sending!
+            sess.selected_mode.clear();
+            sess.selected_project.clear();
+        }
+
+        std::ostringstream sum;
+        sum << (sess.source.orientation == "landscape" ? "横屏" : "竖屏")
+            << " (" << screen_w << "×" << screen_h << ") · 裁剪 "
+            << screen_crop.w << "×" << screen_crop.h << " @(" << screen_crop.x << "," << screen_crop.y << ")";
+        if (sess.has_control_match) {
+            sum << " · 控件 " << sess.matched_control.id << "「" << sess.matched_control.label << "」";
+        } else if (!sess.region_nodes.empty()) {
+            sum << " · 选区内文本 " << sess.region_nodes.size() << " 项";
+        }
+        if (sess.terminal_history_excluded) {
+            sum << " · 已排除终端历史";
+        }
+        sess.evidence_summary_zh = sum.str();
+        sess.state = "ready";
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            capture_sessions_[sid] = sess;
+            capture_layouts_.erase(sid);  // Never retain full-screen layout after region extraction!
+            latest_capture_session_id_ = sid;
+        }
+
+        Json r = Json::object();
+        r["ok"] = true;
+        r["model_invoked"] = false;
+        r["session"] = sess.to_json();
+        return r;
+    }
+
+    Json op_transcribe_voice(const Json& req) {
+        std::string wav_path = resolve_capture_app_path(req.get_string("wav_path"));
+        bool permission_granted = req.get_bool("permission_granted", true);
+        std::string sid = req.get_string("session_id", latest_capture_session_id_);
+
+        auto remove_wav = [&]() {
+            if (!wav_path.empty()) ::unlink(wav_path.c_str());
+        };
+
+        if (!voice_enabled()) {
+            remove_wav();
+            VoiceTranscriptionResult vr;
+            vr.error_code = "voice_disabled";
+            vr.error = "语音录音与转写已关闭，请直接输入中文文字替代。";
+            vr.audio_deleted = !wav_path.empty();
+            return vr.to_json();
+        }
+        if (!permission_granted) {
+            remove_wav();
+            VoiceTranscriptionResult vr;
+            vr.error_code = "permission_denied";
+            vr.error = "录音权限未授予或已被撤销（需同时满足宿主启用麦克风与应用录音权限），可直接输入中文文字。";
+            vr.audio_deleted = !wav_path.empty();
+            return vr.to_json();
+        }
+        if (wav_path.empty()) {
+            VoiceTranscriptionResult vr;
+            vr.error_code = "asr_failed";
+            vr.error = "缺少录音数据，请按住重试或直接输入文字。";
+            return vr.to_json();
+        }
+
+        voice_cancel_flag_.store(false);
+        std::string model = resolve_whisper_model();
+        auto vr = VoiceAsr::transcribe_wav_file(
+            wav_path, cfg_.whisper_bin, model, /*delete_after=*/true, &voice_cancel_flag_, 30000);
+        if (vr.ok && !sid.empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (capture_sessions_.count(sid)) {
+                capture_sessions_[sid].voice_transcript = vr.transcript;
+                if (capture_sessions_[sid].instruction.empty()) {
+                    capture_sessions_[sid].instruction = vr.transcript;
+                }
+            }
+        }
+        Json resp = vr.to_json();
+        resp["model_invoked"] = false;
+        return resp;
+    }
+
+    Json op_cancel_voice(const Json& req) {
+        voice_cancel_flag_.store(true);
+        std::string wav_path = resolve_capture_app_path(req.get_string("wav_path"));
+        bool deleted = false;
+        if (!wav_path.empty()) {
+            deleted = (::unlink(wav_path.c_str()) == 0);
+        }
+        Json r = Json::object();
+        r["ok"] = true;
+        r["cancelled"] = true;
+        r["audio_deleted"] = deleted;
+        r["model_invoked"] = false;
+        return r;
+    }
+
+    Json op_cancel_system_capture(const Json& req) {
+        std::string sid = req.get_string("session_id", latest_capture_session_id_);
+        voice_cancel_flag_.store(true);
+        WindowContext ret_ctx;
+        bool removed = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = capture_sessions_.find(sid);
+            if (it != capture_sessions_.end()) {
+                ret_ctx = it->second.source;
+                cleanup_capture_session_files(it->second, true);
+                it->second.state = "cancelled";
+                removed = true;
+            }
+            capture_layouts_.erase(sid);
+            cancelled_system_captures_ += 1;
+        }
+        Json r = Json::object();
+        r["ok"] = true;
+        r["removed"] = removed;
+        r["model_invoked"] = false;
+        r["cancelled_system_captures"] = cancelled_system_captures_;
+        r["return_context"] = ret_ctx.to_json();
+        return r;
+    }
+
+    Json op_submit_system_capture(const Json& req) {
+        if (!system_entry_enabled()) {
+            return error_resp("system_entry_disabled", "全局系统圈选入口已停用，未外发任何内容。");
+        }
+        std::string sid = req.get_string("session_id", latest_capture_session_id_);
+        std::string instruction = trim(req.get_string("instruction"));
+        std::string target_mode = req.get_string("mode");            // project | ask_only
+        std::string target_project = req.get_string("target_project");
+        std::string turn_key = req.get_string("idempotency_key");
+        std::string model = req.get_string("model");
+        bool include_recent = req.get_bool("include_recent_actions", false);
+
+        if (instruction.empty()) {
+            return error_resp("empty_instruction", "请先说话转写或输入中文问题描述");
+        }
+
+        SystemCaptureSession sess;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = capture_sessions_.find(sid);
+            if (it == capture_sessions_.end()) {
+                return error_resp("session_not_found", "选区会话已取消或不存在，请重新圈选");
+            }
+            sess = it->second;
+        }
+        if (sess.state == "blocked") {
+            return error_resp(sess.privacy.error_code, sess.privacy.reason_zh);
+        }
+        if (sess.state == "submitted" && !turn_key.empty() && !sess.submitted_task_id.empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto tit = tasks_.find(sess.submitted_task_id);
+            if (tit != tasks_.end() && tit->second.has_completed_side_effect(turn_key)) {
+                Json r = Json::object();
+                r["ok"] = true;
+                r["skipped_duplicate"] = true;
+                r["task_id"] = tit->first;
+                r["task"] = tit->second.to_json();
+                r["session"] = sess.to_json();
+                r["return_context"] = sess.source.to_json();
+                return r;
+            }
+        }
+        if (sess.state != "ready" && sess.state != "submitted") {
+            return error_resp("selection_not_ready", "请先完成局部区域裁剪与确认后再发送");
+        }
+
+        // Enforce explicit disambiguation when routing is ambiguous!
+        if (target_mode.empty()) {
+            if (sess.routing.status == "ambiguous") {
+                return error_resp("ambiguous_project",
+                                  "检测到多个候选项目，请先明确选择收件项目或选择「只提问」后再发送。");
+            }
+            target_mode = sess.selected_mode;
+            if (target_project.empty()) target_project = sess.selected_project;
+        }
+        if (target_mode == "project" && target_project.empty()) {
+            return error_resp("ambiguous_project", "请明确指定要交接的本地项目，或改用「只提问」。");
+        }
+        if (target_mode != "project" && target_mode != "ask_only") {
+            return error_resp("invalid_mode", "无效的交接模式: " + target_mode);
+        }
+
+        // Attach recent actions ONLY if explicitly confirmed by the user (and NEVER for terminal windows!).
+        sess.confirmed_recent_actions.clear();
+        if (include_recent && !sess.source.is_terminal) {
+            if (const Json* arr = req.get("confirmed_recent_actions"); arr && arr->is_array()) {
+                for (const auto& item : arr->as_array()) {
+                    std::string s = trim(item.as_string());
+                    if (!s.empty()) sess.confirmed_recent_actions.push_back(Redactor::redact(s));
+                }
+            } else {
+                for (const auto& a : sess.available_recent_actions) {
+                    sess.confirmed_recent_actions.push_back(a.description);
+                }
+            }
+        }
+
+        ProjectInfo proj;
+        if (target_mode == "ask_only") {
+            if (!ensure_ask_only_project(proj)) {
+                return error_resp("ask_only_init_failed", "无法初始化只提问隔离工作区");
+            }
+        } else {
+            if (!find_project_info(target_project, proj)) {
+                return error_resp("project_not_found", "未找到目标项目工作区: " + target_project);
+            }
+        }
+
+        auto auth = engine_->check_auth(cfg_.auth_dir, cfg_.direct_exec);
+        std::string grounded_prompt = SystemCaptureEngine::build_system_capture_prompt(
+            sess, target_mode, target_mode == "ask_only" ? "ask-only" : proj.name, instruction);
+
+        std::string tid;
+        std::string test_cmd;
+        std::string repo_subdir;
+        std::string evidence_img = sess.cropped_image_path;
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            TaskState& task = ensure_task_for_project_locked(proj, auth);
+            tid = task.task_id;
+            if (target_mode == "ask_only") {
+                task.title = "系统圈选只提问 · " + (sess.source.app_name.empty() ? sess.source.bundle_name : sess.source.app_name);
+                // Strictly lock ask-only task to read-only (deny local_edit_exec, git_commit, external_write, system_modify).
+                task.policy.rules["local_edit_exec"] = PolicyEffect::Deny;
+                task.policy.rules["git_commit"] = PolicyEffect::Deny;
+                task.policy.rules["external_write"] = PolicyEffect::Deny;
+                task.policy.rules["sensitive_resource"] = PolicyEffect::Deny;
+                task.policy.rules["system_modify"] = PolicyEffect::Deny;
+                store_.save(task);
+            }
+
+            if (!turn_key.empty() && task.has_completed_side_effect(turn_key)) {
+                Json r = Json::object();
+                r["ok"] = true;
+                r["skipped_duplicate"] = true;
+                r["task_id"] = tid;
+                r["task"] = task.to_json();
+                r["session"] = sess.to_json();
+                r["return_context"] = sess.source.to_json();
+                return r;
+            }
+
+            if (!auth.configured) {
+                task.status = "auth_required";
+                task.last_error = auth.summary;
+                task.add_message("error", "需要配置 Codex 授权", auth.summary,
+                                 "Not logged in. Run `codex login` or configure API key.", 1);
+                store_.save(task);
+                Json r = Json::object();
+                r["ok"] = false;
+                r["error_code"] = "auth_required";
+                r["error"] = auth.summary;
+                r["task_id"] = tid;
+                r["task"] = task.to_json();
+                r["auth"] = auth.to_json();
+                r["return_context"] = sess.source.to_json();
+                return r;
+            }
+
+            sess.instruction = instruction;
+            sess.selected_mode = target_mode;
+            sess.selected_project = (target_mode == "ask_only") ? "" : proj.name;
+            sess.submitted_task_id = tid;
+            sess.state = "submitted";
+            capture_sessions_[sid] = sess;
+
+            task.last_prompt = instruction;
+            task.status = "running";
+            task.last_error.clear();
+            task.evidence.engine_version = auth.version;
+            task.add_message("user",
+                             (target_mode == "ask_only" ? "系统圈选只提问 · " : "系统圈选交接 · ") +
+                                 (sess.source.app_name.empty() ? sess.source.bundle_name : sess.source.app_name),
+                             instruction + "\n[" + sess.evidence_summary_zh + "]");
+            test_cmd = (target_mode == "ask_only") ? "" : task.evidence.test_command;
+            repo_subdir = task.repo_name;
+            active_task_id_ = tid;
+            store_.save(task);
+        }
+
+        append_system_capture_audit("submit_capture", sess.source, "submitted",
+                                    "mode=" + target_mode + " target=" + (target_mode == "ask_only" ? "ask-only" : proj.name));
+
+        auto worker = get_or_create_worker(tid);
+        wait_idle(tid);
+        worker->cancel_flag.store(false);
+        worker->running.store(true);
+
+        std::string step_key = turn_key.empty()
+                                   ? ("syscap:" + tid + ":" + fnv1a_hex(sid + "|" + instruction))
+                                   : turn_key;
+
+        SelectionTurnCtx sel_ctx;
+        sel_ctx.enabled = false;  // Do not auto-run ohapp try unless explicitly preview circle-to-fix.
+        sel_ctx.evidence_image_path = evidence_img;
+
+        {
+            std::lock_guard<std::mutex> wlk(worker->mu);
+            worker->thread = std::thread([this, worker, tid, proj, repo_subdir, test_cmd, grounded_prompt,
+                                          step_key, model, sel_ctx]() {
+                execute_turn_bg(worker, tid, proj, repo_subdir, test_cmd, grounded_prompt,
+                                /*resume_tid=*/"", step_key, model, sel_ctx);
+            });
+        }
+
+        std::lock_guard<std::mutex> lk(mu_);
+        Json r = Json::object();
+        r["ok"] = true;
+        r["running"] = true;
+        r["step_key"] = step_key;
+        r["task_id"] = tid;
+        r["task"] = tasks_[tid].to_json();
+        r["session"] = capture_sessions_[sid].to_json();
+        r["return_context"] = sess.source.to_json();
+        r["auth"] = auth.to_json();
+        return r;
+    }
+
+    Json op_return_to_source_app(const Json& req) {
+        std::string sid = req.get_string("session_id", latest_capture_session_id_);
+        std::string bundle = req.get_string("bundle_name");
+        std::string ability = req.get_string("ability_name");
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = capture_sessions_.find(sid);
+            if (it != capture_sessions_.end()) {
+                if (bundle.empty()) bundle = it->second.source.bundle_name;
+                if (ability.empty()) ability = it->second.source.ability_name;
+            }
+        }
+        if (ability.empty()) ability = "EntryAbility";
+        if (bundle.empty() || bundle == "com.sunfmin.capture") {
+            bundle = "com.sunfmin.desktop";
+            ability = "EntryAbility";
+        }
+        bool launched = true;
+        std::string out;
+        if (!cfg_.direct_exec) {
+            int rc = run_host_cmd_capture({"aa", "start", "-b", bundle, "-a", ability, "-u", "100"}, out);
+            launched = (rc == 0);
+        }
+        Json r = Json::object();
+        r["ok"] = launched;
+        r["bundle_name"] = bundle;
+        r["ability_name"] = ability;
+        if (!launched) {
+            r["error_code"] = "return_failed";
+            r["error"] = "返回原应用失败: " + Redactor::redact(out);
+        }
         return r;
     }
 

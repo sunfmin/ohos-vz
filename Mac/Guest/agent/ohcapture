@@ -1,0 +1,79 @@
+#!/bin/sh
+# OpenHarmony system-level cross-app capture & voice entry trigger.
+# Probes the foreground window + privacy flags BEFORE launching com.sunfmin.capture
+# so protected windows are blocked without taking screenshots and allowed apps get
+# an exact 1:1 local frozen frame for touch/pen/shortcut region cropping.
+set -eu
+
+OHAGENT="${OHAGENT_BIN:-/data/tools/ohagent}"
+SOURCE="shortcut"
+THEME=""
+BUNDLE_OVERRIDE=""
+ABILITY_OVERRIDE=""
+
+usage() {
+  printf 'Usage: ohcapture trigger [--source touch|pen|shortcut|launcher] [--theme light|dark] [--bundle NAME] [--ability NAME]\n' >&2
+  printf '       ohcapture status\n' >&2
+  exit 2
+}
+
+cmd="${1:-trigger}"
+if [ $# -gt 0 ]; then
+  shift
+fi
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --source)
+      [ $# -ge 2 ] || usage
+      SOURCE="$2"
+      shift 2
+      ;;
+    --theme)
+      [ $# -ge 2 ] || usage
+      THEME="$2"
+      shift 2
+      ;;
+    --bundle)
+      [ $# -ge 2 ] || usage
+      BUNDLE_OVERRIDE="$2"
+      shift 2
+      ;;
+    --ability)
+      [ $# -ge 2 ] || usage
+      ABILITY_OVERRIDE="$2"
+      shift 2
+      ;;
+    *)
+      usage
+      ;;
+  esac
+done
+
+case "$cmd" in
+  status)
+    exec "$OHAGENT" '{"op":"get_system_capture_status"}'
+    ;;
+  trigger)
+    if [ -n "$BUNDLE_OVERRIDE" ]; then
+      ab="${ABILITY_OVERRIDE:-EntryAbility}"
+      req=$(printf '{"op":"start_system_capture","source":"%s","window":{"bundle_name":"%s","ability_name":"%s","trigger_source":"%s"}}' \
+        "$SOURCE" "$BUNDLE_OVERRIDE" "$ab" "$SOURCE")
+    else
+      req=$(printf '{"op":"start_system_capture","source":"%s"}' "$SOURCE")
+    fi
+    resp=$("$OHAGENT" "$req" || true)
+    sid=$(printf '%s' "$resp" | sed -n 's/.*"session_id":"\([^"]*\)".*/\1/p')
+    if command -v aa >/dev/null 2>&1; then
+      if [ -n "$THEME" ]; then
+        aa start -b com.sunfmin.capture -a EntryAbility -u 100 --ps sessionId "$sid" --ps source "$SOURCE" --ps theme "$THEME" >/dev/null 2>&1 || true
+      else
+        aa start -b com.sunfmin.capture -a EntryAbility -u 100 --ps sessionId "$sid" --ps source "$SOURCE" >/dev/null 2>&1 || true
+      fi
+    fi
+    printf '%s\n' "$resp"
+    ;;
+  *)
+    usage
+    ;;
+esac

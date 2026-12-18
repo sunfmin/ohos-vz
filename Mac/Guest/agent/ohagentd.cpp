@@ -101,6 +101,7 @@ void serve_client(int fd, ohagent::AgentService& svc) {
 void usage() {
     std::fprintf(stderr,
                  "Usage: ohagentd [--socket PATH] [--app-socket PATH] [--preview-socket PATH]\n"
+                 "                [--capture-socket PATH] [--whisper-bin BIN] [--whisper-model PATH]\n"
                  "                [--dev-root DIR] [--state-dir DIR] [--auth-dir DIR]\n"
                  "                [--ohdev-enter BIN] [--ohdev-guard BIN] [--ohapp-bin BIN]\n"
                  "                [--codex-bin BIN] [--sysfs-root DIR] [--direct-exec]\n");
@@ -118,6 +119,7 @@ int main(int argc, char** argv) {
     std::string control_sock = "/data/dev/agent/control.sock";
     std::string app_sock = "/data/app/el2/100/base/com.sunfmin.agent/haps/entry/files/agent.sock";
     std::string preview_sock = "/data/app/el2/100/base/com.sunfmin.preview/haps/entry/files/agent.sock";
+    std::string capture_sock = "/data/app/el2/100/base/com.sunfmin.capture/haps/entry/files/agent.sock";
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
@@ -126,6 +128,12 @@ int main(int argc, char** argv) {
             app_sock = argv[++i];
         } else if (std::strcmp(argv[i], "--preview-socket") == 0 && i + 1 < argc) {
             preview_sock = argv[++i];
+        } else if (std::strcmp(argv[i], "--capture-socket") == 0 && i + 1 < argc) {
+            capture_sock = argv[++i];
+        } else if (std::strcmp(argv[i], "--whisper-bin") == 0 && i + 1 < argc) {
+            cfg.whisper_bin = argv[++i];
+        } else if (std::strcmp(argv[i], "--whisper-model") == 0 && i + 1 < argc) {
+            cfg.whisper_model = argv[++i];
         } else if (std::strcmp(argv[i], "--dev-root") == 0 && i + 1 < argc) {
             cfg.dev_root = argv[++i];
         } else if (std::strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {
@@ -156,8 +164,14 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!capture_sock.empty()) {
+        size_t sl = capture_sock.rfind('/');
+        if (sl != std::string::npos) cfg.capture_files_dir = capture_sock.substr(0, sl);
+    }
+
     int app_fd = -1;
     int preview_fd = -1;
+    int capture_fd = -1;
     auto try_bind_client_sock = [](const std::string& path, int& fd_ref) {
         if (fd_ref >= 0 || path.empty()) return;
         size_t slash = path.rfind('/');
@@ -169,16 +183,19 @@ int main(int argc, char** argv) {
     };
     try_bind_client_sock(app_sock, app_fd);
     try_bind_client_sock(preview_sock, preview_fd);
+    try_bind_client_sock(capture_sock, capture_fd);
 
     ohagent::AgentService service(cfg);
 
     while (!g_stop.load()) {
         if (app_fd < 0) try_bind_client_sock(app_sock, app_fd);
         if (preview_fd < 0) try_bind_client_sock(preview_sock, preview_fd);
+        if (capture_fd < 0) try_bind_client_sock(capture_sock, capture_fd);
         std::vector<pollfd> pfds;
         pfds.push_back({ctrl_fd, POLLIN, 0});
         if (app_fd >= 0) pfds.push_back({app_fd, POLLIN, 0});
         if (preview_fd >= 0) pfds.push_back({preview_fd, POLLIN, 0});
+        if (capture_fd >= 0) pfds.push_back({capture_fd, POLLIN, 0});
         int rc = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 500);
         if (rc < 0) {
             if (errno == EINTR) continue;
@@ -206,8 +223,10 @@ int main(int argc, char** argv) {
     if (ctrl_fd >= 0) ::close(ctrl_fd);
     if (app_fd >= 0) ::close(app_fd);
     if (preview_fd >= 0) ::close(preview_fd);
+    if (capture_fd >= 0) ::close(capture_fd);
     ::unlink(control_sock.c_str());
     if (!app_sock.empty()) ::unlink(app_sock.c_str());
     if (!preview_sock.empty()) ::unlink(preview_sock.c_str());
+    if (!capture_sock.empty()) ::unlink(capture_sock.c_str());
     return 0;
 }

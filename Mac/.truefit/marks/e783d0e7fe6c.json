@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Route via /app/scene.json, AppScope/app.json5, and .ohdev/app.json; block blind sends on ambiguity until the user picks a project or isolated read-only `ask-only` mode (UID `59990`, `0700`).",
+  "source": "docs/adr/0010-system-capture-voice-handoff.md:11",
+  "why": "Guest-side system capture / voice behavior tested in Mac/Tests/Guest/system_capture_test.cpp and scripts/verify-system-capture-voice.py"
+}

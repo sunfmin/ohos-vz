@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Real VM sysfs: `ac(Mains, online=1)`, `usb(USB, online=1)`, `battery(Charging, 100%)`, `thermal_zone0(2.6C)`, `/sys/power/state: freeze mem disk`, `background_execution_guaranteed=false`.",
+  "source": "docs/adr/0011-lockscreen-power-aware-task-scheduling.md:24",
+  "why": "Measured real VM sysfs probe reading, not a Swift OpenHarmonyKit promise"
+}
