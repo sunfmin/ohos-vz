@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "**External browser-only preview**: lacks DOM circle-to-fix and inline Keep/Rerun/Rollback.",
+  "source": "docs/adr/0014-fullstack-web-workspace-and-device-browser.md:17",
+  "why": "rejected considered option in ADR"
+}

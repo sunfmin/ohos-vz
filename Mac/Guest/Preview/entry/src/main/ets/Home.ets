@@ -1,6 +1,7 @@
 import preview from 'libpreview.so'
 import { common } from '@kit.AbilityKit'
 import { KeyboardAvoidMode } from '@kit.ArkUI'
+import { webview } from '@kit.ArkWeb'
 
 interface RectDto {
   x: number
@@ -20,29 +21,75 @@ interface ControlMatchDto {
 
 interface SelectionDraftDto {
   draft_id: string
+  kind?: string
   project: string
   repo_path: string
-  base_release: string
-  base_stable: string
-  base_role: string
-  base_git_head: string
-  base_git_dirty: boolean
+  url?: string
+  page_title?: string
+  base_release?: string
+  base_stable?: string
+  base_role?: string
+  base_git_head?: string
+  base_git_dirty?: boolean
   viewport_w: number
   viewport_h: number
-  controls_vw: number
-  controls_vh: number
+  controls_vw?: number
+  controls_vh?: number
   orientation: string
-  viewport_rect: RectDto
-  control_rect: RectDto
+  viewport_rect?: RectDto
+  control_rect?: RectDto
   has_match: boolean
   matched_control?: ControlMatchDto
   source_snippet: string
-  timer_status: string
-  clock: string
-  theme: string
-  primary_align: string
+  timer_status?: string
+  clock?: string
+  theme?: string
+  primary_align?: string
   target_task_id: string
   evidence_summary_zh: string
+}
+
+interface WebServiceStateDto {
+  project: string
+  status: string
+  url: string
+  bind_host: string
+  exposed_externally: boolean
+  preferred_port: number
+  assigned_port: number
+  port_conflict_resolved: boolean
+  conflict_owner?: string
+  last_error?: string
+}
+
+interface WebProfileDto {
+  stack_summary?: string
+  missing_deps?: string[]
+  ready?: boolean
+}
+
+interface WebServiceResp {
+  ok: boolean
+  error?: string
+  project?: string
+  running_turn?: boolean
+  handoff_enabled?: boolean
+  service?: WebServiceStateDto
+  profile?: WebProfileDto
+  logs_tail?: string
+  task?: TaskDto
+  auth?: AuthDto
+}
+
+interface DomProbeDto {
+  tag: string
+  id: string
+  className: string
+  text: string
+  placeholder: string
+  selector: string
+  pageTitle: string
+  url: string
 }
 
 interface SceneDto {
@@ -149,10 +196,20 @@ interface ActionResp {
 
 interface AgentReq {
   op: string
+  project?: string
   draft_id?: string
   instruction?: string
   task_id?: string
   expected_candidate?: string
+  tail?: number
+  url?: string
+  page_title?: string
+  element_tag?: string
+  element_id?: string
+  element_class?: string
+  element_text?: string
+  element_placeholder?: string
+  element_selector?: string
   x?: number
   y?: number
   w?: number
@@ -225,6 +282,9 @@ const DARK_PAL: PreviewPalette = {
 @Component
 struct Home {
   private surface: XComponentController = new XComponentController()
+  private webController: webview.WebviewController = new webview.WebviewController()
+  private webReady: boolean = false
+  private loadedWebUrl: string = ''
   private loaded: boolean = false
   private visible: boolean = false
   private rfbTimer: number = -1
@@ -245,7 +305,18 @@ struct Home {
   @StorageLink('previewSystemDark') private systemDark: boolean = false
   @StorageLink('previewForcedTheme') private forcedTheme: string = ''
   @StorageLink('previewRequestedMode') private requestedMode: string = ''
+  @StorageLink('previewKind') private previewKind: string = 'rfb'
+  @StorageLink('previewWebProject') private webProject: string = ''
+  @StorageLink('previewWebUrl') private webUrl: string = ''
+  @StorageLink('previewTaskId') private requestedTaskId: string = ''
   @StorageLink('previewWantRevision') @Watch('onWantRevision') private wantRevision: number = 0
+
+  @State private webService: WebServiceStateDto | null = null
+  @State private webProfile: WebProfileDto | null = null
+  @State private webLogsTail: string = ''
+  @State private webLoadError: string = ''
+  @State private showWebLogs: boolean = false
+  @State private webCandidateReady: boolean = false
 
   @State private connected: boolean = false
   @State private handoffEnabled: boolean = true
@@ -297,7 +368,21 @@ struct Home {
     return preview.request(sock, JSON.stringify(payloadObj))
   }
 
+  private isWebMode(): boolean {
+    return this.previewKind === 'web'
+  }
+
   private onWantRevision(): void {
+    if (this.isWebMode()) {
+      this.mode = 'normal'
+      this.hasBox = false
+      this.draft = null
+      this.pollWebStatus()
+      if (this.webUrl.length > 0 && this.webReady && this.loadedWebUrl !== this.webUrl) {
+        this.reloadWebUrl(this.webUrl)
+      }
+      return
+    }
     if (this.requestedMode === 'selecting' && this.handoffEnabled) {
       this.enterSelecting()
     } else if (this.requestedMode === 'normal') {
@@ -307,8 +392,143 @@ struct Home {
     this.pollStatus()
   }
 
+  private reloadWebUrl(url: string): void {
+    if (!url || !this.webReady) return
+    try {
+      this.webLoadError = ''
+      this.loadedWebUrl = url
+      this.webController.loadUrl(url)
+    } catch {
+      this.webLoadError = '加载本地页面失败'
+    }
+  }
+
+  private refreshWebPage(): void {
+    if (!this.webReady) return
+    const base = this.webService?.url || this.webUrl
+    if (!base) return
+    try {
+      this.webLoadError = ''
+      this.loadedWebUrl = base
+      try {
+        this.webController.removeCache(true)
+      } catch {
+        // ignore if cache clear unsupported
+      }
+      const sep = base.indexOf('?') >= 0 ? '&' : '?'
+      this.webController.loadUrl(`${base}${sep}_r=${Date.now()}`)
+    } catch {
+      this.reloadWebUrl(base)
+    }
+  }
+
+  private pollWebStatus(): void {
+    try {
+      const raw = this.callAgent({
+        op: 'get_web_service',
+        project: this.webProject,
+        tail: 80,
+      })
+      const resp = JSON.parse(raw) as WebServiceResp
+      if (!resp.ok) {
+        this.daemonOnline = false
+        this.webLoadError = resp.error ?? '无法连接设备服务控制器'
+        return
+      }
+      this.daemonOnline = true
+      this.handoffEnabled = resp.handoff_enabled !== false
+      if (resp.project && resp.project.length > 0) this.webProject = resp.project
+      this.webService = resp.service ?? null
+      this.webProfile = resp.profile ?? null
+      this.webLogsTail = resp.logs_tail ?? ''
+      this.task = resp.task ?? null
+      this.auth = resp.auth ?? null
+      this.running = resp.running_turn === true
+
+      const liveUrl = resp.service?.url ?? ''
+      if (liveUrl.length > 0 && liveUrl !== this.webUrl) {
+        this.webUrl = liveUrl
+      }
+      if (resp.service?.status === 'running' && this.webUrl.length > 0 && this.webReady && this.loadedWebUrl !== this.webUrl) {
+        this.reloadWebUrl(this.webUrl)
+      }
+
+      const hh = this.task?.active_handoff
+      this.webCandidateReady = (hh?.trial_status === 'candidate_ready')
+      if (hh && hh.turn_id) {
+        const changed = hh.turn_id !== this.lastSeenHandoffTurn || hh.trial_status !== this.lastSeenHandoffStatus
+        if (changed) {
+          this.lastSeenHandoffTurn = hh.turn_id
+          this.lastSeenHandoffStatus = hh.trial_status
+          if (hh.trial_status === 'candidate_ready') {
+            this.mode = 'normal'
+            this.hasBox = false
+            this.errorTitle = ''
+            this.errorDetail = ''
+            this.noticeBanner = '修改已通过单测并重跑本地服务，正在刷新页面，请验收后点击「保留」或「撤回」'
+            this.refreshWebPage()
+          } else if (hh.trial_status === 'failed' || hh.trial_status === 'disconnected') {
+            this.mode = 'normal'
+            this.hasBox = false
+            this.errorTitle = '修改或单测失败（原服务配置未丢）'
+            this.errorDetail = hh.error_message || this.task?.last_error || '请查看测试输出或服务日志'
+          } else if (hh.trial_status === 'rolled_back') {
+            this.mode = 'normal'
+            this.hasBox = false
+            this.webCandidateReady = false
+            this.refreshWebPage()
+          }
+        }
+      }
+      if (!this.running && this.mode === 'working') {
+        this.mode = 'normal'
+        this.hasBox = false
+      }
+    } catch {
+      this.daemonOnline = false
+    }
+  }
+
+  private controlWebServiceFromPreview(op: string): void {
+    try {
+      const raw = this.callAgent({
+        op: op,
+        project: this.webProject,
+      })
+      const resp = JSON.parse(raw) as WebServiceResp
+      if (resp.service) this.webService = resp.service
+      if (resp.logs_tail !== undefined) this.webLogsTail = resp.logs_tail
+      if (!resp.ok) {
+        this.errorTitle = '本地服务操作失败'
+        this.errorDetail = resp.error ?? '请查看服务日志'
+      } else {
+        this.errorTitle = ''
+        this.errorDetail = ''
+        this.webLoadError = ''
+        if (resp.service?.url) {
+          this.webUrl = resp.service.url
+          this.reloadWebUrl(this.webUrl)
+        }
+        this.noticeBanner = op === 'stop_web_service' ? '已停止本地服务' : `本地服务已就绪：${this.webUrl}`
+      }
+    } catch {
+      this.errorTitle = '服务控制异常'
+      this.errorDetail = '无法连接设备侧代理服务'
+    }
+  }
+
   private start(): void {
-    if (!this.visible || !this.loaded || this.rfbTimer >= 0) return
+    if (!this.visible) return
+    if (this.isWebMode()) {
+      this.pollWebStatus()
+      if (this.pollTimer < 0) {
+        this.pollTimer = setInterval(() => {
+          this.pollWebStatus()
+        }, 800)
+      }
+      return
+    }
+    if (!this.loaded || this.rfbTimer >= 0) return
     const files = this.ensureFilesDir()
     preview.open(this.surface.getXComponentSurfaceId(), files)
     preview.size(this.columnsPx, this.rowsPx)
@@ -431,6 +651,10 @@ struct Home {
   }
 
   private prepareSelectionFromBox(): void {
+    if (this.isWebMode()) {
+      this.prepareWebSelectionFromBox()
+      return
+    }
     const ui = this.getUIContext()
     const xPx = Math.max(0, Math.round(ui.vp2px(this.selBoxX)))
     const yPx = Math.max(0, Math.round(ui.vp2px(this.selBoxY)))
@@ -469,6 +693,120 @@ struct Home {
     }
   }
 
+  private finalizeWebDraft(dom: DomProbeDto, xVp: number, yVp: number, wVp: number, hVp: number): void {
+    try {
+      const raw = this.callAgent({
+        op: 'prepare_web_selection',
+        project: this.webProject,
+        url: dom.url || this.webUrl,
+        page_title: dom.pageTitle || '',
+        element_tag: dom.tag || 'div',
+        element_id: dom.id || '',
+        element_class: dom.className || '',
+        element_text: dom.text || '',
+        element_placeholder: dom.placeholder || '',
+        element_selector: dom.selector || '',
+        x: Math.round(xVp),
+        y: Math.round(yVp),
+        w: Math.round(wVp),
+        h: Math.round(hVp),
+        viewport_w: Math.max(1, Math.round(this.surfaceWidthVp)),
+        viewport_h: Math.max(1, Math.round(this.surfaceHeightVp)),
+      })
+      const resp = JSON.parse(raw) as PrepareSelectionResp
+      if (!resp.ok || !resp.draft) {
+        this.mode = 'normal'
+        this.hasBox = false
+        this.errorTitle = '无法生成网页选区预览'
+        this.errorDetail = resp.error ?? '请确认本地 Web 服务正在运行'
+        return
+      }
+      this.draft = resp.draft
+      this.mode = 'preview'
+      this.errorTitle = ''
+      this.errorDetail = ''
+    } catch {
+      this.mode = 'normal'
+      this.hasBox = false
+      this.errorTitle = '网页选区解析失败'
+      this.errorDetail = '设备侧代理服务暂时不可用'
+    }
+  }
+
+  private prepareWebSelectionFromBox(): void {
+    const x = this.selBoxX
+    const y = this.selBoxY
+    const w = this.selBoxW
+    const h = this.selBoxH
+    const cx = x + w * 0.5
+    const cy = y + h * 0.5
+    const vw = Math.max(1, this.surfaceWidthVp)
+    const vh = Math.max(1, this.surfaceHeightVp)
+
+    const fallbackDom: DomProbeDto = {
+      tag: 'region',
+      id: '',
+      className: '',
+      text: '',
+      placeholder: '',
+      selector: '',
+      pageTitle: '',
+      url: this.webUrl,
+    }
+    if (!this.webReady) {
+      this.finalizeWebDraft(fallbackDom, x, y, w, h)
+      return
+    }
+    const js = `(function(){
+      var sx = (window.innerWidth || ${vw}) / ${vw};
+      var sy = (window.innerHeight || ${vh}) / ${vh};
+      var px = ${cx} * sx;
+      var py = ${cy} * sy;
+      var els = document.elementsFromPoint ? document.elementsFromPoint(px, py) : [document.elementFromPoint(px, py)];
+      var el = null;
+      for (var i = 0; i < els.length; i++) {
+        var c = els[i];
+        if (!c || c === document.documentElement || c === document.body) continue;
+        var t = (c.innerText || c.value || c.getAttribute('placeholder') || '').trim();
+        if (t.length > 0 || c.tagName === 'BUTTON' || c.tagName === 'INPUT' || c.tagName === 'H1' || c.tagName === 'H2' || c.tagName === 'H3') {
+          el = c; break;
+        }
+      }
+      if (!el && els.length > 0) el = els[0];
+      var txt = el ? ((el.innerText || el.value || '').trim().slice(0, 120)) : '';
+      return JSON.stringify({
+        tag: el ? el.tagName.toLowerCase() : 'body',
+        id: el ? (el.id || '') : '',
+        className: el && typeof el.className === 'string' ? el.className : '',
+        text: txt,
+        placeholder: el && el.getAttribute ? (el.getAttribute('placeholder') || '') : '',
+        selector: el ? (el.tagName.toLowerCase() + (el.id ? '#' + el.id : '')) : 'body',
+        pageTitle: document.title || '',
+        url: location.href || ''
+      });
+    })()`
+    try {
+      this.webController.runJavaScript(js, (err, res) => {
+        if (!err && res) {
+          try {
+            let parsedStr = res
+            if (parsedStr.startsWith('"')) {
+              parsedStr = JSON.parse(parsedStr) as string
+            }
+            const dom = JSON.parse(parsedStr) as DomProbeDto
+            this.finalizeWebDraft(dom, x, y, w, h)
+            return
+          } catch {
+            // fall through to fallback
+          }
+        }
+        this.finalizeWebDraft(fallbackDom, x, y, w, h)
+      })
+    } catch {
+      this.finalizeWebDraft(fallbackDom, x, y, w, h)
+    }
+  }
+
   private submitSelectionFix(): void {
     if (!this.draft) return
     const text = this.instructionText.trim()
@@ -479,7 +817,7 @@ struct Home {
     }
     try {
       const raw = this.callAgent({
-        op: 'submit_selection_fix',
+        op: this.isWebMode() ? 'submit_web_selection_fix' : 'submit_selection_fix',
         draft_id: this.draft.draft_id,
         instruction: text,
       })
@@ -528,6 +866,29 @@ struct Home {
   }
 
   private keepCandidate(): void {
+    if (this.isWebMode()) {
+      try {
+        const raw = this.callAgent({
+          op: 'keep_web_fix',
+          project: this.webProject,
+          task_id: this.task?.task_id ?? '',
+        })
+        const resp = JSON.parse(raw) as ActionResp
+        if (!resp.ok) {
+          this.errorTitle = '保留修改失败'
+          this.errorDetail = resp.error ?? '请重试'
+          return
+        }
+        this.webCandidateReady = false
+        this.showDiff = false
+        this.noticeBanner = '已保留本次全栈 Web 修改，代码、锁文件与持久化数据完整保存'
+        this.pollWebStatus()
+      } catch {
+        this.errorTitle = '保留失败'
+        this.errorDetail = '无法连接设备侧代理服务'
+      }
+      return
+    }
     const expected = this.current?.candidate ?? ''
     try {
       const raw = this.callAgent({
@@ -552,6 +913,30 @@ struct Home {
   }
 
   private rollbackCandidate(): void {
+    if (this.isWebMode()) {
+      try {
+        const raw = this.callAgent({
+          op: 'rollback_web_fix',
+          project: this.webProject,
+          task_id: this.task?.task_id ?? '',
+        })
+        const resp = JSON.parse(raw) as ActionResp
+        if (!resp.ok) {
+          this.errorTitle = '撤回修改失败'
+          this.errorDetail = resp.error ?? '请重试'
+          return
+        }
+        this.webCandidateReady = false
+        this.showDiff = false
+        this.noticeBanner = '已撤回本次 Web 修改并重跑本地服务，持久化数据未丢'
+        this.pollWebStatus()
+        this.refreshWebPage()
+      } catch {
+        this.errorTitle = '撤回失败'
+        this.errorDetail = '无法连接设备侧代理服务'
+      }
+      return
+    }
     const expected = this.current?.candidate ?? ''
     try {
       const raw = this.callAgent({
@@ -581,7 +966,9 @@ struct Home {
       const params: Record<string, Object> = {}
       if (this.task) {
         params['taskId'] = this.task.task_id
-        params['panel'] = 'evidence'
+        params['panel'] = this.isWebMode() ? 'service' : 'evidence'
+      } else if (this.isWebMode()) {
+        params['panel'] = 'service'
       }
       ctx.startAbility({
         bundleName: 'com.sunfmin.agent',
@@ -594,6 +981,9 @@ struct Home {
   }
 
   private isCandidateActive(): boolean {
+    if (this.isWebMode()) {
+      return this.webCandidateReady
+    }
     return (this.current?.active === 'candidate' && (this.current?.candidate?.length ?? 0) > 0)
   }
 
@@ -630,12 +1020,24 @@ struct Home {
   @Builder
   topStudioBar() {
     Row({ space: 8 }) {
-      Text('应用预览')
+      Text(this.isWebMode() ? '设备浏览器' : '应用预览')
         .fontSize(14)
         .fontWeight(FontWeight.Bold)
         .fontColor(this.pal().text)
 
-      if (this.current && this.current.active_release) {
+      if (this.isWebMode()) {
+        Text(this.webService?.status === 'running'
+          ? ((this.webService.url || this.webUrl) + (this.webService.port_conflict_resolved ? ' · 端口避让' : ' · 仅本机'))
+          : '服务未运行')
+          .id('badge_web_url')
+          .fontSize(11)
+          .fontFamily('monospace')
+          .fontColor(this.webService?.status === 'running' ? this.pal().ok : this.pal().danger)
+          .backgroundColor(this.webService?.status === 'running' ? this.pal().okBg : this.pal().dangerBg)
+          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+          .borderRadius(10)
+          .maxLines(1)
+      } else if (this.current && this.current.active_release) {
         Text((this.isCandidateActive() ? '试用 ' : '稳定 ') + this.shortRelease(this.current.active_release))
           .id('badge_release')
           .fontSize(11)
@@ -648,6 +1050,31 @@ struct Home {
       }
 
       Blank()
+
+      if (this.isWebMode()) {
+        Button('刷新')
+          .id('btn_web_refresh')
+          .height(34)
+          .fontSize(12)
+          .fontColor(this.pal().text)
+          .backgroundColor(this.pal().surfaceAlt)
+          .borderRadius(17)
+          .padding({ left: 10, right: 10 })
+          .onClick(() => this.refreshWebPage())
+
+        Button(this.showWebLogs ? '收起日志' : '日志')
+          .id('btn_web_logs')
+          .height(34)
+          .fontSize(12)
+          .fontColor(this.showWebLogs ? '#FFFFFF' : this.pal().text)
+          .backgroundColor(this.showWebLogs ? this.pal().accent : this.pal().surfaceAlt)
+          .borderRadius(17)
+          .padding({ left: 10, right: 10 })
+          .onClick(() => {
+            this.showWebLogs = !this.showWebLogs
+            this.pollWebStatus()
+          })
+      }
 
       if (this.handoffEnabled && this.mode === 'normal' && !this.running && !this.isCandidateActive()) {
         Button('圈选修复')
@@ -728,7 +1155,7 @@ struct Home {
           .fontColor(this.pal().accent)
           .width('100%')
 
-        Text(`项目 ${this.draft.project} · 目标任务 ${this.draft.target_task_id} · 选区 (${this.draft.control_rect.x},${this.draft.control_rect.y} ${this.draft.control_rect.w}×${this.draft.control_rect.h})`)
+        Text(`项目 ${this.draft.project} · 目标任务 ${this.draft.target_task_id}${this.draft.control_rect ? ' · 选区 (' + this.draft.control_rect.x + ',' + this.draft.control_rect.y + ' ' + this.draft.control_rect.w + '×' + this.draft.control_rect.h + ')' : (this.draft.url ? ' · ' + this.draft.url : '')}`)
           .fontSize(11)
           .fontColor(this.pal().textMuted)
           .width('100%')
@@ -837,7 +1264,9 @@ struct Home {
         Row({ space: 8 }) {
           Column({ space: 2 }) {
             Row({ space: 6 }) {
-              Text(`原处试用候选版 ${this.shortRelease(this.current?.candidate ?? '')}`)
+              Text(this.isWebMode()
+                ? `已重跑本地 Web 服务 (${this.webUrl})`
+                : `原处试用候选版 ${this.shortRelease(this.current?.candidate ?? '')}`)
                 .id('text_trial_title')
                 .fontSize(13)
                 .fontWeight(FontWeight.Bold)
@@ -852,7 +1281,9 @@ struct Home {
                   .borderRadius(6)
               }
             }
-            Text(`稳定版仍保留为 ${this.shortRelease(this.current?.stable ?? '')} · 可直接操作上方应用验证计时与交互`)
+            Text(this.isWebMode()
+              ? '持久化数据已保留 · 可刷新浏览器或交互验证后点击保留、重跑或撤回'
+              : `稳定版仍保留为 ${this.shortRelease(this.current?.stable ?? '')} · 可直接操作上方应用验证计时与交互`)
               .fontSize(11)
               .fontColor(this.pal().textMuted)
               .maxLines(1)
@@ -909,6 +1340,19 @@ struct Home {
             .backgroundColor(this.pal().ok)
             .borderRadius(10)
             .onClick(() => this.keepCandidate())
+
+          if (this.isWebMode()) {
+            Button('重跑')
+              .id('btn_rerun_web')
+              .height(40)
+              .layoutWeight(1)
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.pal().text)
+              .backgroundColor(this.pal().surfaceAlt)
+              .borderRadius(10)
+              .onClick(() => this.controlWebServiceFromPreview('restart_web_service'))
+          }
 
           Button('撤回')
             .id('btn_rollback_candidate')
@@ -995,45 +1439,206 @@ struct Home {
       this.errorOrNoticeStrip()
 
       Stack({ alignContent: Alignment.TopStart }) {
-        XComponent({ id: 'preview', type: XComponentType.SURFACE, controller: this.surface })
-          .width('100%')
-          .height('100%')
-          .onLoad(() => {
-            this.loaded = true
-            this.start()
+        if (this.isWebMode()) {
+          Web({
+            src: this.webUrl.length > 0 ? this.webUrl : 'about:blank',
+            controller: this.webController,
           })
-          .onDestroy(() => {
-            this.loaded = false
-            this.stop()
-          })
-          .onAreaChange((_: Area, area: Area) => {
-            this.surfaceWidthVp = Number(area.width)
-            this.surfaceHeightVp = Number(area.height)
-            this.columnsPx = Math.round(this.getUIContext().vp2px(this.surfaceWidthVp))
-            this.rowsPx = Math.round(this.getUIContext().vp2px(this.surfaceHeightVp))
-            preview.size(this.columnsPx, this.rowsPx)
-          })
-          .onTouch((e: TouchEvent) => {
-            if (this.mode !== 'normal') return
-            if (!e.changedTouches.length) return
-            const p = e.changedTouches[0]
-            preview.touch(
-              Math.round(this.getUIContext().vp2px(p.x)),
-              Math.round(this.getUIContext().vp2px(p.y)),
-              e.type === TouchType.Up || e.type === TouchType.Cancel ? 0 : 1
-            )
-          })
+            .id('web_browser')
+            .width('100%')
+            .height('100%')
+            .javaScriptAccess(true)
+            .domStorageAccess(true)
+            .cacheMode(CacheMode.None)
+            .onControllerAttached(() => {
+              this.webReady = true
+              if (this.webUrl.length > 0) {
+                this.loadedWebUrl = this.webUrl
+              }
+            })
+            .onPageEnd(() => {
+              this.webLoadError = ''
+            })
+            .onErrorReceive((event) => {
+              if (event && event.error) {
+                this.webLoadError = `页面加载失败 (${event.error.getErrorCode()}): ${event.error.getErrorInfo()}`
+              }
+            })
+            .onAreaChange((_: Area, area: Area) => {
+              this.surfaceWidthVp = Number(area.width)
+              this.surfaceHeightVp = Number(area.height)
+              this.columnsPx = Math.round(this.getUIContext().vp2px(this.surfaceWidthVp))
+              this.rowsPx = Math.round(this.getUIContext().vp2px(this.surfaceHeightVp))
+            })
 
-        if (!this.connected) {
-          Column() {
-            Text('等待本地应用预览…')
-              .fontColor(this.pal().textMuted)
-              .fontSize(16)
+          // Failure state overlay when local service is stopped/failed, missing deps, or load error.
+          if ((this.webService && this.webService.status !== 'running') ||
+              this.webLoadError.length > 0 ||
+              ((this.webProfile?.missing_deps?.length ?? 0) > 0)) {
+            Column() {
+              Column({ space: 10 }) {
+                Text(this.webService?.status === 'failed' ? '本地服务启动失败'
+                  : ((this.webProfile?.missing_deps?.length ?? 0) > 0) ? '缺少运行依赖'
+                  : this.webService?.status === 'stopped' ? '本地服务尚未启动' : '无法访问本地服务')
+                  .id('text_web_failure_title')
+                  .fontSize(16)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.pal().danger)
+
+                if ((this.webProfile?.missing_deps?.length ?? 0) > 0) {
+                  Text((this.webProfile?.missing_deps ?? []).join('\n'))
+                    .id('text_web_missing_deps')
+                    .fontSize(12)
+                    .fontColor(this.pal().text)
+                    .width('100%')
+                }
+                if (this.webService?.last_error && this.webService.last_error.length > 0) {
+                  Text(this.webService.last_error)
+                    .fontSize(12)
+                    .fontColor(this.pal().text)
+                    .width('100%')
+                }
+                if (this.webLoadError.length > 0) {
+                  Text(this.webLoadError)
+                    .id('text_web_load_error')
+                    .fontSize(12)
+                    .fontColor(this.pal().textMuted)
+                    .width('100%')
+                }
+                if (this.webLogsTail.length > 0) {
+                  Scroll() {
+                    Text(this.webLogsTail)
+                      .fontSize(11)
+                      .fontFamily('monospace')
+                      .fontColor(this.pal().text)
+                      .width('100%')
+                  }
+                  .align(Alignment.TopStart)
+                  .width('100%')
+                  .constraintSize({ maxHeight: 140 })
+                  .padding(8)
+                  .backgroundColor(this.pal().codeBg)
+                  .borderRadius(8)
+                }
+                Row({ space: 10 }) {
+                  Button('启动 / 重跑服务')
+                    .id('btn_web_failure_start')
+                    .height(38)
+                    .layoutWeight(1)
+                    .fontSize(13)
+                    .fontColor('#FFFFFF')
+                    .backgroundColor(this.pal().accent)
+                    .borderRadius(10)
+                    .onClick(() => this.controlWebServiceFromPreview('restart_web_service'))
+                  Button('重试加载')
+                    .id('btn_web_failure_retry')
+                    .height(38)
+                    .layoutWeight(1)
+                    .fontSize(13)
+                    .fontColor(this.pal().text)
+                    .backgroundColor(this.pal().surfaceAlt)
+                    .borderRadius(10)
+                    .onClick(() => this.refreshWebPage())
+                }
+                .width('100%')
+              }
+              .width('92%')
+              .padding(16)
+              .backgroundColor(this.pal().surface)
+              .border({ width: 2, color: this.pal().danger })
+              .borderRadius(12)
+            }
+            .width('100%')
+            .height('100%')
+            .padding({ top: 28 })
+            .alignItems(HorizontalAlign.Center)
+            .backgroundColor(this.isDark() ? '#E60F172A' : '#E6F4F7FB')
           }
-          .width('100%')
-          .height('100%')
-          .justifyContent(FlexAlign.Center)
-          .hitTestBehavior(HitTestMode.None)
+
+          if (this.showWebLogs) {
+            Column({ space: 6 }) {
+              Row({ space: 8 }) {
+                Text(`服务日志 · ${this.webProject}`)
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.pal().text)
+                  .layoutWeight(1)
+                Button('重跑')
+                  .height(26)
+                  .fontSize(11)
+                  .fontColor('#FFFFFF')
+                  .backgroundColor(this.pal().accent)
+                  .borderRadius(8)
+                  .onClick(() => this.controlWebServiceFromPreview('restart_web_service'))
+                Button('停止')
+                  .height(26)
+                  .fontSize(11)
+                  .fontColor(this.pal().danger)
+                  .backgroundColor(this.pal().dangerBg)
+                  .borderRadius(8)
+                  .onClick(() => this.controlWebServiceFromPreview('stop_web_service'))
+              }
+              .width('100%')
+              Scroll() {
+                Text(this.webLogsTail.length > 0 ? this.webLogsTail : '(暂无日志)')
+                  .id('text_web_drawer_logs')
+                  .fontSize(11)
+                  .fontFamily('monospace')
+                  .fontColor(this.pal().text)
+                  .width('100%')
+              }
+              .width('100%')
+              .constraintSize({ maxHeight: 150 })
+              .padding(8)
+              .backgroundColor(this.pal().codeBg)
+              .borderRadius(8)
+            }
+            .width('100%')
+            .padding(10)
+            .backgroundColor(this.pal().surface)
+            .border({ width: { bottom: 1 }, color: this.pal().border })
+          }
+        } else {
+          XComponent({ id: 'preview', type: XComponentType.SURFACE, controller: this.surface })
+            .width('100%')
+            .height('100%')
+            .onLoad(() => {
+              this.loaded = true
+              this.start()
+            })
+            .onDestroy(() => {
+              this.loaded = false
+              this.stop()
+            })
+            .onAreaChange((_: Area, area: Area) => {
+              this.surfaceWidthVp = Number(area.width)
+              this.surfaceHeightVp = Number(area.height)
+              this.columnsPx = Math.round(this.getUIContext().vp2px(this.surfaceWidthVp))
+              this.rowsPx = Math.round(this.getUIContext().vp2px(this.surfaceHeightVp))
+              preview.size(this.columnsPx, this.rowsPx)
+            })
+            .onTouch((e: TouchEvent) => {
+              if (this.mode !== 'normal') return
+              if (!e.changedTouches.length) return
+              const p = e.changedTouches[0]
+              preview.touch(
+                Math.round(this.getUIContext().vp2px(p.x)),
+                Math.round(this.getUIContext().vp2px(p.y)),
+                e.type === TouchType.Up || e.type === TouchType.Cancel ? 0 : 1
+              )
+            })
+
+          if (!this.connected) {
+            Column() {
+              Text('等待本地应用预览…')
+                .fontColor(this.pal().textMuted)
+                .fontSize(16)
+            }
+            .width('100%')
+            .height('100%')
+            .justifyContent(FlexAlign.Center)
+            .hitTestBehavior(HitTestMode.None)
+          }
         }
 
         // Translucent selection gesture layer when user taps "圈选修复".

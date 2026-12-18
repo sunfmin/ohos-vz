@@ -8,6 +8,7 @@
 #include "redactor.h"
 #include "selection_handoff.h"
 #include "task_store.h"
+#include "web_service.h"
 
 #include <atomic>
 #include <chrono>
@@ -36,6 +37,7 @@ struct ServiceConfig {
     std::string auth_dir = "/data/dev/auth/codex";
     std::string ohdev_enter_bin = "/data/dev/runtime/bin/ohdev-enter";
     std::string ohapp_bin = "/data/dev/runtime/bin/ohapp";
+    std::string ohsvc_bin = "/data/dev/runtime/bin/ohsvc";
     std::string ohdev_guard_bin = "/data/dev/runtime/agent/bin/ohdev-guard";
     std::string codex_bin = "/opt/codex/bin/codex";
     bool direct_exec = false;  // true only in offline host tests
@@ -43,10 +45,59 @@ struct ServiceConfig {
 
 struct SelectionTurnCtx {
     bool enabled = false;
+    bool is_web = false;
     SelectionDraft draft;
     std::string turn_id;
     std::string snap_dir;
     std::string repo_host_dir;
+    std::string web_build_cmd;
+};
+
+struct WebSelectionDraft {
+    std::string draft_id;
+    std::string project;
+    std::string repo_path;
+    WebDomTarget target;
+    WebSourceMatch match;
+    std::string test_command;
+    std::string build_command;
+    std::string target_task_id;
+    std::string evidence_summary_zh;
+    int viewport_w = 0;
+    int viewport_h = 0;
+    std::string orientation = "landscape";
+    int64_t created_at = 0;
+
+    Json to_json() const {
+        Json j = Json::object();
+        j["draft_id"] = draft_id;
+        j["kind"] = "web";
+        j["project"] = project;
+        j["repo_path"] = repo_path;
+        j["url"] = Redactor::redact(target.url);
+        j["page_title"] = Redactor::redact(target.page_title);
+        j["dom_target"] = target.to_json();
+        j["has_match"] = match.found;
+        if (match.found) {
+            Json mc = Json::object();
+            mc["id"] = target.dom_id.empty() ? target.tag : target.dom_id;
+            mc["label"] = Redactor::redact(target.text.empty() ? target.tag : target.text);
+            mc["source_file"] = match.rel_file;
+            mc["source_line"] = match.line;
+            mc["rect"] = target.rect.to_json();
+            j["matched_control"] = std::move(mc);
+        }
+        j["source_snippet"] = match.snippet;
+        j["test_command"] = test_command;
+        j["build_command"] = build_command;
+        j["target_task_id"] = target_task_id;
+        j["viewport_w"] = viewport_w;
+        j["viewport_h"] = viewport_h;
+        j["orientation"] = orientation;
+        j["evidence_summary_zh"] = Redactor::redact(evidence_summary_zh);
+        j["created_at"] = created_at;
+        return j;
+    }
 };
 
 class AgentService {
@@ -123,6 +174,14 @@ public:
         if (op == "rollback_candidate") return op_rollback_candidate(req);
         if (op == "recover_preview") return op_recover_preview(req);
         if (op == "set_handoff_enabled") return op_set_handoff_enabled(req);
+        if (op == "get_web_service") return op_get_web_service(req);
+        if (op == "start_web_service") return op_control_web_service(req, "start");
+        if (op == "stop_web_service") return op_control_web_service(req, "stop");
+        if (op == "restart_web_service") return op_control_web_service(req, "restart");
+        if (op == "prepare_web_selection") return op_prepare_web_selection(req);
+        if (op == "submit_web_selection_fix") return op_submit_web_selection_fix(req);
+        if (op == "keep_web_fix") return op_keep_web_fix(req);
+        if (op == "rollback_web_fix") return op_rollback_web_fix(req);
         return error_resp("unknown_op", "未知请求操作: " + op);
     }
 
@@ -144,6 +203,7 @@ private:
     std::mutex mu_;
     std::map<std::string, TaskState> tasks_;
     std::map<std::string, SelectionDraft> drafts_;
+    std::map<std::string, WebSelectionDraft> web_drafts_;
     std::string active_task_id_;
     int64_t cancelled_selections_ = 0;
 
@@ -188,6 +248,9 @@ private:
         std::string branch;
         std::string head_commit;
         std::string default_test_cmd;
+        std::string build_cmd;
+        std::string kind = "generic";
+        bool has_web_service = false;
         TrustedProjectIdentity identity;
 
         std::string repo_host_dir() const {
@@ -402,12 +465,34 @@ private:
         std::string repo_dir = (info.repo_subdir == ".")
                                    ? info.workspace_host_path
                                    : (info.workspace_host_path + "/" + info.repo_subdir);
-        if (is_file(repo_dir + "/build.zig")) {
-            info.default_test_cmd = "zig build test";
-        } else if (is_file(repo_dir + "/Makefile")) {
-            info.default_test_cmd = "make test";
-        } else if (is_file(repo_dir + "/test.sh")) {
-            info.default_test_cmd = "sh test.sh";
+        Json prof_json;
+        std::string prof_path = cfg_.dev_root + "/projects/" + info.name + "/profile.json";
+        if (read_json_file(prof_path, prof_json)) {
+            info.kind = prof_json.get_string("kind", "generic");
+            info.has_web_service = prof_json.get_bool("has_web_service", false);
+            info.default_test_cmd = prof_json.get_string("test_command");
+            info.build_cmd = prof_json.get_string("build_command");
+        }
+        if (info.default_test_cmd.empty()) {
+            if (is_file(repo_dir + "/build.zig")) {
+                info.default_test_cmd = "zig build test";
+            } else if (is_file(repo_dir + "/backend/package.json")) {
+                info.default_test_cmd = "(cd backend && npm test)";
+                info.has_web_service = true;
+                if (info.kind == "generic") info.kind = "fullstack_web";
+            } else if (is_file(repo_dir + "/package.json")) {
+                info.default_test_cmd = "npm test";
+            } else if (is_file(repo_dir + "/go.mod")) {
+                info.default_test_cmd = "go test ./...";
+            } else if (is_file(repo_dir + "/pyproject.toml")) {
+                info.default_test_cmd = "python3 -m unittest discover";
+            } else if (is_file(repo_dir + "/Cargo.toml")) {
+                info.default_test_cmd = "cargo test";
+            } else if (is_file(repo_dir + "/Makefile")) {
+                info.default_test_cmd = "make test";
+            } else if (is_file(repo_dir + "/test.sh")) {
+                info.default_test_cmd = "sh test.sh";
+            }
         }
 
         std::string out;
@@ -629,6 +714,16 @@ private:
             pj["branch"] = p.branch;
             pj["head_commit"] = p.head_commit;
             pj["default_test_cmd"] = p.default_test_cmd;
+            pj["kind"] = p.kind;
+            pj["has_web_service"] = p.has_web_service;
+            Json svc_st;
+            if (load_web_service_state(p.name, svc_st)) {
+                pj["service_status"] = svc_st.get_string("status", "stopped");
+                pj["service_url"] = svc_st.get_string("url");
+            } else {
+                pj["service_status"] = "stopped";
+                pj["service_url"] = "";
+            }
             pj["remembered_rules_count"] = sp.active_remembered_count();
             pj["repo_policy_active"] = eff.repo_overlay.found;
             projs.push_back(std::move(pj));
@@ -1108,10 +1203,58 @@ private:
             }
         }
 
-        // 4. Selection handoff mode: finalize snapshot, re-verify version freshness, and stage candidate trial via ohapp try.
+        // 4. Selection handoff mode: finalize snapshot and activate candidate (RFB ohapp OR full-stack Web ohsvc).
         if (sel_ctx.enabled && !cancel_flag_.load() && verify_rc == 0) {
             if (!sel_ctx.snap_dir.empty() && !sel_ctx.repo_host_dir.empty()) {
                 WorkspaceSnapshot::finalize_post_turn(sel_ctx.repo_host_dir, sel_ctx.snap_dir);
+            }
+
+            if (sel_ctx.is_web) {
+                std::string build_out;
+                int64_t build_ms = 0;
+                int build_rc = 0;
+                if (!sel_ctx.web_build_cmd.empty()) {
+                    build_rc = run_in_project(proj.name, proj.workspace_host_path, repo_subdir,
+                                              "", "", tid,
+                                              {"/bin/sh", "-c", sel_ctx.web_build_cmd},
+                                              build_out, build_ms, false);
+                }
+                std::string svc_out;
+                int64_t svc_ms = 0;
+                int svc_rc = (build_rc == 0) ? run_ohsvc({"restart", proj.name}, svc_out, svc_ms) : build_rc;
+                Json svc_json;
+                (void)load_web_service_state(proj.name, svc_json);
+                std::string svc_url = svc_json.get_string("url");
+
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = tasks_.find(tid);
+                if (it != tasks_.end()) {
+                    TaskState& task = it->second;
+                    task.evidence.elapsed_ms += build_ms + svc_ms;
+                    task.active_handoff.build_output = Redactor::redact(build_out + "\n" + svc_out);
+                    task.active_handoff.updated_at = epoch_ms();
+                    if (build_rc == 0 && svc_rc == 0) {
+                        task.active_handoff.candidate_release = "web-" + sel_ctx.turn_id;
+                        task.active_handoff.trial_status = "candidate_ready";
+                        task.active_handoff.error_message.clear();
+                        task.status = "completed";
+                        task.add_message("progress",
+                                         "本地 Web 服务已重跑就绪: " + svc_url,
+                                         "单测通过并已重启本地环回服务，请在设备内浏览器刷新查看效果后点击「保留」或「撤回」。");
+                    } else {
+                        task.status = "failed";
+                        task.last_error = (build_rc != 0)
+                                              ? ("前端构建失败（退出码 " + std::to_string(build_rc) + "）")
+                                              : ("重跑本地服务失败（退出码 " + std::to_string(svc_rc) + "）");
+                        task.active_handoff.trial_status = "failed";
+                        task.active_handoff.error_message = task.last_error + "\n" + task.active_handoff.build_output;
+                        task.add_message("error", "Web 服务重跑失败", task.last_error,
+                                         task.active_handoff.build_output, build_rc != 0 ? build_rc : svc_rc);
+                    }
+                    store_.save(task);
+                }
+                worker_running_.store(false);
+                return;
             }
 
             // Re-check version freshness before building/activating candidate so stale edits never replace stable.
@@ -2916,6 +3059,481 @@ private:
         r["replayed_modifications"] = false;
         r["current"] = cur_json;
         r["scene"] = scene_json;
+        if (!tid.empty() && tasks_.count(tid)) r["task"] = tasks_[tid].to_json();
+        return r;
+    }
+
+    // ---- Full-Stack Web Service Control, Logs & Browser Circle-to-Fix ----
+
+    bool load_web_service_state(const std::string& project, Json& out) const {
+        if (project.empty()) return false;
+        std::string p = cfg_.dev_root + "/projects/" + project + "/app/service/state.json";
+        if (!read_json_file(p, out)) return false;
+        // Verify supervisor_pid is actually alive if state claims running.
+        std::string st = out.get_string("status", "stopped");
+        int64_t spid = out.get_int("supervisor_pid", 0);
+        if ((st == "running" || st == "starting") && spid > 0 && ::kill(static_cast<pid_t>(spid), 0) != 0) {
+            out["status"] = "stopped";
+        }
+        return true;
+    }
+
+    bool load_project_profile(const std::string& project, Json& out) const {
+        if (project.empty()) return false;
+        return read_json_file(cfg_.dev_root + "/projects/" + project + "/profile.json", out);
+    }
+
+    std::string resolve_web_project(const std::string& requested) const {
+        if (!requested.empty()) return requested;
+        std::ifstream in(cfg_.dev_root + "/runtime/active-web-preview");
+        if (in) {
+            std::string name;
+            std::getline(in, name);
+            name = trim(name);
+            if (!name.empty()) return name;
+        }
+        for (const auto& p : scan_projects()) {
+            if (p.has_web_service) return p.name;
+        }
+        return "";
+    }
+
+    int run_ohsvc(const std::vector<std::string>& args, std::string& output_out, int64_t& elapsed_ms_out) const {
+        auto t0 = std::chrono::steady_clock::now();
+        if (cfg_.ohsvc_bin.empty() || ::access(cfg_.ohsvc_bin.c_str(), X_OK) != 0) {
+            output_out = "ohsvc not installed: " + cfg_.ohsvc_bin;
+            elapsed_ms_out = 0;
+            return 127;
+        }
+        int pipefd[2];
+        if (::pipe(pipefd) != 0) {
+            output_out = "pipe failed";
+            elapsed_ms_out = 0;
+            return -1;
+        }
+        pid_t pid = ::fork();
+        if (pid < 0) {
+            ::close(pipefd[0]);
+            ::close(pipefd[1]);
+            output_out = "fork failed";
+            elapsed_ms_out = 0;
+            return -1;
+        }
+        if (pid == 0) {
+            ::dup2(pipefd[1], STDOUT_FILENO);
+            ::dup2(pipefd[1], STDERR_FILENO);
+            ::close(pipefd[0]);
+            ::close(pipefd[1]);
+            ::setenv("OHDEV_ROOT", cfg_.dev_root.c_str(), 1);
+            std::vector<char*> cargv;
+            cargv.push_back(const_cast<char*>(cfg_.ohsvc_bin.c_str()));
+            for (const auto& a : args) cargv.push_back(const_cast<char*>(a.c_str()));
+            cargv.push_back(nullptr);
+            ::execv(cfg_.ohsvc_bin.c_str(), cargv.data());
+            std::fprintf(stderr, "exec %s failed: %s\n", cfg_.ohsvc_bin.c_str(), std::strerror(errno));
+            _exit(127);
+        }
+        ::close(pipefd[1]);
+        output_out.clear();
+        char buf[4096];
+        for (;;) {
+            ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            if (output_out.size() < 65536) output_out.append(buf, static_cast<size_t>(n));
+        }
+        ::close(pipefd[0]);
+        int st = 0;
+        while (::waitpid(pid, &st, 0) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        elapsed_ms_out = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+        output_out = Redactor::redact(output_out);
+        if (WIFEXITED(st)) return WEXITSTATUS(st);
+        if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
+        return -1;
+    }
+
+    Json build_web_service_payload(const std::string& project, size_t tail_lines = 80) {
+        Json r = Json::object();
+        r["ok"] = true;
+        r["project"] = project;
+        r["running_turn"] = worker_running_.load();
+        r["handoff_enabled"] = handoff_enabled();
+        r["auth"] = engine_->check_auth(cfg_.auth_dir, cfg_.direct_exec).to_json();
+
+        Json svc = Json::object();
+        if (!load_web_service_state(project, svc)) {
+            svc["project"] = project;
+            svc["status"] = "stopped";
+            svc["url"] = "";
+            svc["bind_host"] = "127.0.0.1";
+            svc["exposed_externally"] = false;
+            svc["preferred_port"] = 3000;
+            svc["assigned_port"] = 0;
+            svc["port_conflict_resolved"] = false;
+            svc["last_error"] = "";
+        }
+        r["service"] = std::move(svc);
+
+        Json prof;
+        if (load_project_profile(project, prof)) {
+            r["profile"] = std::move(prof);
+        }
+
+        std::string log_path = cfg_.dev_root + "/projects/" + project + "/app/service/service.log";
+        r["logs_tail"] = WebServiceHelper::read_log_tail(log_path, tail_lines, 24576);
+
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string tid = find_task_for_project_locked(project);
+        r["task_id"] = tid;
+        if (!tid.empty() && tasks_.count(tid)) {
+            r["task"] = tasks_[tid].to_json();
+        }
+        return r;
+    }
+
+    Json op_get_web_service(const Json& req) {
+        std::string project = resolve_web_project(req.get_string("project"));
+        if (project.empty()) return error_resp("no_web_project", "未找到 Web 服务项目");
+        size_t tail = static_cast<size_t>(std::max<int64_t>(10, std::min<int64_t>(200, req.get_int("tail", 80))));
+        return build_web_service_payload(project, tail);
+    }
+
+    Json op_control_web_service(const Json& req, const std::string& action) {
+        std::string project = resolve_web_project(req.get_string("project"));
+        if (project.empty()) return error_resp("no_web_project", "请指定要操作的 Web 服务项目");
+        std::vector<std::string> args = {action, project};
+        int64_t port = req.get_int("port", 0);
+        if (port >= 1024 && port <= 65535 && (action == "start" || action == "restart")) {
+            args.push_back("--port");
+            args.push_back(std::to_string(port));
+        }
+        std::string out;
+        int64_t ms = 0;
+        int rc = run_ohsvc(args, out, ms);
+        Json r = build_web_service_payload(project, 80);
+        r["elapsed_ms"] = ms;
+        r["command_output"] = out;
+        if (rc != 0) {
+            r["ok"] = false;
+            r["error_code"] = "service_" + action + "_failed";
+            r["error"] = "本地服务 " + action + " 失败（退出码 " + std::to_string(rc) + "）: " + out;
+        }
+        return r;
+    }
+
+    Json op_prepare_web_selection(const Json& req) {
+        if (!handoff_enabled()) {
+            return error_resp("handoff_disabled", "选区交接已停用；请先重新启用选区交接。");
+        }
+        std::string project = resolve_web_project(req.get_string("project"));
+        if (project.empty()) return error_resp("no_web_project", "未找到本地 Web 服务项目");
+        ProjectInfo proj;
+        if (!find_project_info(project, proj)) {
+            return error_resp("project_not_found", "未找到项目工作区: " + project);
+        }
+
+        WebDomTarget dom;
+        dom.url = req.get_string("url");
+        dom.page_title = req.get_string("page_title");
+        dom.tag = req.get_string("element_tag");
+        dom.dom_id = req.get_string("element_id");
+        dom.class_name = req.get_string("element_class");
+        dom.text = req.get_string("element_text");
+        dom.placeholder = req.get_string("element_placeholder");
+        dom.selector = req.get_string("element_selector");
+        dom.rect = RectI{
+            static_cast<int>(req.get_int("x", 0)),
+            static_cast<int>(req.get_int("y", 0)),
+            static_cast<int>(req.get_int("w", 0)),
+            static_cast<int>(req.get_int("h", 0)),
+        };
+
+        std::string repo_dir = repo_host_dir_for(proj);
+        WebSourceMatch match = WebServiceHelper::locate_dom_source(repo_dir, dom);
+
+        WebSelectionDraft draft;
+        draft.draft_id = "wsel-" + fnv1a_hex(project + "|" + std::to_string(epoch_ms()) + "|" + dom.text);
+        draft.project = project;
+        draft.repo_path = (proj.repo_subdir == "." || proj.repo_subdir.empty())
+                              ? "/workspace"
+                              : ("/workspace/" + proj.repo_subdir);
+        draft.target = dom;
+        draft.match = match;
+        draft.test_command = proj.default_test_cmd;
+        draft.build_command = proj.build_cmd;
+        draft.viewport_w = static_cast<int>(req.get_int("viewport_w", 1280));
+        draft.viewport_h = static_cast<int>(req.get_int("viewport_h", 800));
+        draft.orientation = (draft.viewport_w > draft.viewport_h) ? "landscape" : "portrait";
+        draft.created_at = epoch_ms();
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            draft.target_task_id = find_task_for_project_locked(project);
+            if (draft.target_task_id.empty()) draft.target_task_id = project + "（发送时自动绑定任务）";
+            std::ostringstream sum;
+            sum << (draft.orientation == "landscape" ? "横屏" : "竖屏")
+                << " (" << draft.viewport_w << "×" << draft.viewport_h << ") · Web 元素 <"
+                << (dom.tag.empty() ? "el" : dom.tag) << ">";
+            if (!dom.text.empty()) {
+                std::string short_t = dom.text.substr(0, 32);
+                sum << "「" << short_t << "」";
+            }
+            if (match.found) {
+                sum << " (" << match.rel_file << ":" << match.line << ")";
+            }
+            draft.evidence_summary_zh = sum.str();
+
+            if (web_drafts_.size() > 32) web_drafts_.erase(web_drafts_.begin());
+            web_drafts_[draft.draft_id] = draft;
+        }
+
+        Json r = Json::object();
+        r["ok"] = true;
+        r["model_invoked"] = false;
+        r["draft"] = draft.to_json();
+        return r;
+    }
+
+    Json op_submit_web_selection_fix(const Json& req) {
+        if (!handoff_enabled()) {
+            return error_resp("handoff_disabled", "选区交接已停用，未向模型发送任何请求。");
+        }
+        if (worker_running_.load()) {
+            return error_resp("busy", "当前任务正在执行中，请等待完成或先点击停止");
+        }
+        std::string draft_id = req.get_string("draft_id");
+        std::string instruction = trim(req.get_string("instruction"));
+        std::string turn_key = req.get_string("idempotency_key");
+        std::string model = req.get_string("model");
+        if (draft_id.empty()) return error_resp("missing_draft", "缺少已确认的页面选区草稿");
+        if (instruction.empty()) return error_resp("empty_instruction", "请输入修改指令");
+
+        WebSelectionDraft draft;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = web_drafts_.find(draft_id);
+            if (it == web_drafts_.end()) {
+                return error_resp("draft_not_found", "页面选区草稿已取消或不存在，请重新圈选");
+            }
+            draft = it->second;
+        }
+
+        ProjectInfo proj;
+        if (!find_project_info(draft.project, proj)) {
+            return error_resp("project_not_found", "未找到项目工作区: " + draft.project);
+        }
+
+        auto auth = engine_->check_auth(cfg_.auth_dir, cfg_.direct_exec);
+        std::string tid;
+        std::string test_cmd = draft.test_command.empty() ? proj.default_test_cmd : draft.test_command;
+        std::string build_cmd = draft.build_command.empty() ? proj.build_cmd : draft.build_command;
+        std::string repo_subdir = proj.repo_subdir;
+        std::string turn_id = "wsel-" + std::to_string(epoch_ms());
+        std::string snap_dir;
+        std::string repo_host_dir = repo_host_dir_for(proj);
+        std::string grounded_prompt = WebServiceHelper::build_web_selection_prompt(
+            draft.project, draft.repo_path, draft.target, draft.match, test_cmd, build_cmd, instruction);
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            TaskState& task = ensure_task_for_project_locked(proj, auth);
+            tid = task.task_id;
+            if (!test_cmd.empty()) task.evidence.test_command = test_cmd;
+
+            if (!turn_key.empty() && task.has_completed_side_effect(turn_key)) {
+                web_drafts_.erase(draft_id);
+                Json r = Json::object();
+                r["ok"] = true;
+                r["skipped_duplicate"] = true;
+                r["task"] = task.to_json();
+                r["auth"] = auth.to_json();
+                return r;
+            }
+
+            if (!auth.configured) {
+                task.status = "auth_required";
+                task.last_error = auth.summary;
+                task.active_handoff.trial_status = "failed";
+                task.active_handoff.error_message = auth.summary;
+                task.active_handoff.updated_at = epoch_ms();
+                task.add_message("error", "需要配置 Codex 授权", auth.summary,
+                                 "Not logged in. Run `codex login` or configure API key.", 1);
+                store_.save(task);
+                Json r = Json::object();
+                r["ok"] = false;
+                r["error_code"] = "auth_required";
+                r["error"] = auth.summary;
+                r["task"] = task.to_json();
+                r["auth"] = auth.to_json();
+                return r;
+            }
+
+            web_drafts_.erase(draft_id);
+            snap_dir = store_.snapshot_dir(tid, turn_id);
+            WorkspaceSnapshot::capture_pre_turn(repo_host_dir, snap_dir);
+
+            SelectionHandoffRecord rec;
+            rec.turn_id = turn_id;
+            rec.draft_id = draft.draft_id;
+            rec.instruction = instruction;
+            rec.control_id = draft.target.dom_id.empty() ? draft.target.tag : draft.target.dom_id;
+            rec.control_label = draft.target.text;
+            rec.source_file = draft.match.found ? draft.match.rel_file : "";
+            rec.source_line = draft.match.found ? draft.match.line : 0;
+            rec.orientation = draft.orientation;
+            rec.viewport_w = draft.viewport_w;
+            rec.viewport_h = draft.viewport_h;
+            rec.sel_x = draft.target.rect.x;
+            rec.sel_y = draft.target.rect.y;
+            rec.sel_w = draft.target.rect.w;
+            rec.sel_h = draft.target.rect.h;
+            rec.base_release = "web-live";
+            rec.base_stable = "web-live";
+            rec.trial_status = "running";
+            rec.snapshot_dir = snap_dir;
+            rec.updated_at = epoch_ms();
+            task.active_handoff = rec;
+
+            task.last_prompt = instruction;
+            task.status = "running";
+            task.last_error.clear();
+            task.evidence.engine_version = auth.version;
+            task.add_message("user", "浏览器圈选修复 · " + rec.control_id,
+                             instruction + "\n[" + draft.evidence_summary_zh + "]");
+            active_task_id_ = tid;
+            store_.save(task);
+        }
+
+        wait_idle();
+        cancel_flag_.store(false);
+        worker_running_.store(true);
+
+        std::string step_key = turn_key.empty()
+                                   ? ("wselturn:" + tid + ":" + fnv1a_hex(draft.draft_id + "|" + instruction))
+                                   : turn_key;
+
+        SelectionTurnCtx sel_ctx;
+        sel_ctx.enabled = true;
+        sel_ctx.is_web = true;
+        sel_ctx.turn_id = turn_id;
+        sel_ctx.snap_dir = snap_dir;
+        sel_ctx.repo_host_dir = repo_host_dir;
+        sel_ctx.web_build_cmd = build_cmd;
+
+        {
+            std::lock_guard<std::mutex> lk(worker_mu_);
+            worker_ = std::thread([this, tid, proj, repo_subdir, test_cmd, grounded_prompt,
+                                   step_key, model, sel_ctx]() {
+                execute_turn_bg(tid, proj, repo_subdir, test_cmd, grounded_prompt,
+                                "", step_key, model, sel_ctx);
+            });
+        }
+
+        std::lock_guard<std::mutex> lk(mu_);
+        Json r = Json::object();
+        r["ok"] = true;
+        r["running"] = true;
+        r["step_key"] = step_key;
+        r["turn_id"] = turn_id;
+        r["task"] = tasks_[tid].to_json();
+        r["auth"] = auth.to_json();
+        return r;
+    }
+
+    Json op_keep_web_fix(const Json& req) {
+        std::string project = resolve_web_project(req.get_string("project"));
+        if (project.empty()) return error_resp("no_web_project", "未找到 Web 服务项目");
+        ProjectInfo proj;
+        bool has_proj = find_project_info(project, proj);
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string tid = req.get_string("task_id", find_task_for_project_locked(project));
+        Json r = Json::object();
+        r["ok"] = true;
+        if (!tid.empty() && tasks_.count(tid)) {
+            TaskState& task = tasks_[tid];
+            task.active_handoff.trial_status = "kept";
+            task.active_handoff.kept_release = task.active_handoff.candidate_release;
+            task.active_handoff.updated_at = epoch_ms();
+            task.handoff_history.push_back(task.active_handoff);
+            task.add_message("progress", "已保留本次 Web 修改",
+                             "工作区代码、锁文件与持久化数据均已保留。");
+            if (has_proj) refresh_git_evidence(task, proj);
+            store_.save(task);
+            r["task"] = task.to_json();
+        }
+        return r;
+    }
+
+    Json op_rollback_web_fix(const Json& req) {
+        std::string project = resolve_web_project(req.get_string("project"));
+        if (project.empty()) return error_resp("no_web_project", "未找到 Web 服务项目");
+        ProjectInfo proj;
+        if (!find_project_info(project, proj)) {
+            return error_resp("project_not_found", "未找到项目: " + project);
+        }
+
+        std::string snap_dir;
+        std::string tid;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            tid = req.get_string("task_id", find_task_for_project_locked(project));
+            if (!tid.empty() && tasks_.count(tid)) {
+                snap_dir = tasks_[tid].active_handoff.snapshot_dir;
+            }
+        }
+
+        std::vector<std::string> restored, manual;
+        if (!snap_dir.empty()) {
+            WorkspaceSnapshot::rollback_turn_safely(repo_host_dir_for(proj), snap_dir, restored, manual);
+        }
+
+        std::string build_out;
+        int64_t build_ms = 0;
+        int build_rc = 0;
+        if (!proj.build_cmd.empty()) {
+            build_rc = run_in_project(proj.name, proj.workspace_host_path, proj.repo_subdir,
+                                      "", "", tid, {"/bin/sh", "-c", proj.build_cmd},
+                                      build_out, build_ms, false);
+        }
+        std::string svc_out;
+        int64_t svc_ms = 0;
+        int svc_rc = run_ohsvc({"restart", proj.name}, svc_out, svc_ms);
+
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!tid.empty() && tasks_.count(tid)) {
+            TaskState& task = tasks_[tid];
+            task.active_handoff.trial_status = "rolled_back";
+            task.active_handoff.updated_at = epoch_ms();
+            task.handoff_history.push_back(task.active_handoff);
+            std::string msg = "已撤回本次 Web 修改并重跑本地服务，持久化数据与锁文件完整保留。";
+            if (!restored.empty()) {
+                msg += " 已还原 " + std::to_string(restored.size()) + " 个文件。";
+            }
+            if (!manual.empty()) {
+                msg += " 保留人工修改 " + std::to_string(manual.size()) + " 个文件。";
+            }
+            task.add_message("progress", "已撤回 Web 修改并重启服务", msg);
+            refresh_git_evidence(task, proj);
+            store_.save(task);
+        }
+
+        Json r = Json::object();
+        r["ok"] = (build_rc == 0 && svc_rc == 0);
+        r["build_exit_code"] = build_rc;
+        r["service_exit_code"] = svc_rc;
+        r["elapsed_ms"] = build_ms + svc_ms;
+        Json rf = Json::array();
+        for (const auto& f : restored) rf.push_back(f);
+        r["restored_files"] = std::move(rf);
+        Json pm = Json::array();
+        for (const auto& f : manual) pm.push_back(f);
+        r["preserved_manual_files"] = std::move(pm);
+        Json svc_st;
+        if (load_web_service_state(project, svc_st)) r["service"] = std::move(svc_st);
         if (!tid.empty() && tasks_.count(tid)) r["task"] = tasks_[tid].to_json();
         return r;
     }

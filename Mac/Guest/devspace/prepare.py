@@ -177,6 +177,29 @@ def build_static_c(src_file: Path, out_bin: Path) -> None:
     )
 
 
+def build_static_cpp(src_file: Path, out_bin: Path) -> None:
+    out_bin.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "zig",
+            "c++",
+            "-target",
+            "aarch64-linux-musl",
+            "-static",
+            "-std=c++17",
+            "-O2",
+            "-s",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            str(src_file),
+            "-o",
+            str(out_bin),
+        ],
+        check=True,
+    )
+
+
 def build_ohdev_enter(out_bin: Path) -> None:
     build_static_c(HERE / "ohdev-enter.c", out_bin)
 
@@ -253,15 +276,26 @@ fi
 mkdir -p "$DEV_ROOT" "$PROJECTS" "$SOURCES" /data/tools
 chmod 0755 "$DEV_ROOT" "$PROJECTS" "$SOURCES"
 
-# Replace runtime atomically-ish while keeping /data/dev/projects untouched.
+# Replace runtime atomically-ish while keeping /data/dev/projects and toolchains untouched.
+SAVED_TC=""
+if [ -d "$RUNTIME/toolchains" ]; then
+  SAVED_TC="$DEV_ROOT/.toolchains-keep.$$"
+  mv "$RUNTIME/toolchains" "$SAVED_TC"
+fi
 rm -rf "$RUNTIME"
 mkdir -p "$RUNTIME/bin" "$RUNTIME/.mnt"
+if [ -n "$SAVED_TC" ] && [ -d "$SAVED_TC" ]; then
+  mv "$SAVED_TC" "$RUNTIME/toolchains"
+fi
 cp "$SRC_DIR/runtime/bin/ohdev-enter" "$RUNTIME/bin/ohdev-enter"
 cp "$SRC_DIR/runtime/bin/ohdev" "$RUNTIME/bin/ohdev"
+cp "$SRC_DIR/runtime/bin/ohdev-toolchain" "$RUNTIME/bin/ohdev-toolchain"
+cp "$SRC_DIR/runtime/bin/ohsvc-run" "$RUNTIME/bin/ohsvc-run"
+cp "$SRC_DIR/runtime/bin/ohsvc" "$RUNTIME/bin/ohsvc"
 cp "$SRC_DIR/runtime/bin/ohapp-ctl" "$RUNTIME/bin/ohapp-ctl"
 cp "$SRC_DIR/runtime/bin/ohpreview-relay" "$RUNTIME/bin/ohpreview-relay"
 cp "$SRC_DIR/runtime/bin/ohapp" "$RUNTIME/bin/ohapp"
-chmod 0755 "$RUNTIME/bin/ohdev-enter" "$RUNTIME/bin/ohdev" "$RUNTIME/bin/ohapp-ctl" "$RUNTIME/bin/ohpreview-relay" "$RUNTIME/bin/ohapp"
+chmod 0755 "$RUNTIME/bin/ohdev-enter" "$RUNTIME/bin/ohdev" "$RUNTIME/bin/ohdev-toolchain" "$RUNTIME/bin/ohsvc-run" "$RUNTIME/bin/ohsvc" "$RUNTIME/bin/ohapp-ctl" "$RUNTIME/bin/ohpreview-relay" "$RUNTIME/bin/ohapp"
 chmod 0700 "$RUNTIME/.mnt"
 
 cp -RP "$SRC_DIR/runtime/tools" "$RUNTIME/tools"
@@ -274,6 +308,8 @@ if [ -d "$SRC_DIR/runtime/base" ]; then
       ln -sf bash "$RUNTIME/base/bin/sh"
     fi
   fi
+  mkdir -p "$RUNTIME/base/usr/bin"
+  [ -e "$RUNTIME/base/usr/bin/env" ] || ln -sf /bin/env "$RUNTIME/base/usr/bin/env"
 fi
 
 # Ensure non-root users can read/execute runtime binaries & libraries but never write.
@@ -293,6 +329,7 @@ done
 
 ln -sf "$RUNTIME/bin/ohdev" /data/tools/ohdev
 ln -sf "$RUNTIME/bin/ohapp" /data/tools/ohapp
+ln -sf "$RUNTIME/bin/ohsvc" /data/tools/ohsvc
 
 # Hook Ghostty's session wrapper while leaving /root/talk untouched.
 if [ -d "$GHOSTTY_DIR/root" ]; then
@@ -367,10 +404,14 @@ def cmd_build(args: argparse.Namespace) -> Path:
         (rt / "bin").mkdir(parents=True)
 
         build_ohdev_enter(rt / "bin/ohdev-enter")
+        build_static_cpp(HERE / "ohdev-toolchain.cpp", rt / "bin/ohdev-toolchain")
+        build_static_c(HERE / "ohsvc-run.c", rt / "bin/ohsvc-run")
         build_static_c(HERE / "ohapp-ctl.c", rt / "bin/ohapp-ctl")
         build_static_c(HERE / "ohpreview-relay.c", rt / "bin/ohpreview-relay")
         shutil.copy2(HERE / "ohdev", rt / "bin/ohdev")
         (rt / "bin/ohdev").chmod(0o755)
+        shutil.copy2(HERE / "ohsvc", rt / "bin/ohsvc")
+        (rt / "bin/ohsvc").chmod(0o755)
         shutil.copy2(HERE / "ohapp", rt / "bin/ohapp")
         (rt / "bin/ohapp").chmod(0o755)
 

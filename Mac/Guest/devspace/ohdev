@@ -95,7 +95,7 @@ cmd_init() {
     return 0
   fi
   uid=$(next_uid)
-  mkdir -p "$pdir/workspace" "$pdir/home/.cache/zig" "$pdir/app/state" "$pdir/app/releases" "$pdir/app/preview"
+  mkdir -p "$pdir/workspace" "$pdir/home/.cache/zig" "$pdir/home/.cache/npm" "$pdir/home/.cache/go/mod" "$pdir/home/.cache/go/build" "$pdir/home/.cache/pip" "$pdir/home/.cache/cargo" "$pdir/app/state" "$pdir/app/releases" "$pdir/app/preview" "$pdir/app/service"
   chmod 0755 "$pdir"
   chown 0:0 "$pdir"
   tmp_meta="$pdir/.meta.tmp.$$"
@@ -109,8 +109,8 @@ cmd_init() {
   fi
   chown -R "$uid:$uid" "$pdir/workspace" "$pdir/home" "$pdir/app"
   chmod 0700 "$pdir/workspace" "$pdir/home" "$pdir/app"
-  chmod 0700 "$pdir/home/.cache" "$pdir/home/.cache/zig"
-  chmod 0700 "$pdir/app/state" "$pdir/app/releases" "$pdir/app/preview"
+  chmod 0700 "$pdir/home/.cache" "$pdir/home/.cache/zig" "$pdir/home/.cache/npm" "$pdir/home/.cache/go" "$pdir/home/.cache/pip" "$pdir/home/.cache/cargo"
+  chmod 0700 "$pdir/app/state" "$pdir/app/releases" "$pdir/app/preview" "$pdir/app/service"
   chmod 0600 "$pdir/home/.gitconfig"
   printf 'initialized project %s (uid=%s, path=%s/workspace)\n' "$name" "$uid" "$pdir"
 }
@@ -184,6 +184,164 @@ cmd_disable() {
   printf 'dev workspace terminal entry disabled (Ghostty uses /root/talk)\n'
 }
 
+cmd_toolchains() {
+  require_runtime
+  [ -x "$RUNTIME/bin/ohdev-toolchain" ] || die "ohdev-toolchain missing at $RUNTIME/bin"
+  exec "$RUNTIME/bin/ohdev-toolchain" list "$RUNTIME/toolchains" "$RUNTIME/zig"
+}
+
+cmd_inspect() {
+  require_runtime
+  name="${1:-}"
+  valid_name "$name" || die "invalid project name '$name'"
+  [ -f "$PROJECTS/$name/meta" ] || die "project '$name' does not exist"
+  [ -x "$RUNTIME/bin/ohdev-toolchain" ] || die "ohdev-toolchain missing at $RUNTIME/bin"
+  "$RUNTIME/bin/ohdev-toolchain" apply "$name" "$PROJECTS/$name" "$RUNTIME/toolchains" "$RUNTIME/zig"
+}
+
+cmd_toolchain() {
+  require_runtime
+  [ $# -ge 3 ] || die "usage: ohdev toolchain <project> set <lang>=<version>"
+  name="$1"
+  act="$2"
+  spec="$3"
+  valid_name "$name" || die "invalid project name '$name'"
+  [ "$act" = "set" ] || die "usage: ohdev toolchain <project> set <lang>=<version>"
+  [ -f "$PROJECTS/$name/meta" ] || die "project '$name' does not exist"
+  exec "$RUNTIME/bin/ohdev-toolchain" set "$name" "$PROJECTS/$name" "$RUNTIME/toolchains" "$spec"
+}
+
+cmd_import() {
+  require_runtime
+  [ $# -ge 2 ] || die "usage: ohdev import <project> <git-url-or-source> [--branch <ref>] [--proxy <url>]"
+  name="$1"
+  src="$2"
+  shift 2
+  branch=""
+  proxy=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --branch) branch="${2:-}"; shift 2 ;;
+      --proxy) proxy="${2:-}"; shift 2 ;;
+      *) die "unknown option for import: $1" ;;
+    esac
+  done
+  cmd_init "$name"
+  pdir="$PROJECTS/$name"
+  repo_dest="/workspace/$name"
+  if [ ! -d "$pdir/workspace/$name/.git" ] && [ ! -d "$pdir/workspace/.git" ]; then
+    set -- "$RUNTIME/bin/ohdev-enter" --project "$name"
+    if [ -n "$proxy" ]; then
+      set -- "$@" --env "HTTP_PROXY=$proxy" --env "HTTPS_PROXY=$proxy" --env "ALL_PROXY=$proxy" --env "NO_PROXY=127.0.0.1,localhost"
+    fi
+    if [ -n "$branch" ]; then
+      "$@" -- git clone --branch "$branch" "$src" "$repo_dest"
+    else
+      "$@" -- git clone "$src" "$repo_dest"
+    fi
+  fi
+  if [ -x "$RUNTIME/bin/ohdev-toolchain" ]; then
+    "$RUNTIME/bin/ohdev-toolchain" apply "$name" "$pdir" "$RUNTIME/toolchains" "$RUNTIME/zig" || true
+  fi
+}
+
+cmd_prepare() {
+  require_runtime
+  name="${1:-}"
+  valid_name "$name" || die "invalid project name '$name'"
+  shift || true
+  proxy=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --proxy) proxy="${2:-}"; shift 2 ;;
+      *) die "unknown option for prepare: $1" ;;
+    esac
+  done
+  pdir="$PROJECTS/$name"
+  [ -f "$pdir/meta" ] || die "project '$name' does not exist"
+  [ -x "$RUNTIME/bin/ohdev-toolchain" ] || die "ohdev-toolchain missing at $RUNTIME/bin"
+  if [ ! -f "$pdir/profile.json" ]; then
+    if ! "$RUNTIME/bin/ohdev-toolchain" apply "$name" "$pdir" "$RUNTIME/toolchains" "$RUNTIME/zig" >/dev/null; then
+      printf 'ohdev prepare: toolchain or dependency requirements not met for %s:\n' "$name" >&2
+      cat "$pdir/profile.json" >&2
+      return 10
+    fi
+  elif grep -q '"ready":false' "$pdir/profile.json" 2>/dev/null; then
+    printf 'ohdev prepare: toolchain or dependency requirements not met for %s:\n' "$name" >&2
+    cat "$pdir/profile.json" >&2
+    return 10
+  fi
+  subdir=$(sed -n 's/.*"repo_subdir":"\([^"]*\)".*/\1/p' "$pdir/profile.json" | head -n 1)
+  [ -n "$subdir" ] || subdir="."
+  wd="/workspace"
+  [ "$subdir" = "." ] || wd="/workspace/$subdir"
+
+  set -- "$RUNTIME/bin/ohdev-enter" --project "$name" --workdir "$wd"
+  if [ -n "$proxy" ]; then
+    set -- "$@" --env "HTTP_PROXY=$proxy" --env "HTTPS_PROXY=$proxy" --env "ALL_PROXY=$proxy" --env "NO_PROXY=127.0.0.1,localhost"
+  fi
+  "$@" -- sh -eu -c '
+    nodedir="${NODE_GYP_NODEDIR:-${npm_config_nodedir:-}}"
+    if [ -z "$nodedir" ]; then
+      node_bin=$(command -v node 2>/dev/null || true)
+      if [ -n "$node_bin" ]; then
+        node_real=$(readlink -f "$node_bin" 2>/dev/null || printf "%s" "$node_bin")
+        cand_dir=$(dirname "$(dirname "$node_real")")/usr
+        [ -d "$cand_dir/include/node" ] && nodedir="$cand_dir"
+      fi
+    fi
+    nodedir_flag=""
+    if [ -n "$nodedir" ]; then
+      export NODE_GYP_NODEDIR="$nodedir"
+      export npm_config_nodedir="$nodedir"
+      nodedir_flag="--nodedir=$nodedir"
+    fi
+    if [ -f backend/package.json ] && [ -f client/package.json ]; then
+      (cd client && if [ -f package-lock.json ]; then npm ci; else npm install; fi && npm run build)
+      if [ -d backend/src ] && [ -d client/dist ]; then
+        mkdir -p backend/src/static
+        cp -r client/dist/* backend/src/static/
+      fi
+      (cd backend && if [ -f package-lock.json ]; then npm ci; else npm install; fi)
+      if [ -d backend/node_modules/sqlite3 ] && ! find backend/node_modules/sqlite3 -name "node_sqlite3.node" 2>/dev/null | grep -q .; then
+        (cd backend/node_modules/sqlite3 && ../.bin/node-gyp rebuild $nodedir_flag)
+      fi
+    elif [ -f package.json ]; then
+      if [ -f package-lock.json ]; then npm ci; else npm install; fi
+      if [ -d node_modules/sqlite3 ] && ! find node_modules/sqlite3 -name "node_sqlite3.node" 2>/dev/null | grep -q .; then
+        (cd node_modules/sqlite3 && ../.bin/node-gyp rebuild $nodedir_flag)
+      fi
+    elif [ -f go.mod ]; then
+      go mod download
+    elif [ -f requirements.txt ]; then
+      python3 -m pip install -r requirements.txt
+    elif [ -f Cargo.toml ]; then
+      cargo fetch
+    fi
+  '
+  printf 'prepared dependencies and caches for %s\n' "$name"
+}
+
+cmd_remove_config() {
+  require_runtime
+  name="${1:-}"
+  valid_name "$name" || die "invalid project name '$name'"
+  pdir="$PROJECTS/$name"
+  [ -d "$pdir" ] || die "project '$name' does not exist"
+  if [ -x "$RUNTIME/bin/ohsvc" ]; then
+    "$RUNTIME/bin/ohsvc" stop "$name" >/dev/null 2>&1 || true
+  fi
+  rm -f "$pdir/profile.json" "$pdir/toolchain.env"
+  rm -rf "$pdir/app/service"
+  if [ -f "$RUNTIME/active-web-preview" ]; then
+    cur=$(cat "$RUNTIME/active-web-preview" 2>/dev/null || true)
+    if [ "$cur" = "$name" ]; then
+      rm -f "$RUNTIME/active-web-preview"
+    fi
+  fi
+  printf 'removed runtime config and preview entry for %s; repo, lockfiles, and /app/state preserved\n' "$name"
+}
+
 cmd_status() {
   if [ -x "$RUNTIME/bin/ohdev-enter" ]; then
     printf 'runtime: installed (%s)\n' "$RUNTIME"
@@ -230,6 +388,9 @@ cmd_uninstall() {
   if [ -L /data/tools/ohapp ] || [ -f /data/tools/ohapp ]; then
     rm -f /data/tools/ohapp
   fi
+  if [ -L /data/tools/ohsvc ] || [ -f /data/tools/ohsvc ]; then
+    rm -f /data/tools/ohsvc
+  fi
   rm -rf "$RUNTIME"
   printf 'dev workspace runtime removed; projects preserved at %s\n' "$PROJECTS"
 }
@@ -238,6 +399,12 @@ usage() {
   printf '%s\n' \
     'Usage: ohdev <command> [args...]' \
     '  init <project>            Create isolated non-root project workspace' \
+    '  import <proj> <url>       Clone existing Git repo and detect toolchain/profile' \
+    '  inspect <project>         Inspect repo versions, lockfiles, and missing deps' \
+    '  prepare <project>         Prepare dependencies with repo lockfile and cache' \
+    '  toolchains                List installed ARM64 toolchains on device' \
+    '  toolchain <p> set k=v     Switch pinned toolchain version for one project' \
+    '  remove-config <project>   Undo: remove run config/preview entry, keep repo & data' \
     '  list                      List initialized projects' \
     '  use <project>             Select active project for Ghostty terminal' \
     '  enter [project]           Open interactive shell in project workspace' \
@@ -254,6 +421,12 @@ sub="${1:-}"
 shift
 case "$sub" in
   init) cmd_init "$@" ;;
+  import) cmd_import "$@" ;;
+  inspect) cmd_inspect "$@" ;;
+  prepare) cmd_prepare "$@" ;;
+  toolchains) cmd_toolchains "$@" ;;
+  toolchain) cmd_toolchain "$@" ;;
+  remove-config) cmd_remove_config "$@" ;;
   list) cmd_list "$@" ;;
   use) cmd_use "$@" ;;
   enter) cmd_enter "$@" ;;

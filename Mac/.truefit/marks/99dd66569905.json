@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Developers need to import existing CLI and full-stack Web repos onto OpenHarmony without Pad porting, resolve per-project toolchains under non-root UIDs, run loopback-only services with port conflict resolution, view live pages on device, and work offline.",
+  "source": "docs/adr/0014-fullstack-web-workspace-and-device-browser.md:3",
+  "why": "ADR problem statement describing user motivation"
+}

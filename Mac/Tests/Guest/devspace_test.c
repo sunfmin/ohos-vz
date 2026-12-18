@@ -168,12 +168,37 @@ static void test_path_and_symlink_containment(void) {
     rmdir(base);
 }
 
+static void test_toolchain_and_service_env_validation(void) {
+    assert(ohdev_valid_toolchain_path("/opt/toolchains/node/22.24.0/bin"));
+    assert(ohdev_valid_toolchain_path("/opt/toolchains/node/22.24.0/bin:/opt/toolchains/native/bin:/opt/zig"));
+    assert(!ohdev_valid_toolchain_path(""));
+    assert(!ohdev_valid_toolchain_path("/usr/bin"));
+    assert(!ohdev_valid_toolchain_path("/opt/toolchains/node/../etc"));
+    assert(!ohdev_valid_toolchain_path("/opt/toolchains/node/22/bin;id"));
+
+    assert(ohdev_valid_goroot("/opt/toolchains/go/1.24.13/usr/lib/go"));
+    assert(!ohdev_valid_goroot("/tmp/go"));
+    assert(!ohdev_valid_goroot("/opt/toolchains/go/../bad"));
+
+    assert(ohdev_valid_extra_env("PORT=3001"));
+    assert(ohdev_valid_extra_env("HOST=127.0.0.1"));
+    assert(ohdev_valid_extra_env("SQLITE_DB_LOCATION=/app/state/todo.db"));
+    assert(ohdev_valid_extra_env("SQLITE_DB_LOCATION=/tmp/test-todo.db"));
+    assert(ohdev_valid_extra_env("HTTPS_PROXY=http://127.0.0.1:17890"));
+    assert(!ohdev_valid_extra_env("LD_PRELOAD=/tmp/evil.so"));
+    assert(!ohdev_valid_extra_env("PATH=/tmp/evil"));
+    assert(!ohdev_valid_extra_env("SQLITE_DB_LOCATION=/etc/todos/todo.db"));
+    assert(!ohdev_valid_extra_env("SQLITE_DB_LOCATION=/app/state/../../etc/passwd"));
+    assert(!ohdev_valid_extra_env("PORT=3000;id"));
+}
+
 int main(void) {
     test_project_names();
     test_uid_ranges_and_devices();
     test_meta_parsing();
     test_env_whitelist();
     test_path_and_symlink_containment();
+    test_toolchain_and_service_env_validation();
     puts("guest devspace policy tests passed");
     return 0;
 }
