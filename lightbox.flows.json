@@ -52,6 +52,24 @@
       ]
     },
     {
+      "name": "Control per-project Agent permissions and audit on OpenHarmony",
+      "description": "A developer inspects trusted per-project permissions, remembers or revokes scoped rules, enforces stricter repo rules, and separates independent reversible system changes",
+      "steps": [
+        {
+          "name": "Inspect pending confirmation with scope and remember/cancel controls",
+          "description": "The confirmation card shows project identity, task ID, action category, target scope, and one-time, remember-in-project, reject, and cancel controls",
+          "screen": "agent-chat",
+          "state": "policy-approval"
+        },
+        {
+          "name": "Review project remembered rules, repo stricter policy, and audit log",
+          "description": "The policy center shows trusted project identity, remembered scoped rules with revoke actions, stricter repo rules with blocked escalation warnings, independent system rollback, and redacted audit reasons",
+          "screen": "agent-chat",
+          "state": "policy-audit"
+        }
+      ]
+    },
+    {
       "name": "Circle a UI issue to fix with AI and try in place",
       "description": "A developer circles a control on the running focus timer, confirms the cancellable local evidence preview, runs real Codex on device, and keeps or rolls back the live candidate in place",
       "steps": [

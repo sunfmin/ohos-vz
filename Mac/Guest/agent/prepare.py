@@ -17,6 +17,8 @@ DEVSPACE_DIR = GUEST_DIR / "devspace"
 
 GUARD_WRAPPERS = (
     "ohdev-sh",
+    "sh",
+    "bash",
     "git",
     "curl",
     "wget",
@@ -31,6 +33,8 @@ GUARD_WRAPPERS = (
     "aa",
     "hdc",
     "ohdev",
+    "ohagent",
+    "ohagent-ctl",
 )
 
 
@@ -108,7 +112,7 @@ if [ -x "$AGENT_RT/bin/ohagent-ctl" ]; then
 fi
 
 rm -rf "$AGENT_RT"
-mkdir -p "$AGENT_RT/bin"
+mkdir -p "$AGENT_RT/bin" "$AGENT_RT/guard-bin"
 cp "$SRC_DIR/runtime/agent/bin/ohdev-guard" "$AGENT_RT/bin/ohdev-guard"
 cp "$SRC_DIR/runtime/agent/bin/ohagentd" "$AGENT_RT/bin/ohagentd"
 cp "$SRC_DIR/runtime/agent/bin/ohagent" "$AGENT_RT/bin/ohagent"
@@ -116,7 +120,7 @@ cp "$SRC_DIR/runtime/agent/bin/ohagent-ctl" "$AGENT_RT/bin/ohagent-ctl"
 chmod 0755 "$AGENT_RT/bin/ohdev-guard" "$AGENT_RT/bin/ohagentd" "$AGENT_RT/bin/ohagent" "$AGENT_RT/bin/ohagent-ctl"
 
 for w in {wrappers_list}; do
-  ln -sf ohdev-guard "$AGENT_RT/bin/$w"
+  ln -sf ../bin/ohdev-guard "$AGENT_RT/guard-bin/$w"
 done
 
 if [ -d "$SRC_DIR/runtime/codex" ]; then

@@ -9,6 +9,8 @@ import {
   PendingConfirmationItem,
   PolicyRuleDisplay,
   ProjectSummary,
+  RememberedRuleItem,
+  SystemChangeItem,
   TaskDetail,
   TaskResponse,
   TaskSummary,
@@ -37,6 +39,8 @@ struct Home {
   @State private projects: ProjectSummary[] = []
   @State private tasks: TaskSummary[] = []
   @State private task: TaskDetail | null = null
+  @State private systemChanges: SystemChangeItem[] = []
+  @State private policyNotice: string = ''
   @State private running: boolean = false
   @State private daemonError: string = ''
   @State private promptText: string = ''
@@ -138,6 +142,7 @@ struct Home {
       if (resp.auth) this.auth = resp.auth
       this.projects = resp.projects ?? []
       this.tasks = resp.tasks ?? []
+      if (resp.system_changes) this.systemChanges = resp.system_changes
 
       const targetId = this.requestedTaskId.length > 0
         ? this.requestedTaskId
@@ -176,6 +181,7 @@ struct Home {
           setTimeout(() => { this.chatScroller.scrollEdge(Edge.Bottom) }, 60)
         }
       }
+      if (resp.system_changes) this.systemChanges = resp.system_changes
       this.running = resp.running === true
     } catch {
       this.daemonError = '读取任务失败'
@@ -193,6 +199,7 @@ struct Home {
       if (resp.ok && resp.task) {
         this.task = resp.task
         if (resp.auth) this.auth = resp.auth
+        if (resp.system_changes) this.systemChanges = resp.system_changes
         this.daemonError = ''
         this.refreshOverviewList()
       } else {
@@ -325,8 +332,104 @@ struct Home {
         action: action,
       }))) as TaskResponse
       if (resp.task) this.task = resp.task
+      if (!resp.ok && resp.error) {
+        this.policyNotice = resp.error
+      } else if (action === 'remember_project') {
+        this.policyNotice = '已在当前项目内记住该作用域规则，可随时撤销'
+      } else if (action === 'cancel') {
+        this.policyNotice = '已取消待确认操作，不会在稍后自动执行'
+      }
+      this.refreshOverviewList()
     } catch {
       // ignore
+    }
+  }
+
+  private setProjectRule(category: string, effect: string): void {
+    if (!this.task) return
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'set_project_rule',
+        task_id: this.task.task_id,
+        project: this.task.project,
+        category: category,
+        effect: effect,
+      }))) as TaskResponse
+      if (resp.task) this.task = resp.task
+      this.policyNotice = resp.ok ? `已更新项目基础规则：${category} -> ${this.effectLabel(effect)}` : (resp.error ?? '更新规则失败')
+      this.refreshOverviewList()
+    } catch {
+      this.policyNotice = '更新项目规则失败'
+    }
+  }
+
+  private nextConfigurableEffect(cur: string): string {
+    if (cur === 'allow') return 'ask'
+    if (cur === 'ask') return 'deny'
+    return 'allow'
+  }
+
+  private revokeProjectRule(ruleId: string): void {
+    if (!this.task) return
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'revoke_project_rule',
+        task_id: this.task.task_id,
+        project: this.task.project,
+        rule_id: ruleId,
+      }))) as TaskResponse
+      if (resp.task) this.task = resp.task
+      this.policyNotice = resp.ok ? '已撤销该记住规则，对下一条命令立即生效' : (resp.error ?? '撤销失败')
+      this.refreshOverviewList()
+    } catch {
+      this.policyNotice = '撤销规则失败'
+    }
+  }
+
+  private resetProjectPolicy(): void {
+    if (!this.task) return
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'reset_project_policy',
+        task_id: this.task.task_id,
+        project: this.task.project,
+      }))) as TaskResponse
+      if (resp.task) this.task = resp.task
+      this.policyNotice = resp.ok ? '已撤销全部持久规则，回到保守默认策略' : (resp.error ?? '重置策略失败')
+      this.refreshOverviewList()
+    } catch {
+      this.policyNotice = '重置策略失败'
+    }
+  }
+
+  private resolveSystemChange(changeId: string, action: string): void {
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'system_resolve_change',
+        change_id: changeId,
+        action: action,
+      }))) as TaskResponse
+      if (resp.system_changes) this.systemChanges = resp.system_changes
+      if (resp.task) this.task = resp.task
+      this.policyNotice = resp.ok
+        ? (action === 'approve_and_apply' ? '独立系统变更已生效并保存回退快照' : '已取消或拒绝系统变更')
+        : (resp.error ?? '处理系统变更失败')
+    } catch {
+      this.policyNotice = '处理系统变更异常'
+    }
+  }
+
+  private rollbackSystemChange(changeId: string): void {
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'system_rollback_change',
+        change_id: changeId,
+      }))) as TaskResponse
+      if (resp.system_changes) this.systemChanges = resp.system_changes
+      if (resp.task) this.task = resp.task
+      this.policyNotice = resp.ok ? '已回退系统变更并恢复变更前快照' : (resp.error ?? '回退失败')
+    } catch {
+      this.policyNotice = '回退系统变更异常'
     }
   }
 
@@ -419,19 +522,65 @@ struct Home {
     if (!this.task) return []
     const r = this.task.policy.rules
     return [
-      { key: 'read_only', label: '只读检查项目文件', effect: r.read_only },
-      { key: 'local_edit_exec', label: '本项目副本内编辑、构建与测试', effect: r.local_edit_exec },
-      { key: 'git_commit', label: '本地 Git 提交', effect: r.git_commit },
-      { key: 'external_write', label: '对外写入与 Git Push', effect: r.external_write },
-      { key: 'sensitive_resource', label: '越界路径与敏感凭据', effect: r.sensitive_resource },
-      { key: 'system_modify', label: '系统与应用管理操作', effect: r.system_modify },
+      { key: 'read_only', label: '只读检查项目文件', effect: r.read_only, configurable: true },
+      { key: 'local_edit_exec', label: '本地编辑、构建与测试', effect: r.local_edit_exec, configurable: true },
+      { key: 'git_commit', label: '本地 Git 提交', effect: r.git_commit, configurable: true },
+      { key: 'external_write', label: '外部写入与 Git Push', effect: r.external_write, configurable: true },
+      { key: 'sensitive_resource', label: '敏感资源与越界路径（硬边界）', effect: r.sensitive_resource, configurable: false },
+      { key: 'system_modify', label: '系统与规则修改（需独立授权）', effect: r.system_modify, configurable: false },
     ]
+  }
+
+  private activeRememberedRules(): RememberedRuleItem[] {
+    const list = this.task?.policy.remembered_rules ?? []
+    const out: RememberedRuleItem[] = []
+    for (let i = 0; i < list.length; i++) {
+      if (!list[i].revoked) out.push(list[i])
+    }
+    return out
+  }
+
+  private shortId(id?: string): string {
+    if (!id || id.length === 0) return 'pid-unknown'
+    return id.length > 14 ? id.substring(0, 14) : id
   }
 
   private effectLabel(effect: string): string {
     if (effect === 'allow') return '允许'
     if (effect === 'ask') return '需确认'
+    if (effect === 'revoked') return '已撤销'
+    if (effect === 'expired') return '已超时'
+    if (effect === 'cancelled') return '已取消'
     return '禁止'
+  }
+
+  private ruleSourceLabel(source?: string): string {
+    switch (source) {
+      case 'project_remembered': return '项目记住'
+      case 'one_time': return '仅本次'
+      case 'repo_stricter': return '仓库更严'
+      case 'scope_mismatch': return '作用域变更'
+      case 'system_separate': return '独立系统授权'
+      case 'hard_boundary': return '硬边界拦截'
+      case 'revoked': return '已撤销'
+      case 'timeout': return '超时失效'
+      case 'cancelled': return '用户取消'
+      case 'rejected': return '用户拒绝'
+      case 'project_base': return '项目规则'
+      default: return '默认策略'
+    }
+  }
+
+  private systemStatusLabel(status: string): string {
+    switch (status) {
+      case 'pending': return '待独立授权'
+      case 'applied': return '已生效（可回退）'
+      case 'rolled_back': return '已回退'
+      case 'rejected': return '已拒绝'
+      case 'cancelled': return '已取消'
+      case 'expired': return '已超时'
+      default: return status
+    }
   }
 
   private reversedAuditLog(): AuditEntry[] {
@@ -493,7 +642,7 @@ struct Home {
             }
           }
           if (this.task) {
-            Text(`项目 ${this.task.project} · 仓库 ${this.task.repo_name} · 分支 ${this.task.branch}${this.task.base_commit ? ' (' + this.task.base_commit + ')' : ''} · uid=${this.task.evidence.device_uid}`)
+            Text(`项目 ${this.task.project} (${this.shortId(this.task.policy.project_identity)}) · 仓库 ${this.task.repo_name} · 分支 ${this.task.branch}${this.task.base_commit ? ' (' + this.task.base_commit + ')' : ''} · uid=${this.task.evidence.device_uid}`)
               .fontSize(12)
               .fontColor(this.palette().textMuted)
               .maxLines(1)
@@ -528,7 +677,7 @@ struct Home {
           .fontSize(11)
           .fontWeight(FontWeight.Bold)
           .fontColor(this.palette().accentText)
-        Text('默认仅允许当前项目副本内读写、构建与测试 · 阻止越权路径、敏感凭据与对外写入')
+        Text(this.task?.policy.summary_zh ?? '默认仅允许当前项目副本内读写、构建与测试 · 阻止越权路径、敏感凭据与对外写入')
           .fontSize(11)
           .fontColor(this.palette().textMuted)
           .layoutWeight(1)
@@ -650,13 +799,34 @@ struct Home {
         ForEach(this.task.pending_confirmations.filter((c: PendingConfirmationItem) => c.status === 'pending'),
           (c: PendingConfirmationItem) => {
             Column({ space: 6 }) {
-              Text(`待确认操作 · ${c.category_zh}`)
-                .fontSize(13)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(this.palette().warn)
+              Row({ space: 6 }) {
+                Text(`待确认操作 · ${c.category_zh}`)
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.palette().warn)
+                  .layoutWeight(1)
+                Text('取消或超时不自动执行')
+                  .fontSize(10)
+                  .fontColor(this.palette().textMuted)
+              }
+              .width('100%')
+
+              Text(`项目：${c.project ?? this.task?.project ?? ''} (${this.shortId(c.project_identity ?? this.task?.policy.project_identity)}) · 任务：${c.task_id ?? this.task?.task_id ?? ''}`)
+                .fontSize(11)
+                .fontColor(this.palette().textMuted)
+                .width('100%')
+
+              Text(`影响范围：${c.scope ?? this.task?.policy.workspace_root ?? ''}`)
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.palette().text)
+                .width('100%')
+
               Text(c.reason)
                 .fontSize(12)
                 .fontColor(this.palette().text)
+                .width('100%')
+
               Text(c.command)
                 .fontSize(12)
                 .fontFamily('monospace')
@@ -665,14 +835,8 @@ struct Home {
                 .width('100%')
                 .backgroundColor(this.palette().codeBg)
                 .borderRadius(8)
-              Row({ space: 8 }) {
-                Button('拒绝')
-                  .height(34)
-                  .fontSize(12)
-                  .fontColor(this.palette().danger)
-                  .backgroundColor(this.palette().dangerBg)
-                  .borderRadius(8)
-                  .onClick(() => this.resolveConfirmation(c.id, 'reject'))
+
+              Row({ space: 6 }) {
                 Button('仅本次允许')
                   .height(34)
                   .fontSize(12)
@@ -680,7 +844,31 @@ struct Home {
                   .backgroundColor(this.palette().accent)
                   .borderRadius(8)
                   .onClick(() => this.resolveConfirmation(c.id, 'approve_once'))
+                if (c.rememberable !== false) {
+                  Button('项目内记住')
+                    .height(34)
+                    .fontSize(12)
+                    .fontColor(this.palette().ok)
+                    .backgroundColor(this.palette().okBg)
+                    .borderRadius(8)
+                    .onClick(() => this.resolveConfirmation(c.id, 'remember_project'))
+                }
+                Button('拒绝')
+                  .height(34)
+                  .fontSize(12)
+                  .fontColor(this.palette().danger)
+                  .backgroundColor(this.palette().dangerBg)
+                  .borderRadius(8)
+                  .onClick(() => this.resolveConfirmation(c.id, 'reject'))
+                Button('取消')
+                  .height(34)
+                  .fontSize(12)
+                  .fontColor(this.palette().text)
+                  .backgroundColor(this.palette().surface)
+                  .borderRadius(8)
+                  .onClick(() => this.resolveConfirmation(c.id, 'cancel'))
               }
+              .width('100%')
             }
             .alignItems(HorizontalAlign.Start)
             .width('100%')
@@ -688,7 +876,7 @@ struct Home {
             .backgroundColor(this.palette().warnBg)
             .border({ width: 1, color: this.palette().warn })
             .borderRadius(12)
-          }, (c: PendingConfirmationItem) => c.id + c.status)
+          }, (c: PendingConfirmationItem) => `${c.id}-${c.status}-${c.scope_branch ?? ''}`)
       }
       .width('100%')
     }
@@ -1105,34 +1293,101 @@ struct Home {
   policyPane() {
     Scroll() {
       Column({ space: 10 }) {
-        Column({ space: 8 }) {
-          Text('共享项目策略与执行边界')
-            .fontSize(14)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(this.palette().text)
-          Text(this.task?.policy.summary_zh ?? '默认仅允许在当前项目副本内读写、构建和测试。')
+        if (this.policyNotice.length > 0) {
+          Text(this.policyNotice)
             .fontSize(12)
-            .fontColor(this.palette().textMuted)
+            .fontColor(this.palette().accentText)
+            .padding(10)
+            .width('100%')
+            .backgroundColor(this.palette().accentBg)
+            .borderRadius(10)
+        }
 
-          ForEach(this.policyRulesList(), (rule: PolicyRuleDisplay) => {
-            Row() {
-              Text(rule.label)
-                .fontSize(13)
-                .fontColor(this.palette().text)
-                .layoutWeight(1)
-              Text(this.effectLabel(rule.effect))
+        // Section 1: Trusted project identity & 6-category boundary rules
+        Column({ space: 8 }) {
+          Row() {
+            Text('项目授权策略（按可信身份生效）')
+              .fontSize(14)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.palette().text)
+              .layoutWeight(1)
+            Button('恢复默认')
+              .height(28)
+              .fontSize(11)
+              .fontColor(this.palette().danger)
+              .backgroundColor(this.palette().dangerBg)
+              .borderRadius(8)
+              .onClick(() => this.resetProjectPolicy())
+          }
+          .width('100%')
+
+          if (this.task) {
+            Text(`项目 ${this.task.project} · 仓库 ${this.task.repo_name} · 可信身份 ${this.shortId(this.task.policy.project_identity)} · 分支 ${this.task.branch}`)
+              .fontSize(11)
+              .fontColor(this.palette().accentText)
+              .width('100%')
+            Text('同名仓库按可信身份隔离，策略不互通；切分支或改目标后自动重新校验作用域。')
+              .fontSize(11)
+              .fontColor(this.palette().textMuted)
+              .width('100%')
+          }
+
+          if (this.task?.policy.repo_overlay?.found) {
+            Column({ space: 4 }) {
+              Text(`已遵守更严格的仓库规则 (${this.task.policy.repo_overlay.source_path})`)
                 .fontSize(11)
                 .fontWeight(FontWeight.Bold)
-                .fontColor(rule.effect === 'allow' ? this.palette().ok
-                  : rule.effect === 'ask' ? this.palette().warn : this.palette().danger)
-                .backgroundColor(rule.effect === 'allow' ? this.palette().okBg
-                  : rule.effect === 'ask' ? this.palette().warnBg : this.palette().dangerBg)
-                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                .borderRadius(8)
+                .fontColor(this.palette().warn)
+              if (this.task.policy.repo_overlay.protected_branches.length > 0) {
+                Text(`受保护分支：${this.task.policy.repo_overlay.protected_branches.join(', ')}`)
+                  .fontSize(11)
+                  .fontColor(this.palette().textMuted)
+              }
+              if (this.task.policy.repo_overlay.escalation_warnings.length > 0) {
+                ForEach(this.task.policy.repo_overlay.escalation_warnings, (w: string, i: number) => {
+                  Text(`已阻止自行提权：${w}`)
+                    .fontSize(11)
+                    .fontColor(this.palette().danger)
+                }, (w: string, i: number) => `warn-${i}-${w}`)
+              }
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+            .padding(8)
+            .backgroundColor(this.palette().warnBg)
+            .borderRadius(8)
+          }
+
+          ForEach(this.policyRulesList(), (rule: PolicyRuleDisplay) => {
+            Row({ space: 6 }) {
+              Text(rule.label)
+                .fontSize(12)
+                .fontColor(this.palette().text)
+                .layoutWeight(1)
+              if (rule.configurable) {
+                Button(this.effectLabel(rule.effect))
+                  .height(26)
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(rule.effect === 'allow' ? this.palette().ok
+                    : rule.effect === 'ask' ? this.palette().warn : this.palette().danger)
+                  .backgroundColor(rule.effect === 'allow' ? this.palette().okBg
+                    : rule.effect === 'ask' ? this.palette().warnBg : this.palette().dangerBg)
+                  .borderRadius(8)
+                  .onClick(() => this.setProjectRule(rule.key, this.nextConfigurableEffect(rule.effect)))
+              } else {
+                Text('锁定禁止')
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.palette().danger)
+                  .backgroundColor(this.palette().dangerBg)
+                  .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                  .borderRadius(8)
+              }
             }
             .width('100%')
-            .padding({ top: 6, bottom: 6 })
-          }, (rule: PolicyRuleDisplay) => rule.key)
+            .padding({ top: 4, bottom: 4 })
+          }, (rule: PolicyRuleDisplay) => `${rule.key}-${rule.effect}`)
         }
         .alignItems(HorizontalAlign.Start)
         .width('100%')
@@ -1141,8 +1396,139 @@ struct Home {
         .border({ width: 1, color: this.palette().border })
         .borderRadius(12)
 
+        // Section 2: Remembered project rules (inspectable & revocable immediately)
         Column({ space: 6 }) {
-          Text(`执行审计记录 (${this.task?.audit_log.length ?? 0})`)
+          Text(`本项目已记住规则 (${this.activeRememberedRules().length})`)
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.palette().text)
+          if (this.activeRememberedRules().length === 0) {
+            Text('当前无持久记住规则，按单项目保守默认策略执行。')
+              .fontSize(12)
+              .fontColor(this.palette().textMuted)
+          } else {
+            ForEach(this.activeRememberedRules(), (rr: RememberedRuleItem) => {
+              Row({ space: 8 }) {
+                Column({ space: 2 }) {
+                  Text(`${rr.category_zh} · 分支 ${rr.scope_branch}`)
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.palette().text)
+                  Text(`作用域：${rr.scope_target || rr.scope_workspace}`)
+                    .fontSize(11)
+                    .fontFamily('monospace')
+                    .fontColor(this.palette().textMuted)
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+                Button('撤销')
+                  .height(30)
+                  .fontSize(11)
+                  .fontColor(this.palette().danger)
+                  .backgroundColor(this.palette().dangerBg)
+                  .borderRadius(8)
+                  .onClick(() => this.revokeProjectRule(rr.rule_id))
+              }
+              .width('100%')
+              .padding(8)
+              .backgroundColor(this.palette().surfaceAlt)
+              .borderRadius(8)
+            }, (rr: RememberedRuleItem) => `${rr.rule_id}-${rr.revoked}`)
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .padding(12)
+        .backgroundColor(this.palette().surface)
+        .border({ width: 1, color: this.palette().border })
+        .borderRadius(12)
+
+        // Section 3: Independent system change authorization & rollback
+        Column({ space: 6 }) {
+          Text(`独立系统变更与回退 (${this.systemChanges.length})`)
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.palette().text)
+          Text('普通项目许可不能修改系统；系统变更独立审批、自动保存快照并支持回退。')
+            .fontSize(11)
+            .fontColor(this.palette().textMuted)
+          if (this.systemChanges.length === 0) {
+            Text('暂无待审批或已应用的系统变更。')
+              .fontSize(12)
+              .fontColor(this.palette().textMuted)
+          } else {
+            ForEach(this.systemChanges, (sc: SystemChangeItem) => {
+              Column({ space: 4 }) {
+                Row({ space: 6 }) {
+                  Text(sc.title)
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.palette().text)
+                    .layoutWeight(1)
+                  Text(this.systemStatusLabel(sc.status))
+                    .fontSize(11)
+                    .fontColor(sc.status === 'applied' ? this.palette().ok
+                      : sc.status === 'pending' ? this.palette().warn : this.palette().textMuted)
+                }
+                .width('100%')
+                Text(`影响范围：${sc.scope}`)
+                  .fontSize(11)
+                  .fontColor(this.palette().textMuted)
+                Text(`回退方案：${sc.rollback_plan}`)
+                  .fontSize(11)
+                  .fontColor(this.palette().textMuted)
+                if (sc.status === 'pending') {
+                  Row({ space: 6 }) {
+                    Button('独立批准并应用')
+                      .height(30)
+                      .fontSize(11)
+                      .fontColor('#FFFFFF')
+                      .backgroundColor(this.palette().accent)
+                      .borderRadius(8)
+                      .onClick(() => this.resolveSystemChange(sc.change_id, 'approve_and_apply'))
+                    Button('拒绝')
+                      .height(30)
+                      .fontSize(11)
+                      .fontColor(this.palette().danger)
+                      .backgroundColor(this.palette().dangerBg)
+                      .borderRadius(8)
+                      .onClick(() => this.resolveSystemChange(sc.change_id, 'reject'))
+                    Button('取消')
+                      .height(30)
+                      .fontSize(11)
+                      .fontColor(this.palette().text)
+                      .backgroundColor(this.palette().surface)
+                      .borderRadius(8)
+                      .onClick(() => this.resolveSystemChange(sc.change_id, 'cancel'))
+                  }
+                } else if (sc.status === 'applied' && sc.rollback_available) {
+                  Button('一键回退系统快照')
+                    .height(30)
+                    .fontSize(11)
+                    .fontColor(this.palette().danger)
+                    .backgroundColor(this.palette().dangerBg)
+                    .borderRadius(8)
+                    .onClick(() => this.rollbackSystemChange(sc.change_id))
+                }
+              }
+              .alignItems(HorizontalAlign.Start)
+              .width('100%')
+              .padding(8)
+              .backgroundColor(this.palette().surfaceAlt)
+              .borderRadius(8)
+            }, (sc: SystemChangeItem) => `${sc.change_id}-${sc.status}-${sc.rollback_available}`)
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .padding(12)
+        .backgroundColor(this.palette().surface)
+        .border({ width: 1, color: this.palette().border })
+        .borderRadius(12)
+
+        // Section 4: Redacted human-readable audit log
+        Column({ space: 6 }) {
+          Text(`审核与拦截记录 (${this.task?.audit_log.length ?? 0})`)
             .fontSize(14)
             .fontWeight(FontWeight.Bold)
             .fontColor(this.palette().text)
@@ -1153,25 +1539,37 @@ struct Home {
           } else {
             ForEach(this.reversedAuditLog(), (entry: AuditEntry, idx: number) => {
               Column({ space: 3 }) {
-                Row() {
+                Row({ space: 6 }) {
                   Text(entry.category_zh)
                     .fontSize(12)
                     .fontWeight(FontWeight.Bold)
                     .fontColor(this.palette().text)
                     .layoutWeight(1)
+                  Text(this.ruleSourceLabel(entry.rule_source))
+                    .fontSize(10)
+                    .fontColor(this.palette().accentText)
+                    .backgroundColor(this.palette().accentBg)
+                    .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                    .borderRadius(6)
                   Text(this.effectLabel(entry.effect))
                     .fontSize(11)
+                    .fontWeight(FontWeight.Bold)
                     .fontColor(entry.effect === 'allow' ? this.palette().ok
                       : entry.effect === 'ask' ? this.palette().warn : this.palette().danger)
                 }
                 .width('100%')
                 Text(entry.reason)
                   .fontSize(11)
-                  .fontColor(this.palette().textMuted)
+                  .fontColor(this.palette().text)
+                if (entry.scope.length > 0) {
+                  Text(`范围：${entry.scope}`)
+                    .fontSize(10)
+                    .fontColor(this.palette().textMuted)
+                }
                 Text(entry.command)
                   .fontSize(11)
                   .fontFamily('monospace')
-                  .fontColor(this.palette().text)
+                  .fontColor(this.palette().textMuted)
               }
               .alignItems(HorizontalAlign.Start)
               .width('100%')
@@ -1188,20 +1586,20 @@ struct Home {
         .border({ width: 1, color: this.palette().border })
         .borderRadius(12)
 
-        // Project selector for binding a new independent task
+        // Section 5: Project selector showing distinct trusted identities
         Column({ space: 6 }) {
-          Text('项目工作区切换')
+          Text('项目工作区切换（按可信身份隔离）')
             .fontSize(14)
             .fontWeight(FontWeight.Bold)
             .fontColor(this.palette().text)
           ForEach(this.projects, (proj: ProjectSummary) => {
             Row() {
               Column({ space: 2 }) {
-                Text(proj.name)
+                Text(`${proj.name} · 仓库 ${proj.repo_name ?? proj.repo_subdir}`)
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.palette().text)
-                Text(`分支 ${proj.branch} · uid=${proj.uid} · ${proj.default_test_cmd || '自定义测试'}`)
+                Text(`身份 ${this.shortId(proj.project_identity)} · 分支 ${proj.branch} · uid=${proj.uid} · 记住 ${proj.remembered_rules_count ?? 0} 条`)
                   .fontSize(11)
                   .fontColor(this.palette().textMuted)
               }
@@ -1219,7 +1617,7 @@ struct Home {
             .padding(8)
             .backgroundColor(this.palette().surfaceAlt)
             .borderRadius(8)
-          }, (proj: ProjectSummary) => proj.name)
+          }, (proj: ProjectSummary) => `${proj.name}-${proj.project_identity ?? ''}-${proj.remembered_rules_count ?? 0}`)
         }
         .alignItems(HorizontalAlign.Start)
         .width('100%')

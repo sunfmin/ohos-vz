@@ -14,8 +14,11 @@ public:
     static std::string redact(const std::string& input) {
         if (input.empty()) return input;
         std::string s = input;
+        s = redact_pem_blocks(s);
         s = redact_json_secret_fields(s);
+        s = redact_url_credentials(s);
         s = redact_env_assignments(s);
+        s = redact_cli_secret_flags(s);
         s = redact_bearer_tokens(s);
         s = redact_jwt_tokens(s);
         s = redact_prefixed_keys(s);
@@ -141,9 +144,119 @@ private:
         return out;
     }
 
+    static std::string redact_pem_blocks(const std::string& in) {
+        const std::string begin_marker = "-----BEGIN ";
+        const std::string priv_suffix = "PRIVATE KEY-----";
+        std::string out;
+        out.reserve(in.size());
+        size_t i = 0;
+        while (i < in.size()) {
+            size_t pos = in.find(begin_marker, i);
+            if (pos == std::string::npos) {
+                out.append(in, i, std::string::npos);
+                break;
+            }
+            size_t line_end = in.find('\n', pos);
+            size_t hdr_len = (line_end == std::string::npos) ? (in.size() - pos) : (line_end - pos);
+            std::string hdr = in.substr(pos, hdr_len);
+            if (hdr.find(priv_suffix) != std::string::npos) {
+                out.append(in, i, pos - i);
+                out += "[REDACTED_PRIVATE_KEY]";
+                size_t end_pos = in.find("-----END ", pos + begin_marker.size());
+                if (end_pos != std::string::npos) {
+                    size_t end_tail = in.find("-----", end_pos + 9);
+                    i = (end_tail != std::string::npos) ? (end_tail + 5) : in.size();
+                } else {
+                    i = in.size();
+                }
+            } else {
+                out.append(in, i, (pos - i) + begin_marker.size());
+                i = pos + begin_marker.size();
+            }
+        }
+        return out;
+    }
+
+    static std::string redact_url_credentials(const std::string& in) {
+        static const char* const kSchemes[] = {"https://", "http://", "ssh://", "git://", "ftp://"};
+        std::string out;
+        out.reserve(in.size());
+        size_t i = 0;
+        while (i < in.size()) {
+            bool matched = false;
+            for (const char* scheme : kSchemes) {
+                size_t slen = std::char_traits<char>::length(scheme);
+                if (i + slen < in.size() && in.compare(i, slen, scheme) == 0) {
+                    size_t start = i + slen;
+                    size_t j = start;
+                    size_t at_pos = std::string::npos;
+                    while (j < in.size() && !std::isspace(static_cast<unsigned char>(in[j])) &&
+                           in[j] != '/' && in[j] != '\'' && in[j] != '"' && in[j] != ')' && in[j] != ';') {
+                        if (in[j] == '@') {
+                            at_pos = j;
+                            break;
+                        }
+                        ++j;
+                    }
+                    if (at_pos != std::string::npos && at_pos > start) {
+                        std::string userinfo = in.substr(start, at_pos - start);
+                        if (userinfo.find(':') != std::string::npos || userinfo.size() >= 12) {
+                            out.append(scheme, slen);
+                            out += "[REDACTED_CRED]@";
+                            i = at_pos + 1;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!matched) out.push_back(in[i++]);
+        }
+        return out;
+    }
+
+    static std::string redact_cli_secret_flags(const std::string& in) {
+        static const char* const kFlags[] = {
+            "--password=", "--token=", "--api-key=", "--secret=",
+            "--password ", "--token ", "--api-key ", "--secret ",
+            "Authorization: ", "authorization: "
+        };
+        std::string out;
+        out.reserve(in.size());
+        size_t i = 0;
+        while (i < in.size()) {
+            bool matched = false;
+            for (const char* flag : kFlags) {
+                size_t flen = std::char_traits<char>::length(flag);
+                if (i + flen <= in.size() && in.compare(i, flen, flag) == 0) {
+                    out.append(flag, flen);
+                    out += "[REDACTED]";
+                    i += flen;
+                    if (i < in.size() && (in[i] == '"' || in[i] == '\'')) {
+                        char q = in[i++];
+                        while (i < in.size() && in[i] != q) ++i;
+                        if (i < in.size()) ++i;
+                    } else {
+                        while (i < in.size() && !std::isspace(static_cast<unsigned char>(in[i])) &&
+                               in[i] != ';' && in[i] != '&' && in[i] != '|' && in[i] != ')' &&
+                               in[i] != '"' && in[i] != '\'') {
+                            ++i;
+                        }
+                    }
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) out.push_back(in[i++]);
+        }
+        return out;
+    }
+
     static std::string redact_env_assignments(const std::string& in) {
         static const char* const kVars[] = {
-            "OPENAI_API_KEY=", "CODEX_API_KEY=", "CODEX_ACCESS_TOKEN=", "AUTHORIZATION="
+            "OPENAI_API_KEY=", "CODEX_API_KEY=", "CODEX_ACCESS_TOKEN=", "AUTHORIZATION=",
+            "GITHUB_TOKEN=", "GH_TOKEN=", "API_KEY=", "ACCESS_TOKEN=",
+            "REFRESH_TOKEN=", "PASSWORD=", "SECRET=", "PRIVATE_KEY="
         };
         std::string out;
         out.reserve(in.size());
