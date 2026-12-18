@@ -2,20 +2,20 @@
   "suites": {
     "openharmony-kit": {
       "prod_lines": 438,
-      "test_lines": 299,
-      "tests": 24,
+      "test_lines": 304,
+      "tests": 25,
       "failures": 0,
       "test_seconds": 0.013,
-      "covered_lines": 355,
-      "uncovered_lines": 8
+      "covered_lines": 358,
+      "uncovered_lines": 5
     }
   },
   "loosened": [],
   "kept": [],
   "measured": {
     "openharmony-kit": {
-      "uncovered_lines": 8,
-      "test_seconds": 0.013
+      "uncovered_lines": 5,
+      "test_seconds": 0.035
     }
   }
 }

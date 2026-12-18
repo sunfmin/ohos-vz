@@ -17,3 +17,9 @@ import Foundation
     #expect(stream.receive(Data("COPY invalid!\n".utf8)) == [])
     #expect(Terminal.paste(String(repeating: "a", count: 65537)) == nil)
 }
+
+@Test func terminalVisibilityTogglesTheGuestHelperWindow() {
+    #expect(Desktop.terminalVisible(true) == "ohterm show")
+    #expect(Desktop.terminalVisible(false) == "ohterm hide")
+    #expect(Desktop.configureTerminal.contains("ohterm()"))
+}
