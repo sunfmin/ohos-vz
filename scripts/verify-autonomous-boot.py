@@ -14,6 +14,8 @@ Tests four independent phases on isolated APFS clones (never touches user data o
   5. Legacy Mac VM undo check: disable-autonomous + stock vendor.img restores TCP HDC & Mac path.
 """
 
+from __future__ import annotations
+
 import argparse
 import base64
 import json

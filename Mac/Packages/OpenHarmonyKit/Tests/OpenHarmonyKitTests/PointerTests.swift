@@ -102,6 +102,7 @@ import Testing
     #expect(Desktop.key(code: 51, text: "\u{7f}") == "echo K 2055 >&4")
     #expect(Desktop.systemHome == "echo K 1 >&4")
     #expect(Desktop.back == "echo K 2 >&4")
+    #expect(Desktop.capture == "echo C >&3")
     #expect(Desktop.startup(token: "abcd").contains(">&4") == false)
 }
 

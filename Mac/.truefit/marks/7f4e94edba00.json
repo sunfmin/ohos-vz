@@ -1,6 +1,6 @@
 {
   "mark": "not",
   "sentence": "Isolated APFS clones of factory Oniro 7.0 ARM64 (`Linux 6.6.101`, 4 vCPU, 4 GiB RAM; simulator only, hardware untested) via `factorium worker exclusive`:",
-  "source": "docs/adr/0009-autonomous-device-cold-boot.md:20",
+  "source": "docs/adr/0011-autonomous-device-cold-boot.md:20",
   "why": "measurement environment header in ADR"
 }

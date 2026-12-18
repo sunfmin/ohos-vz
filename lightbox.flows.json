@@ -92,6 +92,66 @@
           "state": "kept"
         }
       ]
+    },
+    {
+      "name": "Coordinate parallel Agent tasks and hand off evidence on OpenHarmony",
+      "description": "A developer dispatches same-repo and cross-repo parallel Agent tasks from the Coordinator, enters any Agent with its own isolated copy and terminal, resolves same-file conflicts and validated cross-project evidence handoffs, and recovers cleanly after forced interruption",
+      "steps": [
+        {
+          "name": "Dispatch and monitor parallel tasks from the Coordinator",
+          "description": "The Coordinator surfaces tasks waiting on human decisions with explicit reasons alongside real-time progress, same-repo and cross-repo badges, and per-task controls",
+          "screen": "coordinator",
+          "state": "parallel-board"
+        },
+        {
+          "name": "Resolve same-file conflicts and validated cross-project handoffs",
+          "description": "Conflicting edits display real unified diffs and explicit preservation choices without silent overwrites, while cross-project evidence handoffs validate source, scope, and permission before delivery",
+          "screen": "coordinator",
+          "state": "conflict-and-handoff"
+        },
+        {
+          "name": "Take over an individual Agent and its isolated terminal",
+          "description": "Entering any Agent shows its isolated branch, dedicated terminal, real test exit codes, git diff, recovery brief, and a one-tap return to the Coordinator",
+          "screen": "coordinator",
+          "state": "task-takeover"
+        },
+        {
+          "name": "Recover cleanly after forced interrupt or Coordinator disable",
+          "description": "After forced interruption or Undo disabling Coordinator dispatch, tasks reconnect to their original isolated workspaces with zero replayed commands and preserved authorization state",
+          "screen": "coordinator",
+          "state": "failure-recovered"
+        }
+      ]
+    },
+    {
+      "name": "Capture a region and speak Chinese from any OpenHarmony app",
+      "description": "A developer triggers the system capture entry via touch, pen, or shortcut from any app, crops only the selected region, speaks or types Chinese instructions, confirms recipient project or ask-only routing, and returns to the original app",
+      "steps": [
+        {
+          "name": "Select a sub-region on the frozen foreground app",
+          "description": "The full-bleed system overlay freezes the foreground app for touch or pen region selection without defaulting to full-screen upload",
+          "screen": "system-capture",
+          "state": "selecting"
+        },
+        {
+          "name": "Confirm cropped evidence, Chinese voice transcript, and recipient project",
+          "description": "The pre-send sheet shows only the cropped thumbnail, app version, optional confirmed recent actions, editable Chinese speech transcript, and matched project or ask-only routing",
+          "screen": "system-capture",
+          "state": "confirm-handoff"
+        },
+        {
+          "name": "Confirm cropped evidence on a second independent app",
+          "description": "The system entry crops only the selected card on MemoBoard while excluding out-of-region private text and routes to the matching project across orientations and themes",
+          "screen": "system-capture",
+          "state": "confirm-second-app"
+        },
+        {
+          "name": "Review handoff result and return to the original app",
+          "description": "After confirmation the cropped evidence is handed off to the bound project and the user returns directly to the original app with live state intact",
+          "screen": "system-capture",
+          "state": "submitted"
+        }
+      ]
     }
   ]
 }

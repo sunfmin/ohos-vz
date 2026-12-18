@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Build, install, or uninstall the non-privileged OpenHarmony dev workspace."""
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import io

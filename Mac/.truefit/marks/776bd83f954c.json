@@ -1,6 +1,6 @@
 {
   "mark": "not",
   "sentence": "**VZ test host**: `virtio_blk`, `virtio_net` NAT, `virtio_gpu`, `virtio_rng`, read-only `hvc0`; `hdcd`, host proxy, `ohvz-desktop`, `hvc0` input, `hvc1` bridge, `revtun`, and Mac menus stay off.",
-  "source": "docs/adr/0009-autonomous-device-cold-boot.md:15",
+  "source": "docs/adr/0011-autonomous-device-cold-boot.md:15",
   "why": "board-support boundary description enforced by ohdev-doctor and autonomous_boot_test.c rather than Swift OpenHarmonyKit"
 }

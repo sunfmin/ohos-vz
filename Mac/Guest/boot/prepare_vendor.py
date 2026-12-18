@@ -6,6 +6,8 @@ a copy of stock vendor.img (or vendor-audio.img) without touching the original i
 Undo: boot the original vendor.img or vendor-audio.img; /data/dev/projects and apps stay intact.
 """
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
