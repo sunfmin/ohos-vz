@@ -26,8 +26,181 @@ export interface TaskSummary {
   project_identity?: string
   repo_name: string
   branch: string
+  task_branch?: string
+  isolated_workspace?: boolean
+  coordinator_managed?: boolean
   status: string
+  running?: boolean
+  needs_human?: boolean
+  waiting_reason?: string
   updated_at: number
+}
+
+export interface TerminalEntryItem {
+  seq: number
+  command: string
+  cwd: string
+  exit_code: number
+  output: string
+  elapsed_ms: number
+  timestamp_ms: number
+  policy_blocked: boolean
+}
+
+export interface ScreenshotRefItem {
+  path: string
+  caption: string
+  sha256: string
+  selected: boolean
+}
+
+export interface HandoffVersionItem {
+  branch: string
+  commit: string
+  release: string
+  artifact_sha256: string
+}
+
+export interface HandoffChecksItem {
+  permission_ok: boolean
+  permission_note: string
+  source_ok: boolean
+  source_note: string
+  scope_ok: boolean
+  scope_note: string
+}
+
+export interface EvidenceHandoffItem {
+  handoff_id: string
+  source_project: string
+  source_project_identity: string
+  source_task_id: string
+  target_project: string
+  target_project_identity: string
+  target_task_id: string
+  cross_project: boolean
+  screenshots: ScreenshotRefItem[]
+  repro_steps: string[]
+  version: HandoffVersionItem
+  summary: string
+  checks: HandoffChecksItem
+  status: string
+  reason: string
+  created_at: number
+  resolved_at: number
+}
+
+export interface FileConflictItem {
+  conflict_id: string
+  project: string
+  project_identity: string
+  repo_name: string
+  file_path: string
+  task_a_id: string
+  task_a_title: string
+  task_a_branch: string
+  task_b_id: string
+  task_b_title: string
+  task_b_branch: string
+  diff_a: string
+  diff_b: string
+  compare_diff: string
+  status: string
+  resolution_note: string
+  backup_path: string
+  created_at: number
+  resolved_at: number
+}
+
+export interface CoordinatorMessageItem {
+  seq: number
+  role: string
+  title: string
+  text: string
+  related_task_id: string
+  timestamp_ms: number
+}
+
+export interface RecoveryBriefItem {
+  goal: string
+  decisions: string[]
+  remaining_items: string[]
+  evidence_summary: string
+  workspace_copy_dir: string
+  task_branch: string
+  workspace_reconnected: boolean
+  auth_state_preserved: boolean
+  policy_summary: string
+  remembered_rules_count: number
+  pending_confirmations_count: number
+  completed_steps_count: number
+  replayed_commands_on_recovery: number
+}
+
+export interface CoordinatorCounts {
+  total: number
+  running: number
+  waiting_human: number
+  completed: number
+  failed: number
+  cancelled: number
+  unresolved_conflicts: number
+  pending_handoffs: number
+}
+
+export interface CoordinatorTaskCard {
+  task_id: string
+  title: string
+  goal: string
+  project: string
+  project_identity: string
+  repo_name: string
+  branch: string
+  task_branch: string
+  isolated_workspace: boolean
+  workspace_copy_dir: string
+  workspace_path: string
+  workspace_reconnected: boolean
+  terminal_id: string
+  terminal_cwd: string
+  terminal_commands_count: number
+  status: string
+  running: boolean
+  needs_human: boolean
+  waiting_reason: string
+  baseline_exit_code: number
+  final_exit_code: number
+  commands_run: number
+  completed_steps_count: number
+  pending_confirmations_count: number
+  attached_evidence_count: number
+  decisions_count: number
+  same_repo_peers: number
+  dispatch_kind: string
+  unresolved_conflicts_count: number
+  pending_handoffs_count: number
+  modified_files: string[]
+  real_progress_summary: string
+  recovery_brief: RecoveryBriefItem
+  updated_at: number
+}
+
+export interface CoordinatorResponse {
+  ok: boolean
+  error?: string
+  error_code?: string
+  coordinator_enabled?: boolean
+  active_task_id?: string
+  auth?: AuthInfo
+  counts?: CoordinatorCounts
+  needs_human_tasks?: CoordinatorTaskCard[]
+  tasks?: CoordinatorTaskCard[]
+  messages?: CoordinatorMessageItem[]
+  handoffs?: EvidenceHandoffItem[]
+  conflicts?: FileConflictItem[]
+  projects?: ProjectSummary[]
+  system_changes?: SystemChangeItem[]
+  dispatched_task_ids?: string[]
 }
 
 export interface PolicyRules {
@@ -220,6 +393,24 @@ export interface TaskDetail {
   next_seq: number
   completed_steps_count: number
   pending_confirmations_count: number
+  coordinator_managed?: boolean
+  isolated_workspace?: boolean
+  task_copy_id?: string
+  workspace_copy_dir?: string
+  task_branch?: string
+  goal?: string
+  decisions?: string[]
+  remaining_items?: string[]
+  waiting_reason?: string
+  needs_human?: boolean
+  terminal_id?: string
+  terminal_cwd?: string
+  terminal_history?: TerminalEntryItem[]
+  attached_evidence?: EvidenceHandoffItem[]
+  modified_files?: string[]
+  workspace_reconnected?: boolean
+  replayed_commands_on_recovery?: number
+  recovery_brief?: RecoveryBriefItem
   policy: PolicyInfo
   evidence: EvidenceInfo
   active_handoff?: SelectionHandoffInfo
@@ -234,6 +425,7 @@ export interface OverviewResponse {
   ok: boolean
   error?: string
   error_code?: string
+  coordinator_enabled?: boolean
   auth?: AuthInfo
   active_task_id?: string
   projects?: ProjectSummary[]
@@ -246,10 +438,21 @@ export interface TaskResponse {
   error?: string
   error_code?: string
   running?: boolean
+  coordinator_enabled?: boolean
   skipped_duplicate?: boolean
   task?: TaskDetail
   auth?: AuthInfo
   message?: string
+  output?: string
+  exit_code?: number
+  workspace_reconnected?: boolean
+  replayed_commands?: number
+  auth_state_preserved?: boolean
+  recovery_brief?: RecoveryBriefItem
+  conflicts?: FileConflictItem[]
+  conflict?: FileConflictItem
+  handoff?: EvidenceHandoffItem
+  entry?: TerminalEntryItem
   system_changes?: SystemChangeItem[]
 }
 

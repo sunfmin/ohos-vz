@@ -45,6 +45,9 @@ clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/agent_test.cpp" -o 
 clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/selection_handoff_test.cpp" -o "$out/selection_handoff_test"
 "$out/selection_handoff_test"
 
+clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/coordinator_test.cpp" -o "$out/coordinator_test"
+"$out/coordinator_test" "$out/ohdev-guard"
+
 # Check syntax of guest POSIX shell scripts without executing them.
 for script in \
 	"$mac/Guest/build.sh" \
@@ -62,7 +65,7 @@ for script in \
 done
 
 # Check syntax of guest Python preparation scripts without writing __pycache__ into the tree.
-python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" "$mac/Guest/devspace/prepare.py" "$mac/Guest/agent/prepare.py" "$mac/Tests/standins/codex-standin" "$mac/../scripts/verify-circle-to-fix.py" <<'PY'
+python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" "$mac/Guest/devspace/prepare.py" "$mac/Guest/agent/prepare.py" "$mac/Tests/standins/codex-standin" "$mac/../scripts/verify-circle-to-fix.py" "$mac/../scripts/verify-coordinator-handoff.py" <<'PY'
 import os
 import py_compile
 import sys
