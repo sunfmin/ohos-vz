@@ -20,6 +20,11 @@ clang -std=c11 -Wall -Wextra -Werror -O2 "$here/devspace_test.c" -o "$out/devspa
 clang -std=c11 -Wall -Wextra -Werror -O2 "$here/app_release_test.c" -o "$out/app_release_test"
 "$out/app_release_test"
 
+clang -std=c11 -Wall -Wextra -Werror -O2 "$here/hap_policy_test.c" -o "$out/hap_policy_test"
+"$out/hap_policy_test"
+
+clang -std=c11 -Wall -Wextra -Werror -O2 "$mac/Guest/devspace/ohhap-ctl.c" -o "$out/ohhap-ctl"
+
 clang++ -std=c++17 -Wall -Wextra -Werror -O2 "$mac/Guest/agent/ohdev-guard.cpp" -o "$out/ohdev-guard"
 "$out/ohdev-guard" --check "zig build test" >/dev/null
 if "$out/ohdev-guard" --check "git push origin main" >/dev/null 2>&1; then
@@ -76,6 +81,7 @@ for script in \
 	"$mac/Guest/devspace/ohdev" \
 	"$mac/Guest/devspace/ohsvc" \
 	"$mac/Guest/devspace/ohapp" \
+	"$mac/Guest/devspace/ohhap" \
 	"$mac/Guest/ghostty/enter" \
 	"$mac/Guest/ghostty/launch" \
 	"$mac/Guest/ghostty/session" \
@@ -86,7 +92,7 @@ for script in \
 done
 
 # Check syntax of guest Python preparation scripts without writing __pycache__ into the tree.
-python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" "$mac/Guest/boot/prepare_vendor.py" "$mac/Guest/devspace/prepare.py" "$mac/Guest/devspace/prepare-toolchains.py" "$mac/Guest/agent/prepare.py" "$mac/Tests/standins/codex-standin" "$mac/Tests/standins/whisper-standin" "$mac/../scripts/verify-circle-to-fix.py" "$mac/../scripts/verify-coordinator-handoff.py" "$mac/../scripts/verify-dev-desktop.py" "$mac/../scripts/verify-system-capture-voice.py" "$mac/../scripts/verify-autonomous-boot.py" "$mac/../scripts/verify-lockscreen-power.py" "$mac/../scripts/verify-fullstack.py" <<'PY'
+python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" "$mac/Guest/boot/prepare_vendor.py" "$mac/Guest/devspace/prepare.py" "$mac/Guest/devspace/prepare-toolchains.py" "$mac/Guest/devspace/prepare_ohsdk.py" "$mac/Guest/agent/prepare.py" "$mac/Tests/standins/codex-standin" "$mac/Tests/standins/whisper-standin" "$mac/../scripts/verify-circle-to-fix.py" "$mac/../scripts/verify-coordinator-handoff.py" "$mac/../scripts/verify-dev-desktop.py" "$mac/../scripts/verify-system-capture-voice.py" "$mac/../scripts/verify-autonomous-boot.py" "$mac/../scripts/verify-lockscreen-power.py" "$mac/../scripts/verify-native-arkui.py" "$mac/../scripts/verify-fullstack.py" <<'PY'
 import os
 import py_compile
 import sys
@@ -176,5 +182,51 @@ PY
 if command -v zig >/dev/null 2>&1; then
 	(cd "$mac/Guest/devspace/focus-timer" && zig build test --cache-dir "$out/focus-zig-cache")
 	echo "focus-timer zig unit tests passed"
+fi
+python3 -B - "$mac/Guest/devspace" <<'PY'
+import importlib.util
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+devspace_dir = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("ohsdk_prepare", devspace_dir / "prepare_ohsdk.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+assert mod.should_ignore_sdk_entry("build-mac")
+assert mod.should_ignore_sdk_entry("libhilog.dylib")
+assert not mod.should_ignore_sdk_entry("ark_utils.js")
+assert mod.should_ignore_hvigor_entry("resolver.darwin-arm64.node")
+assert not mod.should_ignore_hvigor_entry("resolver.linux-arm64-musl.node")
+assert not mod.should_ignore_hvigor_entry("win32.js")
+
+with tempfile.TemporaryDirectory() as tmp:
+    bare = Path(tmp) / "native-arkui.git"
+    mod.build_native_arkui_bare_repo(bare)
+    assert (bare / "HEAD").is_file()
+    files = subprocess.check_output(
+        ["git", "--git-dir", str(bare), "ls-tree", "-r", "--name-only", "main"],
+        text=True,
+    ).splitlines()
+    for needed in (
+        "AppScope/app.json5",
+        "build-profile.json5",
+        "entry/src/main/module.json5",
+        "entry/src/main/ets/entryability/EntryAbility.ets",
+        "entry/src/main/ets/model/WorkshopModel.ets",
+        "entry/src/main/ets/pages/Index.ets",
+        "tests/model.test.mjs",
+    ):
+        assert needed in files, f"missing {needed} in native-arkui.git"
+    inst = Path(tmp) / "install.sh"
+    mod.write_install_script(inst)
+    subprocess.run(["sh", "-n", str(inst)], check=True)
+print("guest ohsdk packaging checks passed")
+PY
+if command -v node >/dev/null 2>&1; then
+	node --test "$mac/Guest/devspace/native-arkui/tests/model.test.mjs"
+	echo "native-arkui unit tests passed"
 fi
 echo "guest script syntax checks passed"

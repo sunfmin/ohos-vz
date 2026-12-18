@@ -1,0 +1,5 @@
+{
+  "mark": "not",
+  "sentence": "Gaps: optional ark_aot_compiler, panda_guard, previewer, and C++ NDK clang remain x86_64-only upstream; on Oniro 7.0, hvc0 console has AccessToken=0 so bm/snapshot_display require an hdcd-backed shell AccessToken while build, test, packaging, and signing run completely off-HDC inside ohdev.",
+  "source": "docs/adr/0015-on-device-arkui-hap-toolchain.md:23"
+}

@@ -226,6 +226,48 @@
       ]
     },
     {
+      "name": "Build, test, install, try, and roll back a native ArkUI app on OpenHarmony",
+      "description": "A developer builds, unit-tests, signs, verifies, installs, trials, keeps, and rolls back a standalone ArkUI Stage-model HAP entirely inside the ARM64 OpenHarmony device while preserving user data and a single desktop tile",
+      "steps": [
+        {
+          "name": "Install the on-device built stable ArkUI app",
+          "description": "The standalone ArkUI app built and signed inside non-privileged ohdev runs with persisted counter and notes in light and dark modes",
+          "screen": "native-arkui",
+          "state": "stable-built"
+        },
+        {
+          "name": "Verify a single launcher entry on Home",
+          "description": "Installing, updating, and rolling back the test bundle maintains exactly one launcher tile without duplicating or altering protected apps",
+          "screen": "native-arkui",
+          "state": "single-launcher-tile"
+        },
+        {
+          "name": "Try an on-device UI edit as a candidate HAP",
+          "description": "Modifying the headline and version inside ohdev rebuilds, signs, verifies, and installs v1.0.2 with a candidate trial banner while preserving private app data",
+          "screen": "native-arkui",
+          "state": "candidate-trial"
+        },
+        {
+          "name": "Roll back to the previous verified stable HAP",
+          "description": "Rolling back downgrades cleanly to v1.0.1 through native bm install while retaining private user data and the single desktop tile",
+          "screen": "native-arkui",
+          "state": "rolled-back"
+        },
+        {
+          "name": "Keep the promoted update across reboot and orientations",
+          "description": "Keeping v1.0.2 persists across portrait and landscape reboots in both light and dark modes with counter and notes intact",
+          "screen": "native-arkui",
+          "state": "kept"
+        },
+        {
+          "name": "Reject corrupted, unsigned, mismatched, protected, or broken updates",
+          "description": "Invalid packages and broken builds are blocked with actionable Chinese reasons while keeping the stable v1.0.2 installation and user data intact",
+          "screen": "native-arkui",
+          "state": "failure-rejected"
+        }
+      ]
+    },
+    {
       "name": "Develop and inspect a full-stack Web service on OpenHarmony",
       "description": "A developer imports an existing full-stack Web repo inside the non-privileged workspace, monitors loopback service status and logs, opens the live local page in the on-device browser, circles an element to fix with Codex, and handles service failures safely",
       "steps": [

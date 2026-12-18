@@ -1,0 +1,5 @@
+{
+  "mark": "not",
+  "sentence": "Package an optional read-only ARM64 runtime (`Mac/Guest/devspace/prepare_ohsdk.py`) at `/data/dev/runtime/ohsdk`, mounted read-only at `/opt/ohsdk` inside `ohdev-enter` (`uid 50001..59999`), combining pinned Alpine aarch64 Node.js (v26.15.0) + OpenJDK 17 (17.0.21.1), Hvigor 6.26.8 (linux-arm64-musl oxc-resolver), API 26 ArkTS SDK jars, and static aarch64-linux-musl restool, es2abc, and syscap_tool built from Apache-2.0 OpenHarmony 7.0 sources.",
+  "source": "docs/adr/0015-on-device-arkui-hap-toolchain.md:7"
+}

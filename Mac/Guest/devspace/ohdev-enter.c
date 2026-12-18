@@ -308,7 +308,9 @@ static void resolve_exec_path(const char *cmd, bool agent_guard, const char *tc_
         }
     }
     static const char *const std_dirs[] = {
-        "/opt/dev/bin", "/opt/zig", "/opt/codex/bin", "/usr/bin", "/bin"
+        "/opt/ohsdk/bin", "/opt/ohsdk/usr/lib/jvm/java-17-openjdk/bin",
+        "/opt/ohsdk/usr/bin", "/opt/dev/bin", "/opt/zig", "/opt/codex/bin",
+        "/usr/bin", "/bin"
     };
     for (size_t i = 0; i < sizeof(std_dirs) / sizeof(std_dirs[0]); ++i) {
         int n = snprintf(out, out_sz, "%s/%s", std_dirs[i], cmd);
@@ -501,18 +503,20 @@ int main(int argc, char **argv) {
     }
 
     char tools_dir[PATH_MAX], zig_dir[PATH_MAX], sources_dir[PATH_MAX], mnt_dir[PATH_MAX];
-    char codex_dir[PATH_MAX], agent_dir[PATH_MAX], toolchains_dir[PATH_MAX], shared_cache_dir[PATH_MAX];
+    char codex_dir[PATH_MAX], agent_dir[PATH_MAX], toolchains_dir[PATH_MAX], shared_cache_dir[PATH_MAX], ohsdk_dir[PATH_MAX];
     join_path(tools_dir, sizeof(tools_dir), host_root, "/data/dev/runtime/tools/usr");
     join_path(zig_dir, sizeof(zig_dir), host_root, "/data/dev/runtime/zig");
     join_path(codex_dir, sizeof(codex_dir), host_root, "/data/dev/runtime/codex");
     join_path(agent_dir, sizeof(agent_dir), host_root, "/data/dev/runtime/agent");
     join_path(toolchains_dir, sizeof(toolchains_dir), host_root, "/data/dev/runtime/toolchains");
     join_path(shared_cache_dir, sizeof(shared_cache_dir), host_root, "/data/dev/cache");
+    join_path(ohsdk_dir, sizeof(ohsdk_dir), host_root, "/data/dev/runtime/ohsdk");
     join_path(sources_dir, sizeof(sources_dir), host_root, "/data/dev/sources");
     join_path(mnt_dir, sizeof(mnt_dir), host_root, "/data/dev/runtime/.mnt");
     if (!is_real_dir(tools_dir)) die_msg("dev tools runtime missing");
     if (!is_real_dir(zig_dir)) die_msg("zig runtime missing");
     if (!is_real_dir(mnt_dir)) die_msg("runtime mountpoint missing");
+    bool has_ohsdk = is_real_dir(ohsdk_dir);
 
     char tc_env_rel[PATH_MAX], tc_env_path[PATH_MAX];
     char tc_path[512] = "";
@@ -533,9 +537,9 @@ int main(int argc, char **argv) {
     }
 
     const char *caller_term = getenv("TERM");
-    char env_storage[64][256];
-    char *envp[64];
-    int env_count = ohdev_build_env(project, caller_term, env_storage, 64, envp);
+    char env_storage[80][256];
+    char *envp[80];
+    int env_count = ohdev_build_env(project, caller_term, env_storage, 80, envp);
     if (env_count < 0) {
         die_msg("failed to construct clean environment");
     }
@@ -549,21 +553,36 @@ int main(int argc, char **argv) {
         envp[env_count] = env_storage[env_count];
         env_count++;
     }
-    // Build PATH honoring per-project toolchain selection while keeping agent guard first.
+    if (has_ohsdk) {
+        static const char *const kOhSdkEnv[] = {
+            "JAVA_HOME=/opt/ohsdk/usr/lib/jvm/java-17-openjdk",
+            "NODE_HOME=/opt/ohsdk/usr",
+            "DEVECO_SDK_HOME=/opt/ohsdk/sdk",
+            "OHOS_BASE_SDK_HOME=/opt/ohsdk/sdk",
+            "HVIGOR_USER_HOME=/home/dev/.hvigor",
+            "NODE_PATH=/opt/ohsdk/node_modules:/opt/ohsdk/hvigor/hvigor/node_modules:/opt/ohsdk/hvigor/hvigor-ohos-plugin/node_modules",
+            "LD_LIBRARY_PATH=/opt/ohsdk/usr/lib:/opt/ohsdk/lib:/opt/ohsdk/usr/lib/jvm/java-17-openjdk/lib:/opt/ohsdk/usr/lib/jvm/java-17-openjdk/lib/server",
+            "ICU_DATA=/opt/ohsdk/usr/share/icu/78.3",
+            "NODE_ICU_DATA=/opt/ohsdk/usr/share/icu/78.3",
+            "TZ=UTC",
+        };
+        for (size_t oi = 0; oi < sizeof(kOhSdkEnv) / sizeof(kOhSdkEnv[0]) && env_count + 1 < 76; ++oi) {
+            snprintf(env_storage[env_count], 256, "%s", kOhSdkEnv[oi]);
+            envp[env_count] = env_storage[env_count];
+            env_count++;
+        }
+    }
+    // Build PATH honoring per-project toolchain selection and optional OHOS SDK while keeping agent guard first.
     {
         char full_path[512];
-        if (agent_guard) {
-            if (tc_path[0]) {
-                snprintf(full_path, sizeof(full_path),
-                         "PATH=/opt/agent/guard-bin:/opt/codex/bin:%s:/opt/dev/bin:/opt/zig:/usr/bin:/bin",
-                         tc_path);
-            } else {
-                snprintf(full_path, sizeof(full_path),
-                         "PATH=/opt/agent/guard-bin:/opt/codex/bin:/opt/dev/bin:/opt/zig:/usr/bin:/bin");
-            }
-        } else if (tc_path[0]) {
-            snprintf(full_path, sizeof(full_path),
-                     "PATH=%s:/opt/dev/bin:/opt/zig:/usr/bin:/bin", tc_path);
+        const char *guard_pfx = agent_guard ? "/opt/agent/guard-bin:/opt/codex/bin:" : "";
+        const char *ohsdk_seg = has_ohsdk ? "/opt/ohsdk/bin:/opt/ohsdk/usr/lib/jvm/java-17-openjdk/bin:/opt/ohsdk/usr/bin:" : "";
+        if (tc_path[0]) {
+            snprintf(full_path, sizeof(full_path), "PATH=%s%s:%s/opt/dev/bin:/opt/zig:/usr/bin:/bin",
+                     guard_pfx, tc_path, ohsdk_seg);
+        } else if (agent_guard || has_ohsdk) {
+            snprintf(full_path, sizeof(full_path), "PATH=%s%s/opt/dev/bin:/opt/zig:/usr/bin:/bin",
+                     guard_pfx, ohsdk_seg);
         } else {
             full_path[0] = '\0';
         }
@@ -608,25 +627,37 @@ int main(int argc, char **argv) {
             "PIP_CACHE_DIR=/home/dev/.cache/pip",
             "CARGO_HOME=/home/dev/.cache/cargo",
         };
-        for (size_t ci = 0; ci < sizeof(kCacheEnvs) / sizeof(kCacheEnvs[0]) && env_count < 60; ++ci) {
+        for (size_t ci = 0; ci < sizeof(kCacheEnvs) / sizeof(kCacheEnvs[0]) && env_count < 74; ++ci) {
             snprintf(env_storage[env_count], 256, "%s", kCacheEnvs[ci]);
             envp[env_count] = env_storage[env_count];
             env_count++;
         }
-        if (tc_goroot[0] && env_count < 60) {
+        if (tc_goroot[0] && env_count < 74) {
             snprintf(env_storage[env_count], 256, "GOROOT=%s", tc_goroot);
             envp[env_count] = env_storage[env_count];
             env_count++;
         }
-        if (tc_pyhome[0] && env_count < 60) {
+        if (tc_pyhome[0] && env_count < 74) {
             snprintf(env_storage[env_count], 256, "PYTHONHOME=%s", tc_pyhome);
             envp[env_count] = env_storage[env_count];
             env_count++;
         }
-        if (tc_lib_path[0] && env_count < 60) {
-            snprintf(env_storage[env_count], 256, "LD_LIBRARY_PATH=/usr/lib:/lib:%s", tc_lib_path);
-            envp[env_count] = env_storage[env_count];
-            env_count++;
+        if (tc_lib_path[0]) {
+            bool merged_ld = false;
+            for (int ei = 0; ei < env_count; ++ei) {
+                if (strncmp(envp[ei], "LD_LIBRARY_PATH=", 16) == 0) {
+                    char prev[256];
+                    snprintf(prev, sizeof(prev), "%s", env_storage[ei] + 16);
+                    snprintf(env_storage[ei], 256, "LD_LIBRARY_PATH=/usr/lib:/lib:%s:%s", tc_lib_path, prev);
+                    merged_ld = true;
+                    break;
+                }
+            }
+            if (!merged_ld && env_count < 74) {
+                snprintf(env_storage[env_count], 256, "LD_LIBRARY_PATH=/usr/lib:/lib:%s", tc_lib_path);
+                envp[env_count] = env_storage[env_count];
+                env_count++;
+            }
         }
     }
     if (codex_auth_dir) {
@@ -638,7 +669,7 @@ int main(int argc, char **argv) {
         snprintf(proxy_path, sizeof(proxy_path), "%s/proxy", codex_auth_dir);
         if (read_small_file(proxy_path, proxy_buf, sizeof(proxy_buf))) {
             trim_whitespace(proxy_buf);
-            if (valid_proxy_url(proxy_buf) && env_count + 8 < 62) {
+            if (valid_proxy_url(proxy_buf) && env_count + 8 < 78) {
                 static const char *const kProxyKeys[] = {
                     "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"
                 };
@@ -656,7 +687,7 @@ int main(int argc, char **argv) {
             }
         }
     }
-    for (int ei = 0; ei < extra_env_count && env_count < 63; ++ei) {
+    for (int ei = 0; ei < extra_env_count && env_count < 79; ++ei) {
         snprintf(env_storage[env_count], 256, "%s", extra_envs[ei]);
         envp[env_count] = env_storage[env_count];
         env_count++;
@@ -721,7 +752,7 @@ int main(int argc, char **argv) {
     char dst[PATH_MAX], src[PATH_MAX];
     const char *skeleton[] = {
         "bin", "lib", "usr", "opt", "opt/dev", "opt/zig", "opt/codex", "opt/agent",
-        "opt/toolchains", "opt/cache",
+        "opt/toolchains", "opt/cache", "opt/ohsdk",
         "etc", "dev", "proc", "run", "tmp", "home", "home/dev", "workspace"
     };
     for (size_t i = 0; i < sizeof(skeleton) / sizeof(skeleton[0]); ++i) {
@@ -755,6 +786,10 @@ int main(int argc, char **argv) {
     if (is_real_dir(shared_cache_dir)) {
         snprintf(dst, sizeof(dst), "%s/opt/cache", mnt_dir);
         bind_mount(shared_cache_dir, dst, true);
+    }
+    if (has_ohsdk) {
+        snprintf(dst, sizeof(dst), "%s/opt/ohsdk", mnt_dir);
+        bind_mount(ohsdk_dir, dst, true);
     }
 
     if (is_real_dir(sources_dir)) {

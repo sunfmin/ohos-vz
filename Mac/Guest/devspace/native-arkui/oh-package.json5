@@ -1,0 +1,7 @@
+{
+  "modelVersion": "26.0.0",
+  "name": "native-arkui",
+  "version": "1.0.1",
+  "description": "Standalone on-device OpenHarmony ArkUI workshop app",
+  "dependencies": {}
+}

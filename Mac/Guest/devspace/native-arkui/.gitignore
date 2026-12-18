@@ -1,0 +1,7 @@
+.hvigor/
+entry/build/
+entry/.cxx/
+oh_modules/
+entry/oh_modules/
+build/
+.DS_Store
