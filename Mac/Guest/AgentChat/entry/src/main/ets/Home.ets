@@ -11,9 +11,12 @@ import {
   DiffLineItem,
   EvidenceHandoffItem,
   FileConflictItem,
+  LockScreenTaskSlot,
   OverviewResponse,
   PendingConfirmationItem,
   PolicyRuleDisplay,
+  PowerEventItem,
+  PowerStatusInfo,
   ProjectSummary,
   RememberedRuleItem,
   ScreenshotRefItem,
@@ -63,10 +66,12 @@ struct Home {
   @State private coordMessages: CoordinatorMessageItem[] = []
   @State private coordConflicts: FileConflictItem[] = []
   @State private coordHandoffs: EvidenceHandoffItem[] = []
-  @State private coordRightTab: string = 'conflicts'  // conflicts | log
-  @State private coordPortraitTab: string = 'board'   // board | conflicts | log
+  @State private coordRightTab: string = 'power'       // power | conflicts | log
+  @State private coordPortraitTab: string = 'board'    // board | power | conflicts | log
   @State private coordPromptInput: string = ''
   @State private coordNotice: string = ''
+  @State private powerStatus: PowerStatusInfo | null = null
+  @State private powerNotice: string = ''
 
   @State private auth: AuthInfo = {
     configured: false,
@@ -130,7 +135,10 @@ struct Home {
     } else if (this.requestedMode === 'task') {
       this.viewMode = 'task'
     }
-    if (this.requestedPanel === 'conflicts') {
+    if (this.requestedPanel === 'power') {
+      this.coordRightTab = 'power'
+      this.coordPortraitTab = 'power'
+    } else if (this.requestedPanel === 'conflicts') {
       this.coordRightTab = 'conflicts'
       this.coordPortraitTab = 'conflicts'
     } else if (this.requestedPanel === 'log' || this.requestedPanel === 'dispatch') {
@@ -218,6 +226,7 @@ struct Home {
       this.coordHandoffs = resp.handoffs ?? []
       this.projects = resp.projects ?? []
       if (resp.system_changes) this.systemChanges = resp.system_changes
+      if (resp.power) this.powerStatus = resp.power
     } catch {
       this.daemonError = '解析总管状态失败'
     }
@@ -238,6 +247,7 @@ struct Home {
       this.projects = resp.projects ?? []
       this.tasks = resp.tasks ?? []
       if (resp.system_changes) this.systemChanges = resp.system_changes
+      if (resp.power) this.powerStatus = resp.power
 
       if (!this.coordinatorEnabled) {
         this.viewMode = 'task'
@@ -288,6 +298,7 @@ struct Home {
         }
       }
       if (resp.system_changes) this.systemChanges = resp.system_changes
+      if (resp.power) this.powerStatus = resp.power
       this.running = resp.running === true
     } catch {
       this.daemonError = '读取任务失败'
@@ -762,9 +773,118 @@ struct Home {
     }
   }
 
+  private isLockPrivacyActive(): boolean {
+    if (!this.powerStatus) return false
+    return this.powerStatus.lock_screen_summary.privacy_hidden === true
+  }
+
+  private toggleRunToCompletion(taskId: string, curEnabled: boolean): void {
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'set_task_run_to_completion',
+        task_id: taskId,
+        enabled: !curEnabled,
+      }))) as TaskResponse
+      if (resp.power) this.powerStatus = resp.power
+      if (resp.task && this.task && this.task.task_id === taskId) this.task = resp.task
+      this.powerNotice = resp.ok
+        ? (!curEnabled
+          ? `已仅对 ${taskId} 开启『跑到完成』（其他任务不受放开，服从低电量/温控/系统休眠）`
+          : `已关闭 ${taskId} 的『跑到完成』例外`)
+        : (resp.error ?? '更新单项例外失败')
+      this.refreshCoordinator()
+    } catch {
+      this.powerNotice = '更新单项例外异常'
+    }
+  }
+
+  private resumePausedTask(taskId: string): void {
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'resume_task',
+        task_id: taskId,
+      }))) as TaskResponse
+      if (resp.power) this.powerStatus = resp.power
+      if (resp.task && this.task && this.task.task_id === taskId) this.task = resp.task
+      this.powerNotice = resp.ok
+        ? `已从检查点恢复任务 ${taskId}（已完成步骤不重放）`
+        : (resp.error ?? '当前供电/系统限制暂不允许恢复')
+      this.refreshCoordinator()
+    } catch {
+      this.powerNotice = '恢复任务异常'
+    }
+  }
+
+  private toggleBackgroundContinue(): void {
+    const cur = this.powerStatus?.policy.background_continue_enabled !== false
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'set_background_continue',
+        enabled: !cur,
+      }))) as TaskResponse
+      if (resp.power) this.powerStatus = resp.power
+      this.powerNotice = resp.message ?? (!cur ? '已重新开启后台续跑' : '已关闭后台续跑（Undo）')
+      this.refreshCoordinator()
+    } catch {
+      this.powerNotice = '切换后台续跑策略异常'
+    }
+  }
+
+  private unlockFromLockScreen(): void {
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'report_power_event',
+        event: 'screen_unlock',
+        origin: 'simulated',
+      }))) as TaskResponse
+      if (resp.power) this.powerStatus = resp.power
+      this.refreshAll()
+    } catch {
+      this.daemonError = '解锁请求失败'
+    }
+  }
+
+  private telemetryOriginLabel(origin: string): string {
+    switch (origin) {
+      case 'real_hardware': return '真实硬件数据'
+      case 'vm_simulated': return 'VM 模拟事件'
+      case 'mixed_real_and_simulated': return '真实硬件 + VM 模拟分列'
+      default: return '无硬件电源节点'
+    }
+  }
+
+  private powerSourceLabel(src: string): string {
+    if (src === 'ac') return '接电供电'
+    if (src === 'battery') return '电池供电'
+    return '供电未知'
+  }
+
+  private thermalLabel(lvl: string): string {
+    switch (lvl) {
+      case 'normal': return '温度正常'
+      case 'warm': return '温度偏高'
+      case 'hot': return '过热暂停'
+      case 'critical': return '严重过热'
+      default: return '温控未上报'
+    }
+  }
+
+  private reversedPowerEvents(): PowerEventItem[] {
+    const list = this.powerStatus?.events ?? []
+    const out: PowerEventItem[] = []
+    for (let i = list.length - 1; i >= 0; i--) {
+      out.push(list[i])
+    }
+    return out
+  }
+
   private statusLabel(status: string): string {
     switch (status) {
       case 'running': return '执行中'
+      case 'draining_to_pause': return '收尾中→暂停'
+      case 'paused_power': return '供电暂停'
+      case 'paused_suspend': return '休眠暂停'
+      case 'paused_manual': return '已暂停'
       case 'completed': return '已完成'
       case 'failed': return '失败'
       case 'cancelled': return '已停止'
@@ -782,9 +902,13 @@ struct Home {
     switch (status) {
       case 'completed': return p.ok
       case 'running': return p.accent
+      case 'draining_to_pause':
+      case 'paused_power':
+      case 'paused_manual':
       case 'waiting_confirm':
       case 'waiting_conflict':
       case 'waiting_handoff': return p.warn
+      case 'paused_suspend':
       case 'auth_required':
       case 'failed':
       case 'disconnected': return p.danger
@@ -797,9 +921,13 @@ struct Home {
     switch (status) {
       case 'completed': return p.okBg
       case 'running': return p.accentBg
+      case 'draining_to_pause':
+      case 'paused_power':
+      case 'paused_manual':
       case 'waiting_confirm':
       case 'waiting_conflict':
       case 'waiting_handoff': return p.warnBg
+      case 'paused_suspend':
       case 'auth_required':
       case 'failed':
       case 'disconnected': return p.dangerBg
@@ -1043,6 +1171,44 @@ struct Home {
       }
       .width('100%')
 
+      if (this.powerStatus) {
+        Row({ space: 6 }) {
+          Text(this.powerStatus.effective.summary_zh)
+            .fontSize(11)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.powerStatus.effective.system_suspended || this.powerStatus.effective.low_battery || this.powerStatus.effective.thermal_limited
+              ? this.palette().danger
+              : (this.powerStatus.effective.power_source === 'ac' ? this.palette().ok : this.palette().warn))
+            .maxLines(1)
+            .layoutWeight(1)
+          Text(this.telemetryOriginLabel(this.powerStatus.effective.telemetry_origin))
+            .fontSize(10)
+            .fontColor(this.palette().accentText)
+            .backgroundColor(this.palette().accentBg)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(6)
+          if (!this.powerStatus.effective.background_execution_guaranteed) {
+            Text('不保证后台永不中断')
+              .fontSize(10)
+              .fontColor(this.palette().warn)
+              .backgroundColor(this.palette().warnBg)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(6)
+          }
+        }
+        .width('100%')
+        .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+        .backgroundColor(this.powerStatus.effective.system_suspended || this.powerStatus.effective.low_battery || this.powerStatus.effective.thermal_limited
+          ? this.palette().dangerBg : this.palette().surfaceAlt)
+        .borderRadius(10)
+        .onClick(() => {
+          if (this.viewMode === 'coordinator') {
+            this.coordRightTab = 'power'
+            this.coordPortraitTab = 'power'
+          }
+        })
+      }
+
       if (!this.coordinatorEnabled) {
         Row({ space: 6 }) {
           Text('单会话模式')
@@ -1125,7 +1291,31 @@ struct Home {
         .fontColor(this.palette().text)
         .maxLines(2)
 
-      if (card.waiting_reason.length > 0) {
+      if ((card.pause_reason ?? '').length > 0 || card.draining_to_pause) {
+        Column({ space: 3 }) {
+          Text(card.draining_to_pause ? `收尾当前编译测试中：${card.pause_reason ?? ''}` : `暂停原因：${card.pause_reason ?? ''}`)
+            .fontSize(11)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(card.status === 'paused_suspend' || card.pause_reason_code === 'low_battery' || card.pause_reason_code === 'thermal_limit'
+              ? this.palette().danger : this.palette().warn)
+          if ((card.resume_hint ?? '').length > 0) {
+            Text(`恢复方式：${card.resume_hint}`)
+              .fontSize(11)
+              .fontColor(this.palette().text)
+          }
+          if ((card.queued_rounds_count ?? 0) > 0) {
+            Text(`检查点已保留待续轮次：${card.queued_rounds_count} 轮（不丢、不重复提交）`)
+              .fontSize(10)
+              .fontColor(this.palette().textMuted)
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .padding(8)
+        .backgroundColor(card.status === 'paused_suspend' || card.pause_reason_code === 'low_battery' || card.pause_reason_code === 'thermal_limit'
+          ? this.palette().dangerBg : this.palette().warnBg)
+        .borderRadius(8)
+      } else if (card.waiting_reason.length > 0) {
         Text(`等待人工原因：${card.waiting_reason}`)
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
@@ -1145,6 +1335,28 @@ struct Home {
           .backgroundColor(this.palette().accent)
           .borderRadius(8)
           .onClick(() => this.openTask(card.task_id))
+
+        if (card.status === 'paused_power' || card.status === 'paused_suspend' || card.status === 'paused_manual') {
+          Button('恢复任务')
+            .id(`btn_resume_task_${card.task_id}`)
+            .height(32)
+            .fontSize(12)
+            .fontColor('#FFFFFF')
+            .backgroundColor(this.palette().ok)
+            .borderRadius(8)
+            .onClick(() => this.resumePausedTask(card.task_id))
+        }
+
+        if (card.status !== 'completed' && card.status !== 'cancelled') {
+          Button(card.run_to_completion ? '跑到完成:开' : '跑到完成')
+            .id(`btn_rtc_task_${card.task_id}`)
+            .height(32)
+            .fontSize(11)
+            .fontColor(card.run_to_completion ? '#FFFFFF' : this.palette().accentText)
+            .backgroundColor(card.run_to_completion ? this.palette().warn : this.palette().accentBg)
+            .borderRadius(8)
+            .onClick(() => this.toggleRunToCompletion(card.task_id, card.run_to_completion === true))
+        }
 
         Button('终端')
           .height(32)
@@ -1627,6 +1839,347 @@ struct Home {
     .scrollBar(BarState.Auto)
   }
 
+  @Builder
+  powerSchedulingPane() {
+    Scroll() {
+      Column({ space: 10 }) {
+        if (this.powerNotice.length > 0) {
+          Text(this.powerNotice)
+            .fontSize(12)
+            .fontColor(this.palette().accentText)
+            .padding(9)
+            .width('100%')
+            .backgroundColor(this.palette().accentBg)
+            .borderRadius(10)
+        }
+
+        // Card 1: Real hardware telemetry (strictly separated from VM simulation!)
+        Column({ space: 6 }) {
+          Row({ space: 6 }) {
+            Text('真实设备供电与温控')
+              .fontSize(14)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.palette().text)
+              .layoutWeight(1)
+            Text(this.powerStatus?.real_hardware.available ? '硬件已读取' : '未检测到真实电池')
+              .fontSize(10)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.powerStatus?.real_hardware.available ? this.palette().ok : this.palette().warn)
+              .backgroundColor(this.powerStatus?.real_hardware.available ? this.palette().okBg : this.palette().warnBg)
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .borderRadius(6)
+          }
+          .width('100%')
+
+          if (this.powerStatus) {
+            Text(`来源：${this.powerStatus.real_hardware.source} · 供电：${this.powerSourceLabel(this.powerStatus.real_hardware.power_source)} · 电量：${this.powerStatus.real_hardware.battery_percent >= 0 ? this.powerStatus.real_hardware.battery_percent + '%' : '未上报'} · 温控：${this.thermalLabel(this.powerStatus.real_hardware.thermal_level)}`)
+              .fontSize(12)
+              .fontColor(this.palette().text)
+            if (this.powerStatus.real_hardware.suspend_supported) {
+              Text(`系统休眠接口 (/sys/power/state)：${this.powerStatus.real_hardware.suspend_modes}`)
+                .fontSize(11)
+                .fontFamily('monospace')
+                .fontColor(this.palette().textMuted)
+            }
+            Text(this.powerStatus.effective.guarantee_note)
+              .fontSize(11)
+              .fontColor(this.palette().warn)
+              .width('100%')
+              .padding(8)
+              .backgroundColor(this.palette().warnBg)
+              .borderRadius(8)
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .padding(12)
+        .backgroundColor(this.palette().surface)
+        .border({ width: 1, color: this.palette().border })
+        .borderRadius(12)
+
+        // Card 2: VM Simulated State & Scheduling Policy (clearly separated from real hardware!)
+        Column({ space: 6 }) {
+          Row({ space: 6 }) {
+            Text('VM 模拟状态与锁屏调度策略')
+              .fontSize(14)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.palette().text)
+              .layoutWeight(1)
+            Text(this.powerStatus?.simulated.active ? '模拟序列生效中' : '未启用模拟')
+              .fontSize(10)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.powerStatus?.simulated.active ? this.palette().accentText : this.palette().textMuted)
+              .backgroundColor(this.powerStatus?.simulated.active ? this.palette().accentBg : this.palette().surfaceAlt)
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .borderRadius(6)
+          }
+          .width('100%')
+
+          if (this.powerStatus) {
+            Text(`当前三态分离：屏幕=${this.powerStatus.effective.screen_locked ? '已锁屏' : '已解锁'} · 系统休眠=${this.powerStatus.effective.system_suspended ? '强制休眠中' : '运行中'} · 暂停任务=${(this.powerStatus.task_counts?.paused_power ?? 0) + (this.powerStatus.task_counts?.paused_suspend ?? 0)} 项`)
+              .fontSize(12)
+              .fontColor(this.palette().text)
+            Text(`有效输入：${this.powerStatus.effective.summary_zh} · 锁屏隐私：${this.powerStatus.policy.lock_screen_hide_content ? '默认隐藏项目内容' : '显示摘要'}`)
+              .fontSize(11)
+              .fontColor(this.palette().textMuted)
+            Text(`规则：接电可继续；电池锁屏先收尾当前编译测试再暂停下一轮；单任务『跑到完成』不放开其他任务，且严格服从低电量（≤${this.powerStatus.policy.low_battery_threshold}%）、过热与系统休眠限制。`)
+              .fontSize(11)
+              .fontColor(this.palette().textMuted)
+
+            Row({ space: 8 }) {
+              Button(this.powerStatus.policy.background_continue_enabled ? '关闭后台续跑 (Undo)' : '开启后台续跑')
+                .id('btn_toggle_bg_continue')
+                .height(32)
+                .fontSize(11)
+                .fontColor(this.powerStatus.policy.background_continue_enabled ? this.palette().danger : '#FFFFFF')
+                .backgroundColor(this.powerStatus.policy.background_continue_enabled ? this.palette().dangerBg : this.palette().accent)
+                .borderRadius(8)
+                .onClick(() => this.toggleBackgroundContinue())
+            }
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .padding(12)
+        .backgroundColor(this.palette().surface)
+        .border({ width: 1, color: this.palette().border })
+        .borderRadius(12)
+
+        // Card 3: Power & Lock Event Log
+        Column({ space: 6 }) {
+          Text(`供电、锁屏与休眠事件记录 (${this.powerStatus?.events.length ?? 0})`)
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.palette().text)
+          if (!this.powerStatus || this.powerStatus.events.length === 0) {
+            Text('暂无供电或锁屏调度事件记录。')
+              .fontSize(12)
+              .fontColor(this.palette().textMuted)
+          } else {
+            ForEach(this.reversedPowerEvents(), (ev: PowerEventItem) => {
+              Column({ space: 3 }) {
+                Row({ space: 6 }) {
+                  Text(ev.origin === 'real_hardware' ? '真实硬件' : (ev.origin === 'policy' ? '策略变更' : 'VM模拟'))
+                    .fontSize(10)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(ev.origin === 'real_hardware' ? this.palette().ok
+                      : (ev.origin === 'policy' ? this.palette().warn : this.palette().accentText))
+                    .backgroundColor(ev.origin === 'real_hardware' ? this.palette().okBg
+                      : (ev.origin === 'policy' ? this.palette().warnBg : this.palette().accentBg))
+                    .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                    .borderRadius(5)
+                  Text(ev.event_type)
+                    .fontSize(11)
+                    .fontFamily('monospace')
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.palette().text)
+                    .layoutWeight(1)
+                  Text(`${ev.elapsed_ms}ms`)
+                    .fontSize(10)
+                    .fontFamily('monospace')
+                    .fontColor(this.palette().textMuted)
+                }
+                .width('100%')
+                Text(ev.summary)
+                  .fontSize(11)
+                  .fontColor(this.palette().text)
+                if (ev.affected_tasks.length > 0) {
+                  Text(`受影响任务：${ev.affected_tasks.join(', ')}`)
+                    .fontSize(10)
+                    .fontFamily('monospace')
+                    .fontColor(this.palette().textMuted)
+                }
+              }
+              .alignItems(HorizontalAlign.Start)
+              .width('100%')
+              .padding(8)
+              .backgroundColor(this.palette().surfaceAlt)
+              .borderRadius(8)
+            }, (ev: PowerEventItem) => `pev-${ev.seq}-${ev.timestamp_ms}`)
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .padding(12)
+        .backgroundColor(this.palette().surface)
+        .border({ width: 1, color: this.palette().border })
+        .borderRadius(12)
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .height('100%')
+    .align(Alignment.Top)
+    .scrollBar(BarState.Auto)
+  }
+
+  @Builder
+  lockScreenPrivacyView() {
+    Column({ space: 12 }) {
+      // Lock screen header (strictly NO project names, code, diffs, or prompts!)
+      Row({ space: 8 }) {
+        Column({ space: 3 }) {
+          Row({ space: 6 }) {
+            Text(this.powerStatus?.lock_screen_summary.header ?? '已锁屏 · 项目内容默认隐藏')
+              .fontSize(18)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.palette().text)
+            Text(this.telemetryOriginLabel(this.powerStatus?.effective.telemetry_origin ?? 'unavailable'))
+              .fontSize(11)
+              .fontColor(this.palette().accentText)
+              .backgroundColor(this.palette().accentBg)
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .borderRadius(8)
+          }
+          Text(this.powerStatus?.effective.summary_zh ?? '锁屏中')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.powerStatus?.effective.system_suspended || this.powerStatus?.effective.low_battery || this.powerStatus?.effective.thermal_limited
+              ? this.palette().danger : this.palette().warn)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Button(this.isDark() ? '浅色' : '深色')
+          .id('btn_toggle_theme_lock')
+          .height(34)
+          .fontSize(12)
+          .fontColor(this.palette().text)
+          .backgroundColor(this.palette().surfaceAlt)
+          .borderRadius(17)
+          .onClick(() => {
+            this.forcedTheme = this.isDark() ? 'light' : 'dark'
+          })
+      }
+      .width('100%')
+      .padding(14)
+      .backgroundColor(this.palette().surface)
+      .border({ width: 1, color: this.palette().border })
+      .borderRadius(14)
+
+      if (this.powerStatus) {
+        // Separated real vs simulated & honest background guarantee banner
+        Column({ space: 5 }) {
+          Text(`真实硬件：${this.powerStatus.real_hardware.available ? this.powerSourceLabel(this.powerStatus.real_hardware.power_source) : '未检测到电池节点'}  |  VM模拟：${this.powerStatus.simulated.active ? this.powerSourceLabel(this.powerStatus.simulated.power_source) : '未启用'}`)
+            .fontSize(12)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.palette().text)
+          Text(this.powerStatus.effective.guarantee_note)
+            .fontSize(11)
+            .fontColor(this.powerStatus.effective.system_suspended || this.powerStatus.effective.low_battery || this.powerStatus.effective.thermal_limited
+              ? this.palette().danger : this.palette().warn)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .padding(12)
+        .backgroundColor(this.powerStatus.effective.system_suspended || this.powerStatus.effective.low_battery || this.powerStatus.effective.thermal_limited
+          ? this.palette().dangerBg : this.palette().warnBg)
+        .border({
+          width: 1,
+          color: this.powerStatus.effective.system_suspended || this.powerStatus.effective.low_battery || this.powerStatus.effective.thermal_limited
+            ? this.palette().danger : this.palette().warn,
+        })
+        .borderRadius(12)
+      }
+
+      // Anonymous task progress slots (project content hidden by default!)
+      Scroll() {
+        Column({ space: 8 }) {
+          if ((this.powerStatus?.lock_screen_summary.slots.length ?? 0) === 0) {
+            Text('当前无活动任务；项目名称、代码、差异与对话内容已在锁屏下隐藏。')
+              .fontSize(13)
+              .fontColor(this.palette().textMuted)
+              .padding(14)
+              .width('100%')
+              .backgroundColor(this.palette().surface)
+              .borderRadius(12)
+          } else {
+            ForEach(this.powerStatus?.lock_screen_summary.slots ?? [], (slot: LockScreenTaskSlot) => {
+              Column({ space: 6 }) {
+                Row({ space: 6 }) {
+                  Text(slot.slot_label)
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.palette().text)
+                  Text('项目内容已隐藏')
+                    .fontSize(10)
+                    .fontColor(this.palette().textMuted)
+                    .backgroundColor(this.palette().surfaceAlt)
+                    .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                    .borderRadius(6)
+                  if (slot.run_to_completion) {
+                    Text('单项跑到完成')
+                      .fontSize(10)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor('#FFFFFF')
+                      .backgroundColor(this.palette().warn)
+                      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                      .borderRadius(6)
+                  }
+                  Blank()
+                  Text(this.statusLabel(slot.draining_to_pause ? 'draining_to_pause' : slot.status))
+                    .fontSize(11)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.statusColor(slot.draining_to_pause ? 'draining_to_pause' : slot.status))
+                    .backgroundColor(this.statusBg(slot.draining_to_pause ? 'draining_to_pause' : slot.status))
+                    .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                    .borderRadius(8)
+                }
+                .width('100%')
+
+                Text(`已完成 ${slot.completed_steps_count} 步 · 待续 ${slot.queued_rounds_count} 轮 · 阶段 ${slot.active_phase} · 累计耗时 ${slot.elapsed_ms} ms`)
+                  .fontSize(11)
+                  .fontColor(this.palette().textMuted)
+
+                if (slot.pause_reason.length > 0) {
+                  Text(`暂停原因：${slot.pause_reason}`)
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(slot.status === 'paused_suspend' || slot.pause_reason_code === 'low_battery' || slot.pause_reason_code === 'thermal_limit'
+                      ? this.palette().danger : this.palette().warn)
+                }
+                if (slot.resume_hint.length > 0) {
+                  Text(`恢复方式：${slot.resume_hint}`)
+                    .fontSize(11)
+                    .fontColor(this.palette().text)
+                }
+              }
+              .alignItems(HorizontalAlign.Start)
+              .width('100%')
+              .padding(12)
+              .backgroundColor(this.palette().surface)
+              .border({ width: 1, color: this.palette().border })
+              .borderRadius(12)
+            }, (slot: LockScreenTaskSlot) => `lslot-${slot.slot_index}-${slot.status}-${slot.draining_to_pause}-${slot.queued_rounds_count}`)
+          }
+        }
+        .width('100%')
+      }
+      .layoutWeight(1)
+      .width('100%')
+      .align(Alignment.Top)
+      .scrollBar(BarState.Auto)
+
+      Row({ space: 10 }) {
+        Button('解锁查看项目详情')
+          .id('btn_unlock_privacy')
+          .layoutWeight(1)
+          .height(42)
+          .fontSize(14)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#FFFFFF')
+          .backgroundColor(this.palette().accent)
+          .borderRadius(12)
+          .onClick(() => this.unlockFromLockScreen())
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .height('100%')
+    .padding(14)
+    .backgroundColor(this.palette().bg)
+  }
+
   // ---- Auth, Confirmations, Recovery Brief & Chat Views ----
 
   @Builder
@@ -1940,6 +2493,53 @@ struct Home {
       this.authBannerOrSheet()
       this.recoveryBriefCard()
       this.pendingConfirmationsView()
+
+      if (this.task && (this.task.status === 'paused_power' || this.task.status === 'paused_suspend' ||
+          this.task.status === 'paused_manual' || this.task.draining_to_pause)) {
+        Column({ space: 6 }) {
+          Text(`${this.statusLabel(this.task.draining_to_pause ? 'draining_to_pause' : this.task.status)} · ${this.task.pause_reason ?? this.task.waiting_reason ?? ''}`)
+            .fontSize(12)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.task.status === 'paused_suspend' || this.task.pause_reason_code === 'low_battery' || this.task.pause_reason_code === 'thermal_limit'
+              ? this.palette().danger : this.palette().warn)
+          if ((this.task.resume_hint ?? '').length > 0) {
+            Text(`恢复方式：${this.task.resume_hint}`)
+              .fontSize(12)
+              .fontColor(this.palette().text)
+          }
+          Row({ space: 8 }) {
+            if (!this.task.draining_to_pause) {
+              Button('恢复任务')
+                .id('btn_resume_current_task')
+                .height(32)
+                .fontSize(12)
+                .fontColor('#FFFFFF')
+                .backgroundColor(this.palette().ok)
+                .borderRadius(8)
+                .onClick(() => this.resumePausedTask(this.task!.task_id))
+            }
+            Button(this.task.run_to_completion ? '关闭『跑到完成』' : '单项『跑到完成』')
+              .id('btn_rtc_current_task')
+              .height(32)
+              .fontSize(12)
+              .fontColor(this.task.run_to_completion ? '#FFFFFF' : this.palette().accentText)
+              .backgroundColor(this.task.run_to_completion ? this.palette().warn : this.palette().accentBg)
+              .borderRadius(8)
+              .onClick(() => this.toggleRunToCompletion(this.task!.task_id, this.task!.run_to_completion === true))
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .padding(10)
+        .backgroundColor(this.task.status === 'paused_suspend' || this.task.pause_reason_code === 'low_battery' || this.task.pause_reason_code === 'thermal_limit'
+          ? this.palette().dangerBg : this.palette().warnBg)
+        .border({
+          width: 1,
+          color: this.task.status === 'paused_suspend' || this.task.pause_reason_code === 'low_battery' || this.task.pause_reason_code === 'thermal_limit'
+            ? this.palette().danger : this.palette().warn,
+        })
+        .borderRadius(12)
+      }
 
       if (this.task && (this.task.waiting_reason ?? '').length > 0 &&
           (this.task.status === 'failed' || this.task.status === 'disconnected' ||
@@ -2783,42 +3383,118 @@ struct Home {
 
   build() {
     Column() {
-      this.headerBar()
+      if (this.isLockPrivacyActive()) {
+        this.lockScreenPrivacyView()
+      } else {
+        this.headerBar()
 
-      if (this.viewMode === 'coordinator' && this.coordinatorEnabled) {
-        if (this.isLandscape()) {
-          Row({ space: 12 }) {
-            Column() {
-              this.coordinatorBoardPane()
+        if (this.viewMode === 'coordinator' && this.coordinatorEnabled) {
+          if (this.isLandscape()) {
+            Row({ space: 12 }) {
+              Column() {
+                this.coordinatorBoardPane()
+              }
+              .layoutWeight(54)
+              .height('100%')
+
+              Column({ space: 8 }) {
+                Row({ space: 6 }) {
+                  Button('供电与锁屏')
+                    .id('btn_coord_tab_power')
+                    .layoutWeight(1)
+                    .height(34)
+                    .fontSize(12)
+                    .fontColor(this.coordRightTab === 'power' ? '#FFFFFF' : this.palette().text)
+                    .backgroundColor(this.coordRightTab === 'power' ? this.palette().accent : this.palette().surface)
+                    .borderRadius(10)
+                    .onClick(() => { this.coordRightTab = 'power' })
+                  Button(`冲突与转交 (${this.coordCounts.unresolved_conflicts + this.coordCounts.pending_handoffs})`)
+                    .id('btn_coord_tab_conflicts')
+                    .layoutWeight(1)
+                    .height(34)
+                    .fontSize(12)
+                    .fontColor(this.coordRightTab === 'conflicts' ? '#FFFFFF' : this.palette().text)
+                    .backgroundColor(this.coordRightTab === 'conflicts' ? this.palette().accent : this.palette().surface)
+                    .borderRadius(10)
+                    .onClick(() => { this.coordRightTab = 'conflicts' })
+                  Button('进展日志')
+                    .id('btn_coord_tab_log')
+                    .layoutWeight(1)
+                    .height(34)
+                    .fontSize(12)
+                    .fontColor(this.coordRightTab === 'log' ? '#FFFFFF' : this.palette().text)
+                    .backgroundColor(this.coordRightTab === 'log' ? this.palette().accent : this.palette().surface)
+                    .borderRadius(10)
+                    .onClick(() => { this.coordRightTab = 'log' })
+                }
+                .width('100%')
+
+                Column() {
+                  if (this.coordRightTab === 'power') {
+                    this.powerSchedulingPane()
+                  } else if (this.coordRightTab === 'conflicts') {
+                    this.conflictsAndHandoffsPane()
+                  } else {
+                    this.coordinatorLogPane()
+                  }
+                }
+                .layoutWeight(1)
+                .width('100%')
+              }
+              .layoutWeight(46)
+              .height('100%')
             }
-            .layoutWeight(54)
-            .height('100%')
-
+            .layoutWeight(1)
+            .width('100%')
+            .padding(12)
+          } else {
             Column({ space: 8 }) {
               Row({ space: 6 }) {
-                Button(`冲突与转交 (${this.coordCounts.unresolved_conflicts + this.coordCounts.pending_handoffs})`)
-                  .id('btn_coord_tab_conflicts')
+                Button('任务')
+                  .id('btn_coord_tab_board')
                   .layoutWeight(1)
                   .height(34)
                   .fontSize(12)
-                  .fontColor(this.coordRightTab === 'conflicts' ? '#FFFFFF' : this.palette().text)
-                  .backgroundColor(this.coordRightTab === 'conflicts' ? this.palette().accent : this.palette().surface)
+                  .fontColor(this.coordPortraitTab === 'board' ? '#FFFFFF' : this.palette().text)
+                  .backgroundColor(this.coordPortraitTab === 'board' ? this.palette().accent : this.palette().surface)
                   .borderRadius(10)
-                  .onClick(() => { this.coordRightTab = 'conflicts' })
-                Button('总管进展日志')
-                  .id('btn_coord_tab_log')
+                  .onClick(() => { this.coordPortraitTab = 'board' })
+                Button('供电锁屏')
+                  .id('btn_coord_tab_power_p')
                   .layoutWeight(1)
                   .height(34)
                   .fontSize(12)
-                  .fontColor(this.coordRightTab === 'log' ? '#FFFFFF' : this.palette().text)
-                  .backgroundColor(this.coordRightTab === 'log' ? this.palette().accent : this.palette().surface)
+                  .fontColor(this.coordPortraitTab === 'power' ? '#FFFFFF' : this.palette().text)
+                  .backgroundColor(this.coordPortraitTab === 'power' ? this.palette().accent : this.palette().surface)
                   .borderRadius(10)
-                  .onClick(() => { this.coordRightTab = 'log' })
+                  .onClick(() => { this.coordPortraitTab = 'power' })
+                Button(`冲突 (${this.coordCounts.unresolved_conflicts + this.coordCounts.pending_handoffs})`)
+                  .id('btn_coord_tab_conflicts_p')
+                  .layoutWeight(1)
+                  .height(34)
+                  .fontSize(12)
+                  .fontColor(this.coordPortraitTab === 'conflicts' ? '#FFFFFF' : this.palette().text)
+                  .backgroundColor(this.coordPortraitTab === 'conflicts' ? this.palette().accent : this.palette().surface)
+                  .borderRadius(10)
+                  .onClick(() => { this.coordPortraitTab = 'conflicts' })
+                Button('日志')
+                  .id('btn_coord_tab_log_p')
+                  .layoutWeight(1)
+                  .height(34)
+                  .fontSize(12)
+                  .fontColor(this.coordPortraitTab === 'log' ? '#FFFFFF' : this.palette().text)
+                  .backgroundColor(this.coordPortraitTab === 'log' ? this.palette().accent : this.palette().surface)
+                  .borderRadius(10)
+                  .onClick(() => { this.coordPortraitTab = 'log' })
               }
               .width('100%')
 
               Column() {
-                if (this.coordRightTab === 'conflicts') {
+                if (this.coordPortraitTab === 'board') {
+                  this.coordinatorBoardPane()
+                } else if (this.coordPortraitTab === 'power') {
+                  this.powerSchedulingPane()
+                } else if (this.coordPortraitTab === 'conflicts') {
                   this.conflictsAndHandoffsPane()
                 } else {
                   this.coordinatorLogPane()
@@ -2827,107 +3503,118 @@ struct Home {
               .layoutWeight(1)
               .width('100%')
             }
-            .layoutWeight(46)
-            .height('100%')
-          }
-          .layoutWeight(1)
-          .width('100%')
-          .padding(12)
-        } else {
-          Column({ space: 8 }) {
-            Row({ space: 6 }) {
-              Button('并行任务')
-                .id('btn_coord_tab_board')
-                .layoutWeight(1)
-                .height(34)
-                .fontSize(12)
-                .fontColor(this.coordPortraitTab === 'board' ? '#FFFFFF' : this.palette().text)
-                .backgroundColor(this.coordPortraitTab === 'board' ? this.palette().accent : this.palette().surface)
-                .borderRadius(10)
-                .onClick(() => { this.coordPortraitTab = 'board' })
-              Button(`冲突转交 (${this.coordCounts.unresolved_conflicts + this.coordCounts.pending_handoffs})`)
-                .id('btn_coord_tab_conflicts_p')
-                .layoutWeight(1)
-                .height(34)
-                .fontSize(12)
-                .fontColor(this.coordPortraitTab === 'conflicts' ? '#FFFFFF' : this.palette().text)
-                .backgroundColor(this.coordPortraitTab === 'conflicts' ? this.palette().accent : this.palette().surface)
-                .borderRadius(10)
-                .onClick(() => { this.coordPortraitTab = 'conflicts' })
-              Button('进展日志')
-                .id('btn_coord_tab_log_p')
-                .layoutWeight(1)
-                .height(34)
-                .fontSize(12)
-                .fontColor(this.coordPortraitTab === 'log' ? '#FFFFFF' : this.palette().text)
-                .backgroundColor(this.coordPortraitTab === 'log' ? this.palette().accent : this.palette().surface)
-                .borderRadius(10)
-                .onClick(() => { this.coordPortraitTab = 'log' })
-            }
+            .layoutWeight(1)
             .width('100%')
-
-            Column() {
-              if (this.coordPortraitTab === 'board') {
-                this.coordinatorBoardPane()
-              } else if (this.coordPortraitTab === 'conflicts') {
-                this.conflictsAndHandoffsPane()
-              } else {
-                this.coordinatorLogPane()
+            .padding(10)
+          }
+        } else {
+          if (this.isLandscape()) {
+            Row({ space: 12 }) {
+              Column() {
+                this.chatPane()
               }
+              .layoutWeight(54)
+              .height('100%')
+
+              Column({ space: 8 }) {
+                Row({ space: 6 }) {
+                  Button('证据与 Diff')
+                    .id('btn_tab_evidence')
+                    .layoutWeight(1)
+                    .height(34)
+                    .fontSize(12)
+                    .fontColor(this.rightTab === 'evidence' ? '#FFFFFF' : this.palette().text)
+                    .backgroundColor(this.rightTab === 'evidence' ? this.palette().accent : this.palette().surface)
+                    .borderRadius(10)
+                    .onClick(() => { this.rightTab = 'evidence' })
+                  Button('独立终端')
+                    .id('btn_tab_terminal')
+                    .layoutWeight(1)
+                    .height(34)
+                    .fontSize(12)
+                    .fontColor(this.rightTab === 'terminal' ? '#FFFFFF' : this.palette().text)
+                    .backgroundColor(this.rightTab === 'terminal' ? this.palette().accent : this.palette().surface)
+                    .borderRadius(10)
+                    .onClick(() => { this.rightTab = 'terminal' })
+                  Button('授权与任务')
+                    .id('btn_tab_policy')
+                    .layoutWeight(1)
+                    .height(34)
+                    .fontSize(12)
+                    .fontColor(this.rightTab === 'policy' ? '#FFFFFF' : this.palette().text)
+                    .backgroundColor(this.rightTab === 'policy' ? this.palette().accent : this.palette().surface)
+                    .borderRadius(10)
+                    .onClick(() => { this.rightTab = 'policy' })
+                }
+                .width('100%')
+
+                Column() {
+                  if (this.rightTab === 'evidence') {
+                    this.evidencePane()
+                  } else if (this.rightTab === 'terminal') {
+                    this.terminalPane()
+                  } else {
+                    this.policyPane()
+                  }
+                }
+                .layoutWeight(1)
+                .width('100%')
+              }
+              .layoutWeight(46)
+              .height('100%')
             }
             .layoutWeight(1)
             .width('100%')
-          }
-          .layoutWeight(1)
-          .width('100%')
-          .padding(10)
-        }
-      } else {
-        if (this.isLandscape()) {
-          Row({ space: 12 }) {
-            Column() {
-              this.chatPane()
-            }
-            .layoutWeight(54)
-            .height('100%')
-
+            .padding(12)
+          } else {
             Column({ space: 8 }) {
               Row({ space: 6 }) {
-                Button('证据与 Diff')
-                  .id('btn_tab_evidence')
+                Button('对话')
+                  .id('btn_tab_chat')
                   .layoutWeight(1)
                   .height(34)
                   .fontSize(12)
-                  .fontColor(this.rightTab === 'evidence' ? '#FFFFFF' : this.palette().text)
-                  .backgroundColor(this.rightTab === 'evidence' ? this.palette().accent : this.palette().surface)
+                  .fontColor(this.activeTab === 'chat' ? '#FFFFFF' : this.palette().text)
+                  .backgroundColor(this.activeTab === 'chat' ? this.palette().accent : this.palette().surface)
                   .borderRadius(10)
-                  .onClick(() => { this.rightTab = 'evidence' })
-                Button('独立终端')
-                  .id('btn_tab_terminal')
+                  .onClick(() => { this.activeTab = 'chat' })
+                Button('终端')
+                  .id('btn_tab_terminal_p')
                   .layoutWeight(1)
                   .height(34)
                   .fontSize(12)
-                  .fontColor(this.rightTab === 'terminal' ? '#FFFFFF' : this.palette().text)
-                  .backgroundColor(this.rightTab === 'terminal' ? this.palette().accent : this.palette().surface)
+                  .fontColor(this.activeTab === 'terminal' ? '#FFFFFF' : this.palette().text)
+                  .backgroundColor(this.activeTab === 'terminal' ? this.palette().accent : this.palette().surface)
                   .borderRadius(10)
-                  .onClick(() => { this.rightTab = 'terminal' })
-                Button('授权与任务')
-                  .id('btn_tab_policy')
+                  .onClick(() => { this.activeTab = 'terminal' })
+                Button('证据Diff')
+                  .id('btn_tab_evidence_p')
                   .layoutWeight(1)
                   .height(34)
                   .fontSize(12)
-                  .fontColor(this.rightTab === 'policy' ? '#FFFFFF' : this.palette().text)
-                  .backgroundColor(this.rightTab === 'policy' ? this.palette().accent : this.palette().surface)
+                  .fontColor(this.activeTab === 'evidence' ? '#FFFFFF' : this.palette().text)
+                  .backgroundColor(this.activeTab === 'evidence' ? this.palette().accent : this.palette().surface)
                   .borderRadius(10)
-                  .onClick(() => { this.rightTab = 'policy' })
+                  .onClick(() => { this.activeTab = 'evidence' })
+                Button('授权')
+                  .id('btn_tab_policy_p')
+                  .layoutWeight(1)
+                  .height(34)
+                  .fontSize(12)
+                  .fontColor(this.activeTab === 'policy' ? '#FFFFFF' : this.palette().text)
+                  .backgroundColor(this.activeTab === 'policy' ? this.palette().accent : this.palette().surface)
+                  .borderRadius(10)
+                  .onClick(() => { this.activeTab = 'policy' })
               }
               .width('100%')
 
               Column() {
-                if (this.rightTab === 'evidence') {
-                  this.evidencePane()
-                } else if (this.rightTab === 'terminal') {
+                if (this.activeTab === 'chat') {
+                  this.chatPane()
+                } else if (this.activeTab === 'terminal') {
                   this.terminalPane()
+                } else if (this.activeTab === 'evidence') {
+                  this.evidencePane()
                 } else {
                   this.policyPane()
                 }
@@ -2935,71 +3622,10 @@ struct Home {
               .layoutWeight(1)
               .width('100%')
             }
-            .layoutWeight(46)
-            .height('100%')
-          }
-          .layoutWeight(1)
-          .width('100%')
-          .padding(12)
-        } else {
-          Column({ space: 8 }) {
-            Row({ space: 6 }) {
-              Button('对话')
-                .id('btn_tab_chat')
-                .layoutWeight(1)
-                .height(34)
-                .fontSize(12)
-                .fontColor(this.activeTab === 'chat' ? '#FFFFFF' : this.palette().text)
-                .backgroundColor(this.activeTab === 'chat' ? this.palette().accent : this.palette().surface)
-                .borderRadius(10)
-                .onClick(() => { this.activeTab = 'chat' })
-              Button('终端')
-                .id('btn_tab_terminal_p')
-                .layoutWeight(1)
-                .height(34)
-                .fontSize(12)
-                .fontColor(this.activeTab === 'terminal' ? '#FFFFFF' : this.palette().text)
-                .backgroundColor(this.activeTab === 'terminal' ? this.palette().accent : this.palette().surface)
-                .borderRadius(10)
-                .onClick(() => { this.activeTab = 'terminal' })
-              Button('证据Diff')
-                .id('btn_tab_evidence_p')
-                .layoutWeight(1)
-                .height(34)
-                .fontSize(12)
-                .fontColor(this.activeTab === 'evidence' ? '#FFFFFF' : this.palette().text)
-                .backgroundColor(this.activeTab === 'evidence' ? this.palette().accent : this.palette().surface)
-                .borderRadius(10)
-                .onClick(() => { this.activeTab = 'evidence' })
-              Button('授权')
-                .id('btn_tab_policy_p')
-                .layoutWeight(1)
-                .height(34)
-                .fontSize(12)
-                .fontColor(this.activeTab === 'policy' ? '#FFFFFF' : this.palette().text)
-                .backgroundColor(this.activeTab === 'policy' ? this.palette().accent : this.palette().surface)
-                .borderRadius(10)
-                .onClick(() => { this.activeTab = 'policy' })
-            }
-            .width('100%')
-
-            Column() {
-              if (this.activeTab === 'chat') {
-                this.chatPane()
-              } else if (this.activeTab === 'terminal') {
-                this.terminalPane()
-              } else if (this.activeTab === 'evidence') {
-                this.evidencePane()
-              } else {
-                this.policyPane()
-              }
-            }
             .layoutWeight(1)
             .width('100%')
+            .padding(10)
           }
-          .layoutWeight(1)
-          .width('100%')
-          .padding(10)
         }
       }
     }

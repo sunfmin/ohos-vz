@@ -122,6 +122,30 @@
           "state": "failure-recovered"
         }
       ]
+    },
+    {
+      "name": "Schedule OpenHarmony tasks across screen lock, power, and suspend",
+      "description": "A developer monitors real vs VM simulated power telemetry, runs tasks continuously on AC, drains current compile and test while pausing next rounds on battery lock with lock-screen content hidden, enables single-task run-to-completion without unlocking siblings, and recovers cleanly from low battery, thermal limits, forced suspend, and Undo",
+      "steps": [
+        {
+          "name": "Inspect power-aware scheduling board and separated telemetry",
+          "description": "The Coordinator displays real hardware vs VM simulated power telemetry separately, honest background execution guarantees, per-task run-to-completion controls, and explicit pause reasons with resume actions",
+          "screen": "lockscreen-power",
+          "state": "power-board"
+        },
+        {
+          "name": "Hide project content on lock screen while showing pause reason and recovery",
+          "description": "When locked, the app hides project names, diffs, and prompts by default while showing anonymous task slots, draining or paused status, pause reason, and resume instructions",
+          "screen": "lockscreen-power",
+          "state": "lock-privacy"
+        },
+        {
+          "name": "Enforce low-battery, thermal, forced suspend, and Undo limits",
+          "description": "Hard hardware limits and Undo background-continue disable pause all tasks including single-task run-to-completion, clearly displaying limit reasons and checkpoint-preserving manual recovery",
+          "screen": "lockscreen-power",
+          "state": "limit-paused"
+        }
+      ]
     }
   ]
 }

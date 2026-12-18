@@ -103,6 +103,29 @@ cmd_status() {
   else
     printf 'coordinator: enabled\n'
   fi
+  if [ -f "$STATE_DIR/background_continue.disabled" ]; then
+    printf 'background-continue: disabled\n'
+  else
+    printf 'background-continue: enabled\n'
+  fi
+}
+
+cmd_disable_background_continue() {
+  mkdir -p "$STATE_DIR"
+  printf 'disabled\n' > "$STATE_DIR/background_continue.disabled"
+  chmod 0644 "$STATE_DIR/background_continue.disabled"
+  if [ -S "$STATE_DIR/control.sock" ] && [ -x "$AGENT_RT/bin/ohagent" ]; then
+    "$AGENT_RT/bin/ohagent" --socket "$STATE_DIR/control.sock" '{"op":"set_background_continue","enabled":false}' >/dev/null 2>&1 || true
+  fi
+  printf 'background continuation disabled (Undo); task checkpoints and manual resume preserved\n'
+}
+
+cmd_enable_background_continue() {
+  rm -f "$STATE_DIR/background_continue.disabled"
+  if [ -S "$STATE_DIR/control.sock" ] && [ -x "$AGENT_RT/bin/ohagent" ]; then
+    "$AGENT_RT/bin/ohagent" --socket "$STATE_DIR/control.sock" '{"op":"set_background_continue","enabled":true}' >/dev/null 2>&1 || true
+  fi
+  printf 'background continuation enabled\n'
 }
 
 cmd_disable_coordinator() {
@@ -156,10 +179,12 @@ case "$sub" in
   enable-handoff) cmd_enable_handoff ;;
   disable-coordinator) cmd_disable_coordinator ;;
   enable-coordinator) cmd_enable_coordinator ;;
+  disable-background-continue) cmd_disable_background_continue ;;
+  enable-background-continue) cmd_enable_background_continue ;;
   revoke-auth) cmd_revoke_auth ;;
   uninstall) cmd_uninstall ;;
   *)
-    printf 'Usage: ohagent-ctl {start|stop|restart|status|disable-handoff|enable-handoff|disable-coordinator|enable-coordinator|revoke-auth|uninstall}\n' >&2
+    printf 'Usage: ohagent-ctl {start|stop|restart|status|disable-handoff|enable-handoff|disable-coordinator|enable-coordinator|disable-background-continue|enable-background-continue|revoke-auth|uninstall}\n' >&2
     exit 2
     ;;
 esac

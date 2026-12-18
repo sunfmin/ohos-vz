@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "**Always continue in background**: drains battery silently and ignores thermal or suspend limits.",
+  "source": "docs/adr/0010-lockscreen-power-aware-task-scheduling.md:17",
+  "why": "Rejected considered option in ADR"
+}

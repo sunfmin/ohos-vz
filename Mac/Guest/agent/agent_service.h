@@ -4,6 +4,7 @@
 #include "agent_policy.h"
 #include "codex_adapter.h"
 #include "json.h"
+#include "power_scheduler.h"
 #include "project_policy_store.h"
 #include "redactor.h"
 #include "selection_handoff.h"
@@ -38,7 +39,15 @@ struct ServiceConfig {
     std::string ohapp_bin = "/data/dev/runtime/bin/ohapp";
     std::string ohdev_guard_bin = "/data/dev/runtime/agent/bin/ohdev-guard";
     std::string codex_bin = "/opt/codex/bin/codex";
+    std::string sysfs_root = "/sys";
     bool direct_exec = false;  // true only in offline host tests
+};
+
+enum class StopKind : int {
+    None = 0,
+    Cancel = 1,
+    Suspend = 2,
+    HardPowerPause = 3,
 };
 
 struct SelectionTurnCtx {
@@ -55,6 +64,11 @@ struct TaskWorker {
     std::atomic<bool> running{false};
     std::atomic<pid_t> pgid{-1};
     std::atomic<bool> cancel_flag{false};
+    std::atomic<int> stop_kind{0};
+    std::mutex reason_mu;
+    std::string pending_pause_code;
+    std::string pending_pause_reason;
+    std::string pending_resume_hint;
 };
 
 class AgentService {
@@ -63,6 +77,7 @@ public:
         : cfg_(std::move(cfg)),
           store_(cfg_.state_dir),
           coord_store_(cfg_.state_dir),
+          power_store_(cfg_.state_dir, cfg_.sysfs_root),
           policy_store_(cfg_.state_dir),
           system_mgr_(cfg_.dev_root, cfg_.state_dir),
           engine_(engine ? std::move(engine)
@@ -71,6 +86,8 @@ public:
         ensure_dir_recursive(cfg_.auth_dir, 0700);
         ::chmod(cfg_.auth_dir.c_str(), 0700);
         coordinator_ = coord_store_.load();
+        power_ = power_store_.load();
+        power_store_.save(power_);
         auto projects = scan_projects();
         auto loaded = store_.load_all();
         for (auto& t : loaded) {
@@ -152,6 +169,14 @@ public:
         if (op == "integrate_task") return op_integrate_task(req);
         if (op == "resolve_conflict") return op_resolve_conflict(req);
         if (op == "recover_task") return op_recover_task(req);
+        if (op == "get_power_status") return op_get_power_status();
+        if (op == "report_power_event") return op_report_power_event(req);
+        if (op == "set_task_run_to_completion") return op_set_task_run_to_completion(req);
+        if (op == "set_background_continue") return op_set_background_continue(req);
+        if (op == "set_lock_privacy") return op_set_lock_privacy(req);
+        if (op == "enqueue_round") return op_enqueue_round(req);
+        if (op == "pause_task") return op_pause_task(req);
+        if (op == "resume_task") return op_resume_task(req);
         return error_resp("unknown_op", "未知请求操作: " + op);
     }
 
@@ -180,12 +205,14 @@ private:
     ServiceConfig cfg_;
     TaskStore store_;
     CoordinatorStore coord_store_;
+    PowerStateStore power_store_;
     ProjectPolicyStore policy_store_;
     SystemChangeManager system_mgr_;
     std::unique_ptr<EngineAdapter> engine_;
     std::mutex mu_;
     std::map<std::string, TaskState> tasks_;
     CoordinatorState coordinator_;
+    PowerRuntimeState power_;
     std::map<std::string, SelectionDraft> drafts_;
     std::string active_task_id_;
     int64_t cancelled_selections_ = 0;
@@ -229,7 +256,10 @@ private:
         return false;
     }
 
-    void stop_worker(const std::string& tid) {
+    void stop_worker_with_kind(const std::string& tid, StopKind kind,
+                               const std::string& pause_code = "",
+                               const std::string& pause_reason = "",
+                               const std::string& resume_hint = "") {
         std::shared_ptr<TaskWorker> w;
         {
             std::lock_guard<std::mutex> lk(workers_mu_);
@@ -237,6 +267,13 @@ private:
             if (it != workers_.end()) w = it->second;
         }
         if (!w) return;
+        {
+            std::lock_guard<std::mutex> rlk(w->reason_mu);
+            w->pending_pause_code = pause_code;
+            w->pending_pause_reason = pause_reason;
+            w->pending_resume_hint = resume_hint;
+        }
+        w->stop_kind.store(static_cast<int>(kind));
         w->cancel_flag.store(true);
         pid_t pgid = w->pgid.load();
         if (pgid > 0) {
@@ -249,6 +286,10 @@ private:
             if (pgid > 0) ::kill(-pgid, SIGKILL);
         }
         wait_idle(tid);
+    }
+
+    void stop_worker(const std::string& tid) {
+        stop_worker_with_kind(tid, StopKind::Cancel);
     }
 
     void stop_all_workers() {
@@ -827,11 +868,19 @@ private:
             tj["running"] = is_task_running(t.task_id);
             tj["needs_human"] = t.needs_human_attention();
             tj["waiting_reason"] = Redactor::redact(t.compute_waiting_reason());
+            tj["run_to_completion"] = t.run_to_completion;
+            tj["draining_to_pause"] = t.draining_to_pause;
+            tj["schedule_state"] = t.schedule_state;
+            tj["pause_reason_code"] = t.pause_reason_code;
+            tj["pause_reason"] = Redactor::redact(t.pause_reason);
+            tj["resume_hint"] = Redactor::redact(t.resume_hint);
+            tj["queued_rounds_count"] = static_cast<int>(t.queued_rounds.size());
             tj["updated_at"] = t.updated_at;
             tlist.push_back(std::move(tj));
         }
         r["tasks"] = std::move(tlist);
         r["system_changes"] = system_mgr_.to_json_array();
+        r["power"] = build_power_status_locked();
         return r;
     }
 
@@ -983,6 +1032,7 @@ private:
         r["running"] = is_task_running(tid);
         r["coordinator_enabled"] = coord_store_.is_enabled();
         r["system_changes"] = system_mgr_.to_json_array();
+        r["power"] = build_power_status_locked();
         return r;
     }
 
@@ -1014,10 +1064,10 @@ private:
     }
 
     Json start_turn_common(const std::string& tid, const std::string& prompt,
-                           const std::string& turn_key, bool is_retry, const std::string& model) {
-        if (is_task_running(tid)) {
-            return error_resp("busy", "当前任务正在执行中，请等待或先点击停止");
-        }
+                           const std::string& turn_key, bool is_retry, const std::string& model,
+                           bool queue_if_running = false, bool from_resume_queue = false,
+                           bool skip_baseline_first = false,
+                           const std::vector<QueuedRound>& extra_rounds = {}) {
         auto auth = engine_->check_auth(cfg_.auth_dir, cfg_.direct_exec);
         ProjectInfo proj;
         bool proj_found = false;
@@ -1025,15 +1075,76 @@ private:
         std::string test_cmd;
         std::string repo_subdir;
         std::string effective_prompt = prompt;
+        std::string step_key;
 
-        {
+        if (is_task_running(tid)) {
+            if (!queue_if_running) {
+                return error_resp("busy", "当前任务正在执行中，请等待或先点击停止");
+            }
             std::lock_guard<std::mutex> lk(mu_);
             auto it = tasks_.find(tid);
             if (it == tasks_.end()) return error_resp("task_not_found", "未找到任务: " + tid);
             TaskState& task = it->second;
+            if (!turn_key.empty() && task.has_round_key(turn_key)) {
+                Json r = Json::object();
+                r["ok"] = true;
+                r["skipped_duplicate"] = true;
+                r["task"] = task.to_json();
+                r["auth"] = auth.to_json();
+                return r;
+            }
+            if (effective_prompt.empty()) return error_resp("empty_prompt", "请输入中文指令");
+            QueuedRound qr;
+            qr.round_key = turn_key.empty()
+                               ? ("turn:" + tid + ":" + fnv1a_hex(effective_prompt + "|" + std::to_string(epoch_ms())))
+                               : turn_key;
+            qr.prompt = effective_prompt;
+            qr.model = model;
+            qr.skip_baseline = true;
+            qr.enqueued_at = epoch_ms();
+            task.submitted_round_keys.insert(qr.round_key);
+            task.queued_rounds.push_back(std::move(qr));
+            for (const auto& er : extra_rounds) {
+                if (!er.round_key.empty() && task.has_round_key(er.round_key)) continue;
+                QueuedRound copy = er;
+                if (copy.round_key.empty()) {
+                    copy.round_key = "turn:" + tid + ":" + fnv1a_hex(copy.prompt + "|" + std::to_string(epoch_ms()));
+                }
+                copy.skip_baseline = true;
+                task.submitted_round_keys.insert(copy.round_key);
+                task.queued_rounds.push_back(std::move(copy));
+            }
+            task.add_message("progress", "已加入下一轮队列",
+                             "当前轮次完成后将按供电与锁屏策略决定是否立即执行下一轮（排队共 " +
+                                 std::to_string(task.queued_rounds.size()) + " 轮）。");
+            store_.save(task);
+            Json r = Json::object();
+            r["ok"] = true;
+            r["running"] = true;
+            r["queued"] = true;
+            r["queued_rounds_count"] = static_cast<int>(task.queued_rounds.size());
+            r["task"] = task.to_json();
+            r["auth"] = auth.to_json();
+            return r;
+        }
 
-            // Check if this exact side-effect turn already completed (idempotency guard!).
-            if (!turn_key.empty() && task.has_completed_side_effect(turn_key)) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            sync_power_flags_locked();
+            auto it = tasks_.find(tid);
+            if (it == tasks_.end()) return error_resp("task_not_found", "未找到任务: " + tid);
+            TaskState& task = it->second;
+
+            // Strict idempotency guard across completed, running, and queued rounds.
+            if (!from_resume_queue && !turn_key.empty() && task.has_round_key(turn_key)) {
+                Json r = Json::object();
+                r["ok"] = true;
+                r["skipped_duplicate"] = true;
+                r["task"] = task.to_json();
+                r["auth"] = auth.to_json();
+                return r;
+            }
+            if (from_resume_queue && !turn_key.empty() && task.has_completed_side_effect(turn_key)) {
                 Json r = Json::object();
                 r["ok"] = true;
                 r["skipped_duplicate"] = true;
@@ -1070,16 +1181,86 @@ private:
             if (effective_prompt.empty()) effective_prompt = task.last_prompt;
             if (effective_prompt.empty()) return error_resp("empty_prompt", "请输入中文指令");
 
+            step_key = turn_key.empty()
+                           ? ("turn:" + tid + ":" + fnv1a_hex(effective_prompt + "|" + std::to_string(epoch_ms())))
+                           : turn_key;
+
+            // Attach any extra queued rounds idempotently.
+            for (const auto& er : extra_rounds) {
+                if (!er.round_key.empty() && task.has_round_key(er.round_key)) continue;
+                QueuedRound copy = er;
+                if (copy.round_key.empty()) {
+                    copy.round_key = "turn:" + tid + ":" + fnv1a_hex(copy.prompt + "|" + std::to_string(epoch_ms()));
+                }
+                copy.skip_baseline = true;
+                task.submitted_round_keys.insert(copy.round_key);
+                task.queued_rounds.push_back(std::move(copy));
+            }
+
+            // Evaluate power/lock/suspend scheduler BEFORE launching a new round!
+            ScheduleDecision dec = power_.evaluate_task(task.run_to_completion, false);
+            if (dec.kind != ScheduleDecisionKind::AllowContinue) {
+                QueuedRound qr;
+                qr.round_key = step_key;
+                qr.prompt = effective_prompt;
+                qr.model = model;
+                qr.skip_baseline = skip_baseline_first;
+                qr.enqueued_at = epoch_ms();
+                task.submitted_round_keys.insert(step_key);
+                bool already_in_q = false;
+                for (const auto& existing : task.queued_rounds) {
+                    if (existing.round_key == step_key) {
+                        already_in_q = true;
+                        break;
+                    }
+                }
+                if (!already_in_q) {
+                    task.queued_rounds.insert(task.queued_rounds.begin(), std::move(qr));
+                }
+                task.last_prompt = effective_prompt;
+                if (task.goal.empty()) task.goal = effective_prompt;
+                task.status = (dec.kind == ScheduleDecisionKind::SuspendImmediately) ? "paused_suspend" : "paused_power";
+                task.schedule_state = task.status;
+                task.draining_to_pause = false;
+                task.active_phase = "none";
+                task.pause_reason_code = dec.pause_reason_code;
+                task.pause_reason = dec.pause_reason;
+                task.resume_hint = dec.resume_hint;
+                task.paused_at = epoch_ms();
+                task.waiting_reason = task.compute_waiting_reason();
+                task.add_message("progress", "按供电/锁屏策略暂缓启动（检查点已保留）",
+                                 dec.pause_reason + "\n恢复方式：" + dec.resume_hint);
+                store_.save(task);
+                Json r = Json::object();
+                r["ok"] = true;
+                r["running"] = false;
+                r["deferred_by_power"] = true;
+                r["pause_reason_code"] = dec.pause_reason_code;
+                r["pause_reason"] = dec.pause_reason;
+                r["resume_hint"] = dec.resume_hint;
+                r["step_key"] = step_key;
+                r["task"] = task.to_json();
+                r["auth"] = auth.to_json();
+                r["power"] = build_power_status_locked();
+                return r;
+            }
+
+            task.submitted_round_keys.insert(step_key);
             task.last_prompt = effective_prompt;
             if (task.goal.empty()) task.goal = effective_prompt;
             task.status = "running";
+            task.schedule_state = "active";
+            task.draining_to_pause = false;
+            task.pause_reason_code.clear();
+            task.pause_reason.clear();
+            task.resume_hint.clear();
             task.last_error.clear();
             task.waiting_reason.clear();
             task.evidence.engine_version = auth.version;
             if (!is_retry) {
                 task.add_message("user", "开发者指令", effective_prompt);
             } else {
-                task.add_decision("人工确认恢复/继续任务（不重放已完成步骤）");
+                task.add_decision("恢复/继续任务（不重放已完成步骤）");
                 task.add_message("progress", "恢复 / 重试任务",
                                  "保留已完成步骤(" + std::to_string(task.count_completed_steps()) +
                                      ")与待确认(" + std::to_string(task.count_pending_confirmations()) +
@@ -1121,19 +1302,16 @@ private:
         auto worker = get_or_create_worker(tid);
         wait_idle(tid);
 
+        worker->stop_kind.store(static_cast<int>(StopKind::None));
         worker->cancel_flag.store(false);
         worker->running.store(true);
-
-        std::string step_key = turn_key.empty()
-                                   ? ("turn:" + tid + ":" + fnv1a_hex(effective_prompt + "|" + std::to_string(epoch_ms())))
-                                   : turn_key;
 
         {
             std::lock_guard<std::mutex> wlk(worker->mu);
             worker->thread = std::thread([this, worker, tid, proj, repo_subdir, test_cmd, effective_prompt,
-                                          resume_tid, step_key, model]() {
+                                          resume_tid, step_key, model, skip_baseline_first]() {
                 execute_turn_bg(worker, tid, proj, repo_subdir, test_cmd, effective_prompt,
-                                resume_tid, step_key, model);
+                                resume_tid, step_key, model, SelectionTurnCtx{}, skip_baseline_first);
             });
         }
 
@@ -1144,6 +1322,7 @@ private:
         r["step_key"] = step_key;
         r["task"] = tasks_[tid].to_json();
         r["auth"] = auth.to_json();
+        r["power"] = build_power_status_locked();
         return r;
     }
 
@@ -1152,11 +1331,12 @@ private:
                          const ProjectInfo& proj,
                          const std::string& repo_subdir,
                          const std::string& test_cmd,
-                         const std::string& prompt,
-                         const std::string& resume_tid,
-                         const std::string& step_key,
-                         const std::string& model,
-                         SelectionTurnCtx sel_ctx = SelectionTurnCtx{}) {
+                         const std::string& initial_prompt,
+                         const std::string& initial_resume_tid,
+                         const std::string& initial_step_key,
+                         const std::string& initial_model,
+                         SelectionTurnCtx sel_ctx = SelectionTurnCtx{},
+                         bool initial_skip_baseline = false) {
         std::string task_ws_host = proj.workspace_host_path;
         std::string task_copy_id;
         {
@@ -1170,208 +1350,356 @@ private:
             task_copy_id = it->second.task_copy_id;
         }
 
-        // 1. Run baseline test if configured and never run yet (skip baseline in selection mode).
-        if (!sel_ctx.enabled && !test_cmd.empty()) {
-            bool need_baseline = false;
-            std::string base_key = "baseline:" + tid + ":" + test_cmd;
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                auto it = tasks_.find(tid);
-                if (it != tasks_.end() && it->second.evidence.baseline_exit_code < 0) {
-                    bool skip = false;
-                    it->second.begin_step(base_key, "baseline_test", "运行修复前基线测试", test_cmd,
-                                          false, skip);
-                    need_baseline = !skip;
-                    store_.save(it->second);
-                }
-            }
-            if (need_baseline && !worker->cancel_flag.load()) {
-                std::string out;
-                int64_t ms = 0;
-                int rc = run_in_project(proj.name, task_ws_host, repo_subdir,
-                                        store_.policy_dir(tid), store_.audit_path(tid), tid,
-                                        {"/bin/sh", "-c", test_cmd}, out, ms, true, task_copy_id);
-                std::lock_guard<std::mutex> lk(mu_);
-                auto it = tasks_.find(tid);
-                if (it != tasks_.end()) {
-                    it->second.evidence.baseline_exit_code = rc;
-                    it->second.evidence.baseline_output = out;
-                    it->second.evidence.commands_run += 1;
-                    it->second.complete_step(base_key, rc, out, ms);
-                    it->second.add_message("command",
-                                           "修复前测试: " + test_cmd + " (退出码 " + std::to_string(rc) + ")",
-                                           out.empty() ? "(无输出)" : out,
-                                           rc == 0 ? "" : out,
-                                           rc);
-                    store_.save(it->second);
-                }
-            }
-        }
+        std::string prompt = initial_prompt;
+        std::string resume_tid = initial_resume_tid;
+        std::string step_key = initial_step_key;
+        std::string model = initial_model;
+        bool skip_baseline = initial_skip_baseline;
 
-        // 2. Idempotent reservation of the Codex modification turn.
-        bool skip_turn = false;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            auto it = tasks_.find(tid);
-            if (it == tasks_.end()) {
-                worker->running.store(false);
-                return;
+        auto requeue_front_locked = [](TaskState& task, const std::string& key,
+                                       const std::string& pr, const std::string& md, bool skip_base) {
+            if (task.has_completed_side_effect(key)) return;
+            for (const auto& q : task.queued_rounds) {
+                if (q.round_key == key) return;
             }
-            it->second.begin_step(step_key, "model_turn", "Codex 本地分析与修复", "codex exec",
-                                  true, skip_turn);
-            store_.save(it->second);
-        }
+            QueuedRound qr;
+            qr.round_key = key;
+            qr.prompt = pr;
+            qr.model = md;
+            qr.skip_baseline = skip_base;
+            qr.enqueued_at = epoch_ms();
+            task.submitted_round_keys.insert(key);
+            task.queued_rounds.insert(task.queued_rounds.begin(), std::move(qr));
+        };
 
-        if (!skip_turn) {
-            EngineTurnRequest er;
-            er.project = proj.name;
-            er.task_id = tid;
-            er.task_copy_id = task_copy_id;
-            er.workspace_host_path = task_ws_host;
-            er.repo_subdir = repo_subdir;
-            er.policy_file = store_.policy_path(tid);
-            er.policy_dir = store_.policy_dir(tid);
-            er.audit_file = store_.audit_path(tid);
-            er.auth_dir = cfg_.auth_dir;
-            er.prompt = prompt;
-            er.resume_thread_id = resume_tid;
-            er.model = model;
-            er.direct_exec = cfg_.direct_exec;
+        auto apply_pause_checkpoint_locked = [&](TaskState& task, const ScheduleDecision& dec,
+                                                 const std::string& headline, const std::string& detail) {
+            task.status = (dec.kind == ScheduleDecisionKind::SuspendImmediately) ? "paused_suspend" : "paused_power";
+            task.schedule_state = task.status;
+            task.draining_to_pause = false;
+            task.active_phase = "none";
+            task.pause_reason_code = dec.pause_reason_code;
+            task.pause_reason = dec.pause_reason;
+            task.resume_hint = dec.resume_hint;
+            task.paused_at = epoch_ms();
+            task.waiting_reason = task.compute_waiting_reason();
+            task.add_message("progress", headline, detail);
+            if (task.coordinator_managed) {
+                coordinator_.add_message(
+                    "coordinator",
+                    headline + " · " + task.title,
+                    "状态=" + task.status + " · 原因：" + dec.pause_reason + " · 恢复：" + dec.resume_hint,
+                    task.task_id);
+                coord_store_.save(coordinator_);
+            }
+            store_.save(task);
+        };
 
-            auto result = engine_->run_turn(
-                er, worker->pgid, worker->cancel_flag,
-                [this, &tid](const EngineEvent& ev) {
+        while (true) {
+            // 1. Run baseline test if configured and never run yet (skip baseline in selection mode or resumed checkpoint).
+            if (!sel_ctx.enabled && !skip_baseline && !test_cmd.empty()) {
+                bool need_baseline = false;
+                std::string base_key = "baseline:" + tid + ":" + test_cmd;
+                {
                     std::lock_guard<std::mutex> lk(mu_);
                     auto it = tasks_.find(tid);
-                    if (it == tasks_.end()) return;
-                    TaskState& task = it->second;
-                    if (!ev.thread_id.empty()) {
-                        task.evidence.codex_thread_id = ev.thread_id;
+                    if (it != tasks_.end() && it->second.evidence.baseline_exit_code < 0) {
+                        bool skip = false;
+                        it->second.active_phase = "baseline_test";
+                        it->second.begin_step(base_key, "baseline_test", "运行修复前基线测试", test_cmd,
+                                              false, skip);
+                        need_baseline = !skip;
+                        store_.save(it->second);
                     }
-                    if (ev.type == "command_start") {
-                        task.add_message("progress", ev.title, ev.command);
-                    } else if (ev.type == "command_done") {
+                }
+                if (need_baseline && !worker->cancel_flag.load()) {
+                    std::string out;
+                    int64_t ms = 0;
+                    int rc = run_in_project(proj.name, task_ws_host, repo_subdir,
+                                            store_.policy_dir(tid), store_.audit_path(tid), tid,
+                                            {"/bin/sh", "-c", test_cmd}, out, ms, true, task_copy_id);
+                    std::lock_guard<std::mutex> lk(mu_);
+                    auto it = tasks_.find(tid);
+                    if (it != tasks_.end()) {
+                        TaskState& task = it->second;
+                        task.evidence.baseline_exit_code = rc;
+                        task.evidence.baseline_output = out;
                         task.evidence.commands_run += 1;
+                        task.evidence.elapsed_ms += ms;
+                        task.complete_step(base_key, rc, out, ms);
                         task.add_message("command",
-                                         ev.command + " (退出码 " + std::to_string(ev.exit_code) + ")",
-                                         ev.text, ev.raw_error, ev.exit_code);
-                    } else if (ev.type == "message") {
-                        task.add_message("assistant", ev.title, ev.text);
-                    } else if (ev.type == "reasoning" || ev.type == "file_change" ||
-                               ev.type == "status" || ev.type == "thread") {
-                        task.add_message("progress", ev.title, ev.text);
-                    } else if (ev.type == "error") {
-                        task.add_message("error", ev.title, ev.text, ev.raw_error, -1);
+                                         "修复前测试: " + test_cmd + " (退出码 " + std::to_string(rc) + ")",
+                                         out.empty() ? "(无输出)" : out,
+                                         rc == 0 ? "" : out,
+                                         rc);
+
+                        // Checkpoint gate right after finishing current compile/test (baseline):
+                        // If battery+lock or hard power limit fired during baseline test, finish it and pause BEFORE model_turn!
+                        sync_power_flags_locked();
+                        int sk = worker->stop_kind.load();
+                        if (worker->cancel_flag.load() && sk == static_cast<int>(StopKind::Cancel)) {
+                            task.status = "cancelled";
+                            task.schedule_state = "cancelled";
+                            task.draining_to_pause = false;
+                            task.active_phase = "none";
+                            task.run_to_completion = false;
+                            task.queued_rounds.clear();
+                            store_.save(task);
+                            worker->running.store(false);
+                            return;
+                        }
+                        ScheduleDecision dec = power_.evaluate_task(task.run_to_completion, false);
+                        if (dec.kind != ScheduleDecisionKind::AllowContinue || task.draining_to_pause) {
+                            if (dec.kind == ScheduleDecisionKind::AllowContinue && task.draining_to_pause) {
+                                dec.kind = ScheduleDecisionKind::DrainCurrentThenPauseNext;
+                                dec.pause_reason_code = task.pause_reason_code.empty() ? "battery_screen_locked" : task.pause_reason_code;
+                                dec.pause_reason = task.pause_reason.empty() ? "电池供电且已锁屏：已收尾当前编译与测试，暂停下一轮。" : task.pause_reason;
+                                dec.resume_hint = task.resume_hint.empty() ? "接入电源自动续跑，或解锁后点击「恢复任务」" : task.resume_hint;
+                            }
+                            requeue_front_locked(task, step_key, prompt, model, /*skip_base=*/true);
+                            apply_pause_checkpoint_locked(
+                                task, dec,
+                                "已收尾当前编译与测试，暂停下一轮",
+                                "基线编译测试已收尾（退出码 " + std::to_string(rc) + "）；" + dec.pause_reason +
+                                    "\n恢复方式：" + dec.resume_hint);
+                            worker->running.store(false);
+                            return;
+                        }
+                        store_.save(task);
                     }
-                    store_.save(task);
-                });
-
-            std::lock_guard<std::mutex> lk(mu_);
-            auto it = tasks_.find(tid);
-            if (it == tasks_.end()) {
-                worker->running.store(false);
-                return;
-            }
-            TaskState& task = it->second;
-            if (!result.thread_id.empty()) task.evidence.codex_thread_id = result.thread_id;
-            task.evidence.elapsed_ms += result.elapsed_ms;
-            ingest_audit_file(task);
-            refresh_git_evidence(task, proj);
-
-            if (!result.ok) {
-                std::string st = result.cancelled     ? "cancelled"
-                               : result.auth_missing  ? "auth_required"
-                               : result.disconnected  ? "disconnected"
-                                                      : "failed";
-                task.fail_step(step_key, st, result.exit_code, result.raw_error, result.elapsed_ms);
-                task.status = st;
-                task.last_error = result.raw_error;
-                task.waiting_reason = task.compute_waiting_reason();
-                if (sel_ctx.enabled) {
-                    task.active_handoff.trial_status = st;
-                    task.active_handoff.error_message =
-                        (st == "disconnected" ? "模型断网中断，稳定版未被替换，恢复后不重放修改。"
-                         : st == "cancelled"  ? "已停止执行，稳定版未被替换。"
-                                              : "AI 执行失败，稳定版未被替换。") +
-                        (result.raw_error.empty() ? "" : ("\n" + result.raw_error));
-                    task.active_handoff.updated_at = epoch_ms();
                 }
-                task.add_message("error",
-                                 st == "cancelled"      ? "已停止执行"
-                                 : st == "auth_required" ? "Codex 授权不可用"
-                                 : st == "disconnected"  ? "模型连接中断"
-                                                         : "执行失败",
-                                 "已保留已完成步骤(" + std::to_string(task.count_completed_steps()) +
-                                     ")与待确认(" + std::to_string(task.count_pending_confirmations()) + ")。",
-                                 result.raw_error, result.exit_code);
-                if (task.coordinator_managed) {
-                    coordinator_.add_message(
-                        "coordinator",
-                        "任务进展更新 · " + task.title,
-                        "状态=" + st + "，项目=" + task.project +
-                            (task.waiting_reason.empty() ? "" : ("，等待原因：" + task.waiting_reason)),
-                        task.task_id);
-                    coord_store_.save(coordinator_);
-                }
-                store_.save(task);
-                worker->running.store(false);
-                return;
             }
-            task.complete_step(step_key, 0, result.assistant_text, result.elapsed_ms);
-            store_.save(task);
-        }
 
-        // 3. Independent post-fix test verification on device (outside model text, real exit code!).
-        int verify_rc = 0;
-        if (!test_cmd.empty() && !worker->cancel_flag.load()) {
-            std::string verify_key = "verify:" + step_key + ":" + test_cmd;
-            bool skip_verify = false;
+            // 2. Idempotent reservation of the Codex modification turn.
+            bool skip_turn = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 auto it = tasks_.find(tid);
-                if (it != tasks_.end()) {
-                    it->second.begin_step(verify_key, "verify_test", "运行修复后验收测试", test_cmd,
-                                          false, skip_verify);
-                    store_.save(it->second);
+                if (it == tasks_.end()) {
+                    worker->running.store(false);
+                    return;
                 }
+                it->second.active_phase = "model_turn";
+                it->second.begin_step(step_key, "model_turn", "Codex 本地分析与修复", "codex exec",
+                                      true, skip_turn);
+                store_.save(it->second);
             }
-            if (!skip_verify) {
-                std::string out;
-                int64_t ms = 0;
-                int rc = run_in_project(proj.name, task_ws_host, repo_subdir,
-                                        store_.policy_dir(tid), store_.audit_path(tid), tid,
-                                        {"/bin/sh", "-c", test_cmd}, out, ms, true, task_copy_id);
-                verify_rc = rc;
+
+            if (!skip_turn) {
+                EngineTurnRequest er;
+                er.project = proj.name;
+                er.task_id = tid;
+                er.task_copy_id = task_copy_id;
+                er.workspace_host_path = task_ws_host;
+                er.repo_subdir = repo_subdir;
+                er.policy_file = store_.policy_path(tid);
+                er.policy_dir = store_.policy_dir(tid);
+                er.audit_file = store_.audit_path(tid);
+                er.auth_dir = cfg_.auth_dir;
+                er.prompt = prompt;
+                er.resume_thread_id = resume_tid;
+                er.model = model;
+                er.direct_exec = cfg_.direct_exec;
+
+                auto result = engine_->run_turn(
+                    er, worker->pgid, worker->cancel_flag,
+                    [this, &tid](const EngineEvent& ev) {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        auto it = tasks_.find(tid);
+                        if (it == tasks_.end()) return;
+                        TaskState& task = it->second;
+                        if (!ev.thread_id.empty()) {
+                            task.evidence.codex_thread_id = ev.thread_id;
+                        }
+                        if (ev.type == "command_start") {
+                            task.add_message("progress", ev.title, ev.command);
+                        } else if (ev.type == "command_done") {
+                            task.evidence.commands_run += 1;
+                            task.add_message("command",
+                                             ev.command + " (退出码 " + std::to_string(ev.exit_code) + ")",
+                                             ev.text, ev.raw_error, ev.exit_code);
+                        } else if (ev.type == "message") {
+                            task.add_message("assistant", ev.title, ev.text);
+                        } else if (ev.type == "reasoning" || ev.type == "file_change" ||
+                                   ev.type == "status" || ev.type == "thread") {
+                            task.add_message("progress", ev.title, ev.text);
+                        } else if (ev.type == "error") {
+                            task.add_message("error", ev.title, ev.text, ev.raw_error, -1);
+                        }
+                        store_.save(task);
+                    });
+
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = tasks_.find(tid);
+                if (it == tasks_.end()) {
+                    worker->running.store(false);
+                    return;
+                }
+                TaskState& task = it->second;
+                if (!result.thread_id.empty()) task.evidence.codex_thread_id = result.thread_id;
+                task.evidence.elapsed_ms += result.elapsed_ms;
+                ingest_audit_file(task);
+                refresh_git_evidence(task, proj);
+
+                if (!result.ok) {
+                    int sk = worker->stop_kind.load();
+                    if (result.cancelled && (sk == static_cast<int>(StopKind::Suspend) ||
+                                             sk == static_cast<int>(StopKind::HardPowerPause))) {
+                        task.fail_step(step_key, "interrupted", result.exit_code,
+                                       sk == static_cast<int>(StopKind::Suspend)
+                                           ? "系统强制休眠，已保存检查点，恢复后不重放已完成步骤"
+                                           : "设备供电/温控限制触发，已保存检查点并暂停",
+                                       result.elapsed_ms);
+                        requeue_front_locked(task, step_key, prompt, model, /*skip_base=*/true);
+                        ScheduleDecision dec = power_.evaluate_task(task.run_to_completion, false);
+                        {
+                            std::lock_guard<std::mutex> rlk(worker->reason_mu);
+                            if (!worker->pending_pause_code.empty()) {
+                                dec.pause_reason_code = worker->pending_pause_code;
+                                dec.pause_reason = worker->pending_pause_reason;
+                                dec.resume_hint = worker->pending_resume_hint;
+                            }
+                        }
+                        dec.kind = (sk == static_cast<int>(StopKind::Suspend))
+                                       ? ScheduleDecisionKind::SuspendImmediately
+                                       : ScheduleDecisionKind::PauseImmediately;
+                        apply_pause_checkpoint_locked(
+                            task, dec,
+                            sk == static_cast<int>(StopKind::Suspend) ? "系统休眠已保存检查点" : "供电/温控限制已暂停",
+                            dec.pause_reason + "\n恢复方式：" + dec.resume_hint +
+                                "（已完成步骤 " + std::to_string(task.count_completed_steps()) + " 步不重放）");
+                        worker->running.store(false);
+                        return;
+                    }
+
+                    std::string st = result.cancelled     ? "cancelled"
+                                   : result.auth_missing  ? "auth_required"
+                                   : result.disconnected  ? "disconnected"
+                                                          : "failed";
+                    task.fail_step(step_key, st, result.exit_code, result.raw_error, result.elapsed_ms);
+                    task.status = st;
+                    task.schedule_state = st;
+                    task.draining_to_pause = false;
+                    task.active_phase = "none";
+                    if (st == "cancelled") {
+                        task.run_to_completion = false;
+                        task.queued_rounds.clear();
+                    }
+                    task.last_error = result.raw_error;
+                    task.waiting_reason = task.compute_waiting_reason();
+                    if (sel_ctx.enabled) {
+                        task.active_handoff.trial_status = st;
+                        task.active_handoff.error_message =
+                            (st == "disconnected" ? "模型断网中断，稳定版未被替换，恢复后不重放修改。"
+                             : st == "cancelled"  ? "已停止执行，稳定版未被替换。"
+                                                  : "AI 执行失败，稳定版未被替换。") +
+                            (result.raw_error.empty() ? "" : ("\n" + result.raw_error));
+                        task.active_handoff.updated_at = epoch_ms();
+                    }
+                    task.add_message("error",
+                                     st == "cancelled"      ? "已停止执行"
+                                     : st == "auth_required" ? "Codex 授权不可用"
+                                     : st == "disconnected"  ? "模型连接中断"
+                                                             : "执行失败",
+                                     "已保留已完成步骤(" + std::to_string(task.count_completed_steps()) +
+                                         ")与待确认(" + std::to_string(task.count_pending_confirmations()) + ")。",
+                                     result.raw_error, result.exit_code);
+                    if (task.coordinator_managed) {
+                        coordinator_.add_message(
+                            "coordinator",
+                            "任务进展更新 · " + task.title,
+                            "状态=" + st + "，项目=" + task.project +
+                                (task.waiting_reason.empty() ? "" : ("，等待原因：" + task.waiting_reason)),
+                            task.task_id);
+                        coord_store_.save(coordinator_);
+                    }
+                    store_.save(task);
+                    worker->running.store(false);
+                    return;
+                }
+                task.complete_step(step_key, 0, result.assistant_text, result.elapsed_ms);
+                store_.save(task);
+            }
+
+            // 3. Independent post-fix test verification on device (outside model text, real exit code!).
+            // Note: When draining_to_pause (battery+lock), we intentionally finish this current compile & test cleanly.
+            int verify_rc = 0;
+            if (!test_cmd.empty() && !worker->cancel_flag.load()) {
+                std::string verify_key = "verify:" + step_key + ":" + test_cmd;
+                bool skip_verify = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    auto it = tasks_.find(tid);
+                    if (it != tasks_.end()) {
+                        it->second.active_phase = "verify_test";
+                        it->second.begin_step(verify_key, "verify_test", "运行修复后验收测试", test_cmd,
+                                              false, skip_verify);
+                        store_.save(it->second);
+                    }
+                }
+                if (!skip_verify) {
+                    std::string out;
+                    int64_t ms = 0;
+                    int rc = run_in_project(proj.name, task_ws_host, repo_subdir,
+                                            store_.policy_dir(tid), store_.audit_path(tid), tid,
+                                            {"/bin/sh", "-c", test_cmd}, out, ms, true, task_copy_id);
+                    verify_rc = rc;
+                    std::lock_guard<std::mutex> lk(mu_);
+                    auto it = tasks_.find(tid);
+                    if (it != tasks_.end()) {
+                        TaskState& task = it->second;
+                        task.evidence.final_exit_code = rc;
+                        task.evidence.final_output = out;
+                        task.evidence.commands_run += 1;
+                        task.evidence.elapsed_ms += ms;
+                        task.complete_step(verify_key, rc, out, ms);
+                        task.add_message("command",
+                                         "修复后测试: " + test_cmd + " (退出码 " + std::to_string(rc) + ")",
+                                         out.empty() ? "(测试通过，无错误输出)" : out,
+                                         rc == 0 ? "" : out,
+                                         rc);
+                        refresh_git_evidence(task, proj);
+                        ingest_audit_file(task);
+                        if (sel_ctx.enabled) {
+                            task.active_handoff.test_exit_code = rc;
+                            task.active_handoff.turn_diff = task.evidence.git_diff;
+                            task.active_handoff.updated_at = epoch_ms();
+                        }
+                        task.status = (task.count_pending_confirmations() > 0) ? "waiting_confirm"
+                                    : (rc == 0 ? "completed" : "failed");
+                        if (rc != 0) {
+                            task.last_error = "修复后测试仍失败（退出码 " + std::to_string(rc) + "）";
+                            if (sel_ctx.enabled) {
+                                task.active_handoff.trial_status = "failed";
+                                task.active_handoff.error_message =
+                                    "修复后测试失败（退出码 " + std::to_string(rc) + "），稳定版未被替换。\n" + out;
+                            }
+                        }
+                        task.waiting_reason = task.compute_waiting_reason();
+                        if (task.coordinator_managed) {
+                            detect_conflicts_locked(proj.name);
+                            coordinator_.add_message(
+                                "coordinator",
+                                "真实进展汇总 · " + task.title,
+                                "项目=" + task.project + " 分支=" + task.task_branch +
+                                    " 状态=" + task.status + " 测试退出码=" +
+                                    std::to_string(task.evidence.baseline_exit_code) + "->" +
+                                    std::to_string(task.evidence.final_exit_code) +
+                                    " 改动文件=" + std::to_string(task.modified_files.size()) + " 个",
+                                task.task_id);
+                            coord_store_.save(coordinator_);
+                        }
+                        store_.save(task);
+                    }
+                }
+            } else if (!worker->cancel_flag.load()) {
                 std::lock_guard<std::mutex> lk(mu_);
                 auto it = tasks_.find(tid);
                 if (it != tasks_.end()) {
                     TaskState& task = it->second;
-                    task.evidence.final_exit_code = rc;
-                    task.evidence.final_output = out;
-                    task.evidence.commands_run += 1;
-                    task.complete_step(verify_key, rc, out, ms);
-                    task.add_message("command",
-                                     "修复后测试: " + test_cmd + " (退出码 " + std::to_string(rc) + ")",
-                                     out.empty() ? "(测试通过，无错误输出)" : out,
-                                     rc == 0 ? "" : out,
-                                     rc);
                     refresh_git_evidence(task, proj);
                     ingest_audit_file(task);
-                    if (sel_ctx.enabled) {
-                        task.active_handoff.test_exit_code = rc;
-                        task.active_handoff.turn_diff = task.evidence.git_diff;
-                        task.active_handoff.updated_at = epoch_ms();
-                    }
-                    task.status = (task.count_pending_confirmations() > 0) ? "waiting_confirm"
-                                : (rc == 0 ? "completed" : "failed");
-                    if (rc != 0) {
-                        task.last_error = "修复后测试仍失败（退出码 " + std::to_string(rc) + "）";
-                        if (sel_ctx.enabled) {
-                            task.active_handoff.trial_status = "failed";
-                            task.active_handoff.error_message =
-                                "修复后测试失败（退出码 " + std::to_string(rc) + "），稳定版未被替换。\n" + out;
-                        }
-                    }
+                    task.status = (task.count_pending_confirmations() > 0) ? "waiting_confirm" : "completed";
                     task.waiting_reason = task.compute_waiting_reason();
                     if (task.coordinator_managed) {
                         detect_conflicts_locked(proj.name);
@@ -1379,124 +1707,195 @@ private:
                             "coordinator",
                             "真实进展汇总 · " + task.title,
                             "项目=" + task.project + " 分支=" + task.task_branch +
-                                " 状态=" + task.status + " 测试退出码=" +
-                                std::to_string(task.evidence.baseline_exit_code) + "->" +
-                                std::to_string(task.evidence.final_exit_code) +
-                                " 改动文件=" + std::to_string(task.modified_files.size()) + " 个",
+                                " 状态=" + task.status + " 改动文件=" +
+                                std::to_string(task.modified_files.size()) + " 个",
                             task.task_id);
                         coord_store_.save(coordinator_);
                     }
                     store_.save(task);
                 }
             }
-        } else {
-            std::lock_guard<std::mutex> lk(mu_);
-            auto it = tasks_.find(tid);
-            if (it != tasks_.end()) {
-                TaskState& task = it->second;
-                refresh_git_evidence(task, proj);
-                ingest_audit_file(task);
-                task.status = (task.count_pending_confirmations() > 0) ? "waiting_confirm" : "completed";
-                task.waiting_reason = task.compute_waiting_reason();
-                if (task.coordinator_managed) {
-                    detect_conflicts_locked(proj.name);
-                    coordinator_.add_message(
-                        "coordinator",
-                        "真实进展汇总 · " + task.title,
-                        "项目=" + task.project + " 分支=" + task.task_branch +
-                            " 状态=" + task.status + " 改动文件=" +
-                            std::to_string(task.modified_files.size()) + " 个",
-                        task.task_id);
-                    coord_store_.save(coordinator_);
+
+            // 4. Selection handoff mode: finalize snapshot, re-verify version freshness, and stage candidate trial via ohapp try.
+            if (sel_ctx.enabled && !worker->cancel_flag.load() && verify_rc == 0) {
+                if (!sel_ctx.snap_dir.empty() && !sel_ctx.repo_host_dir.empty()) {
+                    WorkspaceSnapshot::finalize_post_turn(sel_ctx.repo_host_dir, sel_ctx.snap_dir);
                 }
-                store_.save(task);
-            }
-        }
 
-        // 4. Selection handoff mode: finalize snapshot, re-verify version freshness, and stage candidate trial via ohapp try.
-        if (sel_ctx.enabled && !worker->cancel_flag.load() && verify_rc == 0) {
-            if (!sel_ctx.snap_dir.empty() && !sel_ctx.repo_host_dir.empty()) {
-                WorkspaceSnapshot::finalize_post_turn(sel_ctx.repo_host_dir, sel_ctx.snap_dir);
-            }
-
-            // Re-check version freshness before building/activating candidate so stale edits never replace stable.
-            Json live_scene;
-            std::string stale_reason;
-            bool still_fresh = load_app_scene(proj.name, live_scene) &&
-                               SelectionHandoff::check_version_freshness(sel_ctx.draft, live_scene, stale_reason);
-            if (!still_fresh) {
-                std::lock_guard<std::mutex> lk(mu_);
-                auto it = tasks_.find(tid);
-                if (it != tasks_.end()) {
-                    TaskState& task = it->second;
-                    task.status = "failed";
-                    task.last_error = stale_reason.empty() ? "应用版本已变化，取消候选构建，稳定版未替换。" : stale_reason;
-                    task.active_handoff.trial_status = "stale_version";
-                    task.active_handoff.error_message = task.last_error;
-                    task.active_handoff.updated_at = epoch_ms();
-                    task.add_message("error", "版本已过期，取消候选构建", task.last_error);
-                    store_.save(task);
+                Json live_scene;
+                std::string stale_reason;
+                bool still_fresh = load_app_scene(proj.name, live_scene) &&
+                                   SelectionHandoff::check_version_freshness(sel_ctx.draft, live_scene, stale_reason);
+                if (!still_fresh) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    auto it = tasks_.find(tid);
+                    if (it != tasks_.end()) {
+                        TaskState& task = it->second;
+                        task.status = "failed";
+                        task.schedule_state = "failed";
+                        task.active_phase = "none";
+                        task.draining_to_pause = false;
+                        task.last_error = stale_reason.empty() ? "应用版本已变化，取消候选构建，稳定版未替换。" : stale_reason;
+                        task.active_handoff.trial_status = "stale_version";
+                        task.active_handoff.error_message = task.last_error;
+                        task.active_handoff.updated_at = epoch_ms();
+                        task.add_message("error", "版本已过期，取消候选构建", task.last_error);
+                        store_.save(task);
+                    }
+                    worker->running.store(false);
+                    return;
                 }
-                worker->running.store(false);
-                return;
+
+                std::string try_key = "ohapp_try:" + step_key;
+                bool skip_try = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    auto it = tasks_.find(tid);
+                    if (it != tasks_.end()) {
+                        TaskState& task = it->second;
+                        task.active_phase = "build_candidate";
+                        task.active_handoff.trial_status = "building_candidate";
+                        task.active_handoff.updated_at = epoch_ms();
+                        task.begin_step(try_key, "build_candidate", "构建并启动候选版本试用",
+                                        "ohapp try " + proj.name, true, skip_try);
+                        task.add_message("progress", "正在构建候选版本",
+                                         "测试已通过，正在设备普通用户工作区编译候选版本并原地切换试用…");
+                        store_.save(task);
+                    }
+                }
+
+                if (!skip_try) {
+                    std::string try_out;
+                    int64_t try_ms = 0;
+                    int try_rc = run_ohapp({"try", proj.name}, try_out, try_ms);
+                    Json cur_json;
+                    bool has_cur = load_app_current(proj.name, cur_json);
+                    std::string cand_rel = has_cur ? cur_json.get_string("candidate") : "";
+                    std::string active_role = has_cur ? cur_json.get_string("active") : "";
+
+                    std::lock_guard<std::mutex> lk(mu_);
+                    auto it = tasks_.find(tid);
+                    if (it != tasks_.end()) {
+                        TaskState& task = it->second;
+                        task.evidence.elapsed_ms += try_ms;
+                        task.active_handoff.build_output = try_out;
+                        task.active_handoff.updated_at = epoch_ms();
+                        if (try_rc == 0 && active_role == "candidate" && !cand_rel.empty()) {
+                            task.complete_step(try_key, 0, try_out, try_ms);
+                            task.active_handoff.candidate_release = cand_rel;
+                            task.active_handoff.trial_status = "candidate_ready";
+                            task.active_handoff.error_message.clear();
+                            task.status = "completed";
+                            task.add_message("progress",
+                                             "候选版本已就绪: " + cand_rel,
+                                             "已保持原有运行状态并在原处切换至候选版本，请试用后点击「保留」或「撤回」。");
+                        } else {
+                            task.fail_step(try_key, "failed", try_rc, try_out, try_ms);
+                            task.status = "failed";
+                            task.last_error = "候选版本构建或启动失败（退出码 " + std::to_string(try_rc) + "），稳定版未被替换。";
+                            task.active_handoff.trial_status = "failed";
+                            task.active_handoff.error_message = task.last_error + (try_out.empty() ? "" : ("\n" + try_out));
+                            task.add_message("error", "候选版本失败，已保留稳定版", task.last_error, try_out, try_rc);
+                        }
+                        store_.save(task);
+                    }
+                }
             }
 
-            std::string try_key = "ohapp_try:" + step_key;
-            bool skip_try = false;
+            // 5. Next-round scheduler gate: decide whether to continue into the next queued round
+            // or pause cleanly with checkpoint, pause reason, and resume hint.
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                sync_power_flags_locked();
                 auto it = tasks_.find(tid);
-                if (it != tasks_.end()) {
-                    TaskState& task = it->second;
-                    task.active_handoff.trial_status = "building_candidate";
-                    task.active_handoff.updated_at = epoch_ms();
-                    task.begin_step(try_key, "build_candidate", "构建并启动候选版本试用",
-                                    "ohapp try " + proj.name, true, skip_try);
-                    task.add_message("progress", "正在构建候选版本",
-                                     "测试已通过，正在设备普通用户工作区编译候选版本并原地切换试用…");
-                    store_.save(task);
-                }
-            }
+                if (it == tasks_.end()) break;
+                TaskState& task = it->second;
 
-            if (!skip_try) {
-                std::string try_out;
-                int64_t try_ms = 0;
-                int try_rc = run_ohapp({"try", proj.name}, try_out, try_ms);
-                Json cur_json;
-                bool has_cur = load_app_current(proj.name, cur_json);
-                std::string cand_rel = has_cur ? cur_json.get_string("candidate") : "";
-                std::string active_role = has_cur ? cur_json.get_string("active") : "";
-
-                std::lock_guard<std::mutex> lk(mu_);
-                auto it = tasks_.find(tid);
-                if (it != tasks_.end()) {
-                    TaskState& task = it->second;
-                    task.evidence.elapsed_ms += try_ms;
-                    task.active_handoff.build_output = try_out;
-                    task.active_handoff.updated_at = epoch_ms();
-                    if (try_rc == 0 && active_role == "candidate" && !cand_rel.empty()) {
-                        task.complete_step(try_key, 0, try_out, try_ms);
-                        task.active_handoff.candidate_release = cand_rel;
-                        task.active_handoff.trial_status = "candidate_ready";
-                        task.active_handoff.error_message.clear();
-                        task.status = "completed";
+                if (!worker->cancel_flag.load() && task.status == "completed" && !task.queued_rounds.empty()) {
+                    ScheduleDecision next_dec = power_.evaluate_task(task.run_to_completion, false);
+                    if (next_dec.kind == ScheduleDecisionKind::AllowContinue && !task.draining_to_pause) {
+                        QueuedRound next_r = task.queued_rounds.front();
+                        task.queued_rounds.erase(task.queued_rounds.begin());
+                        prompt = next_r.prompt;
+                        step_key = next_r.round_key;
+                        model = next_r.model;
+                        skip_baseline = next_r.skip_baseline;
+                        resume_tid = task.evidence.codex_thread_id;
+                        sel_ctx = SelectionTurnCtx{};
+                        task.status = "running";
+                        task.schedule_state = "active";
+                        task.draining_to_pause = false;
+                        task.last_prompt = prompt;
                         task.add_message("progress",
-                                         "候选版本已就绪: " + cand_rel,
-                                         "已保持原有运行状态并在原处切换至候选版本，请试用后点击「保留」或「撤回」。");
-                    } else {
-                        task.fail_step(try_key, "failed", try_rc, try_out, try_ms);
-                        task.status = "failed";
-                        task.last_error = "候选版本构建或启动失败（退出码 " + std::to_string(try_rc) + "），稳定版未被替换。";
-                        task.active_handoff.trial_status = "failed";
-                        task.active_handoff.error_message = task.last_error + (try_out.empty() ? "" : ("\n" + try_out));
-                        task.add_message("error", "候选版本失败，已保留稳定版", task.last_error, try_out, try_rc);
+                                         task.run_to_completion ? "按单项『跑到完成』进入下一轮" : "按供电策略续跑下一轮",
+                                         "继续执行下一轮（剩余排队 " + std::to_string(task.queued_rounds.size()) + " 轮）：" +
+                                             prompt);
+                        store_.save(task);
+                        continue;
                     }
-                    store_.save(task);
+                    if (next_dec.kind == ScheduleDecisionKind::AllowContinue && task.draining_to_pause) {
+                        next_dec.kind = ScheduleDecisionKind::DrainCurrentThenPauseNext;
+                        next_dec.pause_reason_code = task.pause_reason_code.empty() ? "battery_screen_locked" : task.pause_reason_code;
+                        next_dec.pause_reason = task.pause_reason.empty()
+                                                    ? "电池供电且已锁屏：已收尾当前编译与测试并保存检查点，暂停下一轮。"
+                                                    : task.pause_reason;
+                        next_dec.resume_hint = task.resume_hint.empty()
+                                                   ? "接入电源后自动续跑，或解锁后点击「恢复任务」继续下一轮"
+                                                   : task.resume_hint;
+                    }
+                    apply_pause_checkpoint_locked(
+                        task, next_dec,
+                        "当前编译与测试已收尾，暂停下一轮",
+                        "本轮编译测试已完成（退出码 " + std::to_string(verify_rc) + "），已保留剩余 " +
+                            std::to_string(task.queued_rounds.size()) + " 轮待执行。\n原因：" +
+                            next_dec.pause_reason + "\n恢复方式：" + next_dec.resume_hint);
+                    break;
                 }
+
+                // No queued next round (or task stopped/failed/waiting_confirm): finalize phase cleanly.
+                task.draining_to_pause = false;
+                task.active_phase = "none";
+                if (task.status == "completed" || task.status == "cancelled") {
+                    task.run_to_completion = false;
+                    task.schedule_state = task.status;
+                } else if (task.schedule_state == "draining_to_pause") {
+                    task.schedule_state = task.status;
+                }
+                store_.save(task);
+                break;
             }
         }
 
         worker->running.store(false);
+    }
+
+    static std::vector<QueuedRound> parse_rounds_array(const Json& req, const std::string& tid) {
+        std::vector<QueuedRound> out;
+        if (const Json* arr = req.get("rounds")) {
+            if (arr->is_array()) {
+                for (size_t i = 0; i < arr->as_array().size(); ++i) {
+                    const Json& item = arr->as_array()[i];
+                    QueuedRound q;
+                    if (item.is_string()) {
+                        q.prompt = item.as_string();
+                    } else if (item.is_object()) {
+                        q.prompt = item.get_string("prompt");
+                        q.round_key = item.get_string("idempotency_key");
+                        q.model = item.get_string("model");
+                    }
+                    if (!q.prompt.empty()) {
+                        if (q.round_key.empty()) {
+                            q.round_key = "turn:" + tid + ":r" + std::to_string(i + 2) + ":" +
+                                          fnv1a_hex(q.prompt + "|" + std::to_string(epoch_ms() + static_cast<int64_t>(i)));
+                        }
+                        q.skip_baseline = true;
+                        q.enqueued_at = epoch_ms();
+                        out.push_back(std::move(q));
+                    }
+                }
+            }
+        }
+        return out;
     }
 
     Json op_send_prompt(const Json& req) {
@@ -1504,7 +1903,9 @@ private:
         std::string prompt = req.get_string("prompt");
         std::string turn_key = req.get_string("idempotency_key");
         std::string model = req.get_string("model");
-        return start_turn_common(tid, prompt, turn_key, false, model);
+        bool queue_if_running = req.get_bool("queue_if_running", false);
+        auto extra_rounds = parse_rounds_array(req, tid);
+        return start_turn_common(tid, prompt, turn_key, false, model, queue_if_running, false, false, extra_rounds);
     }
 
     Json op_retry_turn(const Json& req) {
@@ -1522,11 +1923,21 @@ private:
         std::lock_guard<std::mutex> lk(mu_);
         auto it = tasks_.find(tid);
         if (it == tasks_.end()) return error_resp("task_not_found", "未找到任务: " + tid);
-        if (it->second.status == "running") {
+        if (it->second.status == "running" || it->second.status == "paused_power" ||
+            it->second.status == "paused_suspend" || it->second.status == "paused_manual" ||
+            it->second.draining_to_pause) {
             it->second.status = "cancelled";
+            it->second.schedule_state = "cancelled";
+            it->second.draining_to_pause = false;
+            it->second.active_phase = "none";
+            it->second.run_to_completion = false;
+            it->second.queued_rounds.clear();
+            it->second.pause_reason_code.clear();
+            it->second.pause_reason.clear();
+            it->second.resume_hint.clear();
             it->second.last_error = "用户已停止当前执行";
-            it->second.waiting_reason = "已被人工单独停止（其他并行任务未受影响）";
-            it->second.add_decision("人工单独停止本任务");
+            it->second.waiting_reason = "已被人工单独停止（不会随插电/解锁自动恢复，其他并行任务未受影响）";
+            it->second.add_decision("人工单独停止本任务（清除待续队列与单项例外）");
             if (it->second.coordinator_managed) {
                 coordinator_.add_message("coordinator", "已单独停止任务 · " + it->second.title,
                                          "仅停止任务 " + tid + "，其他并行任务继续运行。", tid);
@@ -1537,6 +1948,7 @@ private:
         Json r = Json::object();
         r["ok"] = true;
         r["task"] = it->second.to_json();
+        r["power"] = build_power_status_locked();
         return r;
     }
 
@@ -3506,11 +3918,13 @@ private:
                 auto it = tasks_.find(tid);
                 if (it == tasks_.end()) return;
                 TaskState& t = it->second;
-                if (!is_task_running(tid) && t.status != "waiting_confirm") {
+                if (!is_task_running(tid) && t.status != "waiting_confirm" &&
+                    t.status != "paused_power" && t.status != "paused_suspend" &&
+                    t.status != "paused_manual") {
                     t.status = "waiting_conflict";
+                    t.waiting_reason = "同文件冲突：" + c.file_path + " 与「" + other_label +
+                                       "」存在差异，等待人工选择保留方案";
                 }
-                t.waiting_reason = "同文件冲突：" + c.file_path + " 与「" + other_label +
-                                   "」存在差异，等待人工选择保留方案";
                 store_.save(t);
             };
             mark_task(c.task_a_id, c.task_b_title);
@@ -3542,6 +3956,17 @@ private:
         tj["running"] = is_task_running(t.task_id);
         tj["needs_human"] = t.needs_human_attention();
         tj["waiting_reason"] = Redactor::redact(t.compute_waiting_reason());
+        tj["run_to_completion"] = t.run_to_completion;
+        tj["draining_to_pause"] = t.draining_to_pause;
+        tj["schedule_state"] = t.schedule_state;
+        tj["active_phase"] = t.active_phase;
+        tj["pause_reason_code"] = t.pause_reason_code;
+        tj["pause_reason"] = Redactor::redact(t.pause_reason);
+        tj["resume_hint"] = Redactor::redact(t.resume_hint);
+        tj["queued_rounds_count"] = static_cast<int>(t.queued_rounds.size());
+        tj["resumed_count"] = t.resumed_count;
+        tj["resumed_by"] = t.resumed_by;
+        tj["elapsed_ms"] = t.evidence.elapsed_ms;
         tj["baseline_exit_code"] = t.evidence.baseline_exit_code;
         tj["final_exit_code"] = t.evidence.final_exit_code;
         tj["commands_run"] = t.evidence.commands_run;
@@ -3578,8 +4003,15 @@ private:
         // Real progress summary computed strictly from persisted/live task facts.
         std::ostringstream prog;
         if (is_task_running(t.task_id)) {
-            prog << "正在执行中 · 已完成 " << t.count_completed_steps() << " 步 · 命令 "
-                 << t.evidence.commands_run << " 次";
+            if (t.draining_to_pause) {
+                prog << "收尾当前编译与测试中（随后暂停下一轮） · 已完成 " << t.count_completed_steps() << " 步";
+            } else {
+                prog << "正在执行中 · 已完成 " << t.count_completed_steps() << " 步 · 命令 "
+                     << t.evidence.commands_run << " 次";
+            }
+        } else if (t.status == "paused_power" || t.status == "paused_suspend" || t.status == "paused_manual") {
+            prog << "已暂停（检查点保留） · 已完成 " << t.count_completed_steps() << " 步 · 待续 "
+                 << t.queued_rounds.size() << " 轮";
         } else {
             prog << "已完成 " << t.count_completed_steps() << " 步";
             if (t.evidence.baseline_exit_code >= 0 || t.evidence.final_exit_code >= 0) {
@@ -3590,7 +4022,11 @@ private:
         if (!t.messages.empty()) {
             const auto& last_m = t.messages.back();
             std::string snippet = last_m.title;
-            if (snippet.size() > 48) snippet = snippet.substr(0, 48) + "…";
+            if (snippet.size() > 48) {
+                size_t cut = 48;
+                while (cut > 0 && (static_cast<unsigned char>(snippet[cut]) & 0xC0) == 0x80) --cut;
+                snippet = snippet.substr(0, cut) + "…";
+            }
             prog << " · 最新：" << snippet;
         }
         tj["real_progress_summary"] = Redactor::redact(prog.str());
@@ -3692,6 +4128,7 @@ private:
         }
         r["projects"] = std::move(projs);
         r["system_changes"] = system_mgr_.to_json_array();
+        r["power"] = build_power_status_locked();
         return r;
     }
 
@@ -3740,6 +4177,7 @@ private:
             std::string model;
             std::string turn_key;
             bool auto_start = false;
+            std::vector<QueuedRound> extra_rounds;
         };
         std::vector<LaunchItem> to_launch;
         std::vector<std::string> created_ids;
@@ -3793,6 +4231,7 @@ private:
             task.branch = task.task_branch;
             task.workspace_reconnected = true;
             task.terminal_id = "term-" + tid;
+            task.run_to_completion = sp.get_bool("run_to_completion", false);
 
             std::string ws_root = cfg_.direct_exec ? copy_ws : "/workspace";
             task.evidence.test_command = test_cmd;
@@ -3827,6 +4266,7 @@ private:
             li.model = sp.get_string("model");
             li.turn_key = sp.get_string("idempotency_key");
             li.auto_start = sp.get_bool("auto_start", !li.prompt.empty());
+            li.extra_rounds = parse_rounds_array(sp, tid);
             to_launch.push_back(std::move(li));
         }
 
@@ -3852,7 +4292,8 @@ private:
         Json launched = Json::array();
         for (const auto& li : to_launch) {
             if (li.auto_start && !li.prompt.empty()) {
-                Json lr = start_turn_common(li.task_id, li.prompt, li.turn_key, false, li.model);
+                Json lr = start_turn_common(li.task_id, li.prompt, li.turn_key, false, li.model,
+                                            false, false, false, li.extra_rounds);
                 launched.push_back(std::move(lr));
             }
         }
@@ -4424,7 +4865,611 @@ private:
         r["auth_state_preserved"] = true;
         r["recovery_brief"] = task.build_recovery_brief();
         r["task"] = task.to_json();
+        r["power"] = build_power_status_locked();
         return r;
+    }
+
+    // ---- Lock-Screen & Power-Aware Task Scheduling ----
+
+    void sync_power_flags_locked() {
+        power_.policy.background_continue_enabled = power_store_.is_background_continue_flag_enabled();
+        power_.real_hardware = RealHardwarePower::probe(cfg_.sysfs_root);
+    }
+
+    Json build_lock_screen_summary_locked() const {
+        EffectivePowerState eff = power_.compute_effective();
+        bool hide_content = eff.screen_locked && power_.policy.lock_screen_hide_content;
+
+        Json j = Json::object();
+        j["privacy_hidden"] = hide_content;
+        j["screen_locked"] = eff.screen_locked;
+        j["lock_screen_hide_content"] = power_.policy.lock_screen_hide_content;
+        j["header"] = hide_content ? "已锁屏 · 项目内容默认隐藏"
+                                   : (eff.screen_locked ? "已锁屏" : "已解锁");
+        j["power_summary"] = eff.summary_zh;
+        j["telemetry_origin"] = eff.telemetry_origin;
+        j["background_execution_guaranteed"] = eff.background_execution_guaranteed;
+        j["guarantee_note"] = eff.guarantee_note;
+
+        // Ordered slots with strictly NO project names, repo names, paths, code, diffs, or prompts when hidden!
+        Json slots = Json::array();
+        int idx = 0;
+        for (const auto& kv : tasks_) {
+            const TaskState& t = kv.second;
+            ++idx;
+            Json s = Json::object();
+            s["slot_index"] = idx;
+            s["slot_label"] = "任务 #" + std::to_string(idx);
+            s["status"] = t.status;
+            s["running"] = is_task_running(t.task_id);
+            s["schedule_state"] = t.schedule_state;
+            s["active_phase"] = t.active_phase;
+            s["draining_to_pause"] = t.draining_to_pause;
+            s["run_to_completion"] = t.run_to_completion;
+            s["pause_reason_code"] = t.pause_reason_code;
+            s["pause_reason"] = Redactor::redact(t.pause_reason);
+            s["resume_hint"] = Redactor::redact(t.resume_hint);
+            s["completed_steps_count"] = t.count_completed_steps();
+            s["queued_rounds_count"] = static_cast<int>(t.queued_rounds.size());
+            s["elapsed_ms"] = t.evidence.elapsed_ms;
+            s["content_redacted"] = hide_content;
+            if (!hide_content) {
+                s["task_id"] = t.task_id;
+                s["title"] = Redactor::redact(t.title);
+                s["project"] = t.project;
+            }
+            slots.push_back(std::move(s));
+        }
+        j["slots"] = std::move(slots);
+        return j;
+    }
+
+    Json build_power_status_locked() {
+        sync_power_flags_locked();
+        Json p = power_.to_json();
+        p["lock_screen_summary"] = build_lock_screen_summary_locked();
+
+        int running_cnt = 0;
+        int draining_cnt = 0;
+        int paused_power_cnt = 0;
+        int paused_suspend_cnt = 0;
+        int paused_manual_cnt = 0;
+        int rtc_cnt = 0;
+        int queued_total = 0;
+        for (const auto& kv : tasks_) {
+            const TaskState& t = kv.second;
+            if (is_task_running(t.task_id)) ++running_cnt;
+            if (t.draining_to_pause) ++draining_cnt;
+            if (t.status == "paused_power") ++paused_power_cnt;
+            if (t.status == "paused_suspend") ++paused_suspend_cnt;
+            if (t.status == "paused_manual") ++paused_manual_cnt;
+            if (t.run_to_completion) ++rtc_cnt;
+            queued_total += static_cast<int>(t.queued_rounds.size());
+        }
+        Json tc = Json::object();
+        tc["running"] = running_cnt;
+        tc["draining_to_pause"] = draining_cnt;
+        tc["paused_power"] = paused_power_cnt;
+        tc["paused_suspend"] = paused_suspend_cnt;
+        tc["paused_manual"] = paused_manual_cnt;
+        tc["run_to_completion_count"] = rtc_cnt;
+        tc["queued_rounds_total"] = queued_total;
+        p["task_counts"] = std::move(tc);
+        return p;
+    }
+
+    struct HardStopTarget {
+        std::string task_id;
+        StopKind kind;
+        std::string pause_code;
+        std::string pause_reason;
+        std::string resume_hint;
+    };
+
+    struct ResumeCandidate {
+        std::string task_id;
+        std::string resumed_by;
+    };
+
+    void reconcile_tasks_after_power_change(const std::string& trigger_event,
+                                            const std::string& origin,
+                                            const std::string& event_summary,
+                                            const std::string& single_task_scope,
+                                            std::vector<std::string>& affected_out) {
+        int64_t t0 = epoch_ms();
+        std::vector<HardStopTarget> hard_stops;
+        std::vector<ResumeCandidate> auto_resumes;
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            sync_power_flags_locked();
+            EffectivePowerState eff = power_.compute_effective();
+
+            for (auto& kv : tasks_) {
+                TaskState& task = kv.second;
+                const std::string& tid = task.task_id;
+                bool running_now = is_task_running(tid);
+
+                // Cancelled or completed tasks are NEVER auto-resumed or modified by power transitions.
+                if (task.status == "cancelled" || task.status == "completed") {
+                    continue;
+                }
+
+                if (running_now) {
+                    ScheduleDecision dec = power_.evaluate_task(task.run_to_completion, /*currently_in_build_or_test=*/true);
+                    if (dec.kind == ScheduleDecisionKind::SuspendImmediately) {
+                        hard_stops.push_back({tid, StopKind::Suspend, dec.pause_reason_code, dec.pause_reason, dec.resume_hint});
+                        affected_out.push_back(tid + ":paused_suspend");
+                    } else if (dec.kind == ScheduleDecisionKind::PauseImmediately) {
+                        hard_stops.push_back({tid, StopKind::HardPowerPause, dec.pause_reason_code, dec.pause_reason, dec.resume_hint});
+                        affected_out.push_back(tid + ":paused_" + dec.pause_reason_code);
+                    } else if (dec.kind == ScheduleDecisionKind::DrainCurrentThenPauseNext) {
+                        if (!task.draining_to_pause) {
+                            task.draining_to_pause = true;
+                            task.schedule_state = "draining_to_pause";
+                            task.pause_reason_code = dec.pause_reason_code;
+                            task.pause_reason = dec.pause_reason;
+                            task.resume_hint = dec.resume_hint;
+                            task.waiting_reason = "正在收尾当前编译与测试，完成后将暂停下一轮：" + dec.pause_reason;
+                            task.add_message("progress", "锁屏供电调度：收尾当前编译测试后暂停下一轮",
+                                             dec.pause_reason + "\n恢复方式：" + dec.resume_hint);
+                            store_.save(task);
+                            affected_out.push_back(tid + ":draining_to_pause");
+                        }
+                    } else if (dec.kind == ScheduleDecisionKind::AllowContinue) {
+                        if (task.draining_to_pause) {
+                            task.draining_to_pause = false;
+                            task.schedule_state = "active";
+                            task.pause_reason_code.clear();
+                            task.pause_reason.clear();
+                            task.resume_hint.clear();
+                            task.waiting_reason.clear();
+                            task.add_message("progress", "取消收尾暂停，继续执行",
+                                             "当前供电/解锁状态允许继续执行下一轮（" + eff.summary_zh + "）。");
+                            store_.save(task);
+                            affected_out.push_back(tid + ":drain_cancelled_continue");
+                        }
+                    }
+                    continue;
+                }
+
+                // Non-running tasks: handle system_suspend / hard limits on paused or queued tasks,
+                // or eligible auto-resume on plug_ac / single-task run_to_completion!
+                if (eff.system_suspended && (task.status == "paused_power" || !task.queued_rounds.empty())) {
+                    ScheduleDecision dec = power_.evaluate_task(task.run_to_completion, false);
+                    task.status = "paused_suspend";
+                    task.schedule_state = "paused_suspend";
+                    task.pause_reason_code = dec.pause_reason_code;
+                    task.pause_reason = dec.pause_reason;
+                    task.resume_hint = dec.resume_hint;
+                    task.paused_at = epoch_ms();
+                    task.waiting_reason = task.compute_waiting_reason();
+                    store_.save(task);
+                    affected_out.push_back(tid + ":paused_suspend");
+                    continue;
+                }
+
+                if (trigger_event == "system_resume" && task.status == "paused_suspend" && !eff.system_suspended) {
+                    task.resume_hint = "系统已唤醒，点击「恢复任务」从检查点继续（已完成步骤不重放）";
+                    task.waiting_reason = task.compute_waiting_reason();
+                    task.add_message("progress", "系统已从休眠唤醒（等待确认恢复）",
+                                     "已完成步骤(" + std::to_string(task.count_completed_steps()) +
+                                         ")与排队轮次(" + std::to_string(task.queued_rounds.size()) +
+                                         ")完整保留，不会自动重放旧命令；点击「恢复任务」继续。");
+                    store_.save(task);
+                    affected_out.push_back(tid + ":wake_ready_to_resume");
+                    continue;
+                }
+
+                if (task.status == "paused_power" && !task.queued_rounds.empty()) {
+                    // Plugging in AC auto-resumes battery/low-battery paused tasks when background_continue is enabled.
+                    if (trigger_event == "plug_ac" && power_.policy.background_continue_enabled &&
+                        (task.pause_reason_code == "battery_screen_locked" ||
+                         task.pause_reason_code == "low_battery")) {
+                        ScheduleDecision dec = power_.evaluate_task(task.run_to_completion, false);
+                        if (dec.kind == ScheduleDecisionKind::AllowContinue) {
+                            auto_resumes.push_back({tid, "ac_power"});
+                        }
+                    } else if (trigger_event == "task_run_to_completion_enabled" &&
+                               !single_task_scope.empty() && tid == single_task_scope &&
+                               task.run_to_completion &&
+                               task.pause_reason_code == "battery_screen_locked") {
+                        ScheduleDecision dec = power_.evaluate_task(true, false);
+                        if (dec.kind == ScheduleDecisionKind::AllowContinue) {
+                            auto_resumes.push_back({tid, "run_to_completion"});
+                        }
+                    }
+                }
+            }
+        }
+
+        // Execute hard stops OUTSIDE mu_ so workers can finish saving checkpoints cleanly without deadlocking.
+        for (const auto& hs : hard_stops) {
+            stop_worker_with_kind(hs.task_id, hs.kind, hs.pause_code, hs.pause_reason, hs.resume_hint);
+            // If worker finished just before cancel took effect, make sure suspend/hard-pause state is reflected if rounds remain.
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = tasks_.find(hs.task_id);
+            if (it != tasks_.end() && it->second.status == "running") {
+                it->second.status = (hs.kind == StopKind::Suspend) ? "paused_suspend" : "paused_power";
+                it->second.schedule_state = it->second.status;
+                it->second.draining_to_pause = false;
+                it->second.active_phase = "none";
+                it->second.pause_reason_code = hs.pause_code;
+                it->second.pause_reason = hs.pause_reason;
+                it->second.resume_hint = hs.resume_hint;
+                it->second.paused_at = epoch_ms();
+                it->second.waiting_reason = it->second.compute_waiting_reason();
+                store_.save(it->second);
+            }
+        }
+
+        // Execute eligible auto-resumes OUTSIDE mu_.
+        for (const auto& rc : auto_resumes) {
+            Json rr = resume_task_internal(rc.task_id, rc.resumed_by);
+            if (rr.get_bool("ok", false)) {
+                affected_out.push_back(rc.task_id + ":resumed_by_" + rc.resumed_by);
+            }
+        }
+
+        int64_t elapsed = epoch_ms() - t0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            power_.append_event(origin, trigger_event, event_summary, affected_out, elapsed);
+            power_store_.save(power_);
+            if (!affected_out.empty()) {
+                std::ostringstream msg;
+                msg << event_summary << " · 影响任务 " << affected_out.size() << " 项";
+                coordinator_.add_message("coordinator", "供电与锁屏调度事件", msg.str());
+                coord_store_.save(coordinator_);
+            }
+        }
+    }
+
+    Json resume_task_internal(const std::string& tid, const std::string& resumed_by) {
+        QueuedRound next_round;
+        bool has_round = false;
+        std::string fallback_prompt;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            sync_power_flags_locked();
+            auto it = tasks_.find(tid);
+            if (it == tasks_.end()) return error_resp("task_not_found", "未找到任务: " + tid);
+            TaskState& task = it->second;
+
+            if (task.status == "cancelled") {
+                return error_resp("task_cancelled", "任务已被人工取消，不会自动恢复；如需新执行请发起新指令。");
+            }
+            if (is_task_running(tid)) {
+                Json r = Json::object();
+                r["ok"] = true;
+                r["running"] = true;
+                r["task"] = task.to_json();
+                r["power"] = build_power_status_locked();
+                return r;
+            }
+
+            ScheduleDecision dec = power_.evaluate_task(task.run_to_completion, false);
+            if (dec.kind != ScheduleDecisionKind::AllowContinue) {
+                task.pause_reason_code = dec.pause_reason_code;
+                task.pause_reason = dec.pause_reason;
+                task.resume_hint = dec.resume_hint;
+                task.waiting_reason = task.compute_waiting_reason();
+                store_.save(task);
+                Json r = error_resp("blocked_by_power_policy", dec.pause_reason + "（" + dec.resume_hint + "）");
+                r["pause_reason_code"] = dec.pause_reason_code;
+                r["pause_reason"] = dec.pause_reason;
+                r["resume_hint"] = dec.resume_hint;
+                r["task"] = task.to_json();
+                r["power"] = build_power_status_locked();
+                return r;
+            }
+
+            if (!task.queued_rounds.empty()) {
+                next_round = task.queued_rounds.front();
+                task.queued_rounds.erase(task.queued_rounds.begin());
+                has_round = true;
+            } else {
+                fallback_prompt = task.last_prompt;
+            }
+
+            task.resumed_count += 1;
+            task.resumed_by = resumed_by;
+            task.replayed_commands_on_recovery = 0;
+            task.draining_to_pause = false;
+            task.pause_reason_code.clear();
+            task.pause_reason.clear();
+            task.resume_hint.clear();
+            task.waiting_reason.clear();
+            task.add_decision("从检查点恢复任务（方式=" + resumed_by + "，已完成步骤不重放）");
+            if (!has_round && fallback_prompt.empty()) {
+                task.status = "idle";
+                task.schedule_state = "active";
+                store_.save(task);
+                Json r = Json::object();
+                r["ok"] = true;
+                r["running"] = false;
+                r["replayed_commands"] = 0;
+                r["task"] = task.to_json();
+                r["power"] = build_power_status_locked();
+                return r;
+            }
+            store_.save(task);
+        }
+
+        if (has_round) {
+            Json r = start_turn_common(tid, next_round.prompt, next_round.round_key, true,
+                                       next_round.model, false, /*from_resume_queue=*/true,
+                                       next_round.skip_baseline);
+            r["resumed_by"] = resumed_by;
+            r["replayed_commands"] = 0;
+            return r;
+        }
+        Json r = start_turn_common(tid, fallback_prompt, "", true, "", false, true, true);
+        r["resumed_by"] = resumed_by;
+        r["replayed_commands"] = 0;
+        return r;
+    }
+
+    Json op_get_power_status() {
+        std::lock_guard<std::mutex> lk(mu_);
+        Json r = Json::object();
+        r["ok"] = true;
+        r["power"] = build_power_status_locked();
+        return r;
+    }
+
+    Json op_report_power_event(const Json& req) {
+        std::string event = req.get_string("event");
+        if (event.empty()) return error_resp("missing_event", "请指定供电/锁屏事件类型");
+        std::string origin = req.get_string("origin", "simulated");
+        if (origin != "real_hardware" && origin != "simulated") origin = "simulated";
+        std::string note = req.get_string("note");
+        std::string summary;
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            sync_power_flags_locked();
+            if (origin == "simulated") {
+                power_.simulated.active = true;
+                power_.simulated.updated_at = power_epoch_ms();
+                if (!note.empty()) power_.simulated.last_event_note = note;
+            }
+
+            if (event == "plug_ac") {
+                if (origin == "simulated") {
+                    power_.simulated.has_power_source = true;
+                    power_.simulated.power_source = "ac";
+                    power_.simulated.has_low_battery_override = true;
+                    power_.simulated.low_battery_override = false;
+                    if (req.get("battery_percent")) {
+                        power_.simulated.has_battery_percent = true;
+                        power_.simulated.battery_percent = static_cast<int>(req.get_int("battery_percent", 80));
+                    }
+                }
+                summary = "接入外部电源（AC）：锁屏任务允许续跑";
+            } else if (event == "unplug_battery") {
+                if (origin == "simulated") {
+                    power_.simulated.has_power_source = true;
+                    power_.simulated.power_source = "battery";
+                    if (req.get("battery_percent")) {
+                        power_.simulated.has_battery_percent = true;
+                        power_.simulated.battery_percent = static_cast<int>(req.get_int("battery_percent", 72));
+                    } else if (!power_.simulated.has_battery_percent) {
+                        power_.simulated.has_battery_percent = true;
+                        power_.simulated.battery_percent = 72;
+                    }
+                    power_.simulated.has_low_battery_override = true;
+                    power_.simulated.low_battery_override =
+                        power_.simulated.battery_percent <= power_.policy.low_battery_threshold;
+                }
+                summary = "拔出电源切换至电池供电（电量 " +
+                          std::to_string(power_.compute_effective().battery_percent) + "%）";
+            } else if (event == "screen_lock") {
+                if (origin == "simulated") power_.simulated.screen_locked = true;
+                else power_.hw_screen_locked = true;
+                summary = "设备已锁屏（项目内容默认隐藏，按供电状态与单项例外调度）";
+            } else if (event == "screen_unlock") {
+                if (origin == "simulated") power_.simulated.screen_locked = false;
+                else power_.hw_screen_locked = false;
+                summary = "设备已解锁（恢复显示项目详情）";
+            } else if (event == "system_suspend") {
+                if (origin == "simulated") {
+                    power_.simulated.system_suspended = true;
+                    power_.simulated.screen_locked = true;
+                } else {
+                    power_.hw_system_suspended = true;
+                    power_.hw_screen_locked = true;
+                }
+                summary = "系统进入强制休眠（所有任务含『跑到完成』保存检查点并暂停）";
+            } else if (event == "system_resume") {
+                if (origin == "simulated") power_.simulated.system_suspended = false;
+                else power_.hw_system_suspended = false;
+                summary = "系统已从休眠唤醒（检查点完整保留，旧命令不重放）";
+            } else if (event == "low_battery") {
+                int pct = static_cast<int>(req.get_int("battery_percent", 10));
+                if (origin == "simulated") {
+                    power_.simulated.has_power_source = true;
+                    power_.simulated.power_source = "battery";
+                    power_.simulated.has_battery_percent = true;
+                    power_.simulated.battery_percent = pct;
+                    power_.simulated.has_low_battery_override = true;
+                    power_.simulated.low_battery_override = true;
+                }
+                summary = "触发低电量保护（电池 " + std::to_string(pct) + "% ≤ 阈值 " +
+                          std::to_string(power_.policy.low_battery_threshold) + "%）";
+            } else if (event == "battery_level") {
+                int pct = static_cast<int>(req.get_int("battery_percent", 50));
+                if (origin == "simulated") {
+                    power_.simulated.has_battery_percent = true;
+                    power_.simulated.battery_percent = pct;
+                    power_.simulated.has_low_battery_override = true;
+                    power_.simulated.low_battery_override =
+                        (power_.simulated.power_source != "ac") && (pct <= power_.policy.low_battery_threshold);
+                }
+                summary = "电池电量更新至 " + std::to_string(pct) + "%";
+            } else if (event == "thermal") {
+                std::string lvl = req.get_string("thermal_level", "hot");
+                double cel = 47.5;
+                if (const Json* c = req.get("thermal_celsius")) {
+                    if (c->is_number()) cel = c->as_double();
+                } else if (lvl == "normal") {
+                    cel = 33.0;
+                } else if (lvl == "warm") {
+                    cel = 41.0;
+                } else if (lvl == "critical") {
+                    cel = 52.0;
+                }
+                if (origin == "simulated") {
+                    power_.simulated.has_thermal = true;
+                    power_.simulated.thermal_level = lvl;
+                    power_.simulated.thermal_celsius = cel;
+                }
+                summary = "设备温度状态变更为 " + thermal_level_zh(lvl) + "（" +
+                          std::to_string(static_cast<int>(std::llround(cel))) + "°C）";
+            } else if (event == "reset_simulation") {
+                power_.simulated = SimulatedPowerState{};
+                summary = "已清除 VM 模拟覆盖状态，仅使用真实硬件探针数据";
+            } else {
+                return error_resp("unknown_power_event", "不支持的供电/锁屏事件: " + event);
+            }
+            if (!note.empty()) summary += " · " + note;
+            power_store_.save(power_);
+        }
+
+        std::vector<std::string> affected;
+        reconcile_tasks_after_power_change(event, origin, summary, "", affected);
+
+        std::lock_guard<std::mutex> lk(mu_);
+        Json r = Json::object();
+        r["ok"] = true;
+        r["event"] = event;
+        r["origin"] = origin;
+        Json aff = Json::array();
+        for (const auto& a : affected) aff.push_back(a);
+        r["affected_tasks"] = std::move(aff);
+        r["power"] = build_power_status_locked();
+        return r;
+    }
+
+    Json op_set_task_run_to_completion(const Json& req) {
+        std::string tid = req.get_string("task_id", active_task_id_);
+        bool enabled = req.get_bool("enabled", true);
+        std::string summary;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = tasks_.find(tid);
+            if (it == tasks_.end()) return error_resp("task_not_found", "未找到任务: " + tid);
+            TaskState& task = it->second;
+            task.run_to_completion = enabled;
+            task.add_decision(enabled
+                                  ? "为本任务单独开启『跑到完成』（仅限当前任务，服从低电量/温控/系统休眠限制）"
+                                  : "关闭本任务『跑到完成』例外，恢复按供电策略调度");
+            task.add_message("progress",
+                             enabled ? "已为本任务开启『跑到完成』例外" : "已关闭本任务『跑到完成』例外",
+                             enabled
+                                 ? "电池锁屏时仅本任务可继续跑完当前与排队轮次，其他任务不受放开；仍严格服从真实低电量、温度和系统休眠限制。"
+                                 : "恢复默认电池锁屏收尾当前编译测试并暂停下一轮的策略。");
+            store_.save(task);
+            summary = "单任务 " + tid + (enabled ? " 开启『跑到完成』（不影响其他任务）" : " 关闭『跑到完成』");
+        }
+
+        std::vector<std::string> affected;
+        reconcile_tasks_after_power_change(
+            enabled ? "task_run_to_completion_enabled" : "task_run_to_completion_disabled",
+            "policy", summary, tid, affected);
+
+        std::lock_guard<std::mutex> lk(mu_);
+        Json r = Json::object();
+        r["ok"] = true;
+        r["task_id"] = tid;
+        r["run_to_completion"] = tasks_[tid].run_to_completion;
+        r["task"] = tasks_[tid].to_json();
+        r["power"] = build_power_status_locked();
+        return r;
+    }
+
+    Json op_set_background_continue(const Json& req) {
+        bool enabled = req.get_bool("enabled", true);
+        power_store_.set_background_continue_flag(enabled);
+        std::string summary = enabled
+                                  ? "已重新开启按供电策略的后台续跑"
+                                  : "已关闭后台续跑（Undo）：保留所有任务检查点与手动恢复，锁屏不自动续跑";
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            power_.policy.background_continue_enabled = enabled;
+            power_store_.save(power_);
+        }
+
+        std::vector<std::string> affected;
+        reconcile_tasks_after_power_change("background_policy_changed", "policy", summary, "", affected);
+
+        std::lock_guard<std::mutex> lk(mu_);
+        Json r = Json::object();
+        r["ok"] = true;
+        r["background_continue_enabled"] = power_.policy.background_continue_enabled;
+        r["message"] = summary;
+        r["power"] = build_power_status_locked();
+        return r;
+    }
+
+    Json op_set_lock_privacy(const Json& req) {
+        std::lock_guard<std::mutex> lk(mu_);
+        bool hide = req.get_bool("hide_content", true);
+        power_.policy.lock_screen_hide_content = hide;
+        power_.append_event("policy", "lock_privacy_changed",
+                            hide ? "锁屏默认隐藏项目内容已开启" : "锁屏显示项目摘要已开启", {}, 0);
+        power_store_.save(power_);
+        Json r = Json::object();
+        r["ok"] = true;
+        r["lock_screen_hide_content"] = hide;
+        r["power"] = build_power_status_locked();
+        return r;
+    }
+
+    Json op_enqueue_round(const Json& req) {
+        std::string tid = req.get_string("task_id", active_task_id_);
+        std::string prompt = req.get_string("prompt");
+        std::string round_key = req.get_string("idempotency_key");
+        std::string model = req.get_string("model");
+        if (prompt.empty()) return error_resp("empty_prompt", "请输入下一轮指令");
+        return start_turn_common(tid, prompt, round_key, false, model, /*queue_if_running=*/true);
+    }
+
+    Json op_pause_task(const Json& req) {
+        std::string tid = req.get_string("task_id", active_task_id_);
+        std::string reason = req.get_string("reason", "用户手动暂停任务（已保留检查点）");
+        std::string resume_hint = "点击「恢复任务」从检查点继续（不会随插电自动启动）";
+
+        if (is_task_running(tid)) {
+            stop_worker_with_kind(tid, StopKind::HardPowerPause, "manual_pause", reason, resume_hint);
+        }
+
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = tasks_.find(tid);
+        if (it == tasks_.end()) return error_resp("task_not_found", "未找到任务: " + tid);
+        TaskState& task = it->second;
+        task.status = "paused_manual";
+        task.schedule_state = "paused_manual";
+        task.draining_to_pause = false;
+        task.active_phase = "none";
+        task.pause_reason_code = "manual_pause";
+        task.pause_reason = reason;
+        task.resume_hint = resume_hint;
+        task.paused_at = epoch_ms();
+        task.waiting_reason = task.compute_waiting_reason();
+        task.add_decision("手动暂停任务并保存检查点");
+        store_.save(task);
+
+        Json r = Json::object();
+        r["ok"] = true;
+        r["task"] = task.to_json();
+        r["power"] = build_power_status_locked();
+        return r;
+    }
+
+    Json op_resume_task(const Json& req) {
+        std::string tid = req.get_string("task_id", active_task_id_);
+        return resume_task_internal(tid, "manual");
     }
 };
 

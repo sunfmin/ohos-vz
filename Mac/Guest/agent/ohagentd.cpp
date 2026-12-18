@@ -103,7 +103,7 @@ void usage() {
                  "Usage: ohagentd [--socket PATH] [--app-socket PATH] [--preview-socket PATH]\n"
                  "                [--dev-root DIR] [--state-dir DIR] [--auth-dir DIR]\n"
                  "                [--ohdev-enter BIN] [--ohdev-guard BIN] [--ohapp-bin BIN]\n"
-                 "                [--codex-bin BIN] [--direct-exec]\n");
+                 "                [--codex-bin BIN] [--sysfs-root DIR] [--direct-exec]\n");
     std::exit(2);
 }
 
@@ -140,6 +140,8 @@ int main(int argc, char** argv) {
             cfg.ohdev_guard_bin = argv[++i];
         } else if (std::strcmp(argv[i], "--codex-bin") == 0 && i + 1 < argc) {
             cfg.codex_bin = argv[++i];
+        } else if (std::strcmp(argv[i], "--sysfs-root") == 0 && i + 1 < argc) {
+            cfg.sysfs_root = argv[++i];
         } else if (std::strcmp(argv[i], "--direct-exec") == 0) {
             cfg.direct_exec = true;
         } else {
