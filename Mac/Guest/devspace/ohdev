@@ -237,12 +237,11 @@ cmd_uninstall() {
     fi
   fi
   restart_ghostty_if_installed
-  if [ -L /data/tools/ohdev ] || [ -f /data/tools/ohdev ]; then
-    rm -f /data/tools/ohdev
-  fi
-  if [ -L /data/tools/ohapp ] || [ -f /data/tools/ohapp ]; then
-    rm -f /data/tools/ohapp
-  fi
+  for tool in ohdev ohapp ohdev-bootd ohdev-doctor; do
+    if [ -L "/data/tools/$tool" ] || [ -f "/data/tools/$tool" ]; then
+      rm -f "/data/tools/$tool"
+    fi
+  done
   rm -rf "$RUNTIME"
   printf 'dev workspace runtime removed; projects preserved at %s\n' "$PROJECTS"
 }

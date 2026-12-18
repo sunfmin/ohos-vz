@@ -1,0 +1,468 @@
+#!/bin/sh
+# On-device service lifecycle, task recovery, DNS sync, and autonomous boot supervisor
+# for OpenHarmony. Triggered natively by OpenHarmony init (/vendor/etc/init/ohdev_boot.cfg)
+# on bootevent.boot.completed=true without HDC, Mac serial console, or host proxies.
+# Pure POSIX shell + toybox/busybox only (no awk dependency, safe under set -eu).
+set -eu
+
+export PATH="/system/bin:/vendor/bin:/bin:/sbin:${PATH:-}"
+
+DEV_ROOT="${OHDEV_ROOT:-/data/dev}"
+RUNTIME="$DEV_ROOT/runtime"
+PROJECTS="$DEV_ROOT/projects"
+AGENT_RT="$RUNTIME/agent"
+STATE_DIR="${OHAGENT_STATE_DIR:-$DEV_ROOT/agent}"
+AUTH_DIR="${OHAGENT_AUTH_DIR:-$DEV_ROOT/auth/codex}"
+GHOSTTY_DIR="${OHDEV_GHOSTTY_DIR:-/data/tools/ghostty}"
+AUTONOMOUS_FLAG="$RUNTIME/autonomous.mode"
+RESOLV_OUT="$RUNTIME/resolv.conf"
+BOOT_STATE="$STATE_DIR/boot-state.json"
+BOOT_LOG="$STATE_DIR/ohdev-bootd.log"
+PID_FILE="$STATE_DIR/ohdev-bootd.pid"
+
+trim_line() {
+  # Pure POSIX whitespace/CR trimmer (OpenHarmony toybox omits tr/awk).
+  v="$1"
+  cr=$(printf '\r')
+  v="${v%$cr}"
+  # shellcheck disable=SC2086
+  set -- $v
+  printf '%s' "${1:-}"
+}
+
+uptime_ms() {
+  if [ -r /proc/uptime ]; then
+    IFS=' ' read -r up _rest < /proc/uptime || up="0.00"
+    sec="${up%%.*}"
+    frac="${up#*.}"
+    if [ "$sec" = "$up" ]; then frac="00"; fi
+    case "${#frac}" in
+      0) frac="00" ;;
+      1) frac="${frac}0" ;;
+      *) frac=$(printf '%.2s' "$frac") ;;
+    esac
+    sec="${sec:-0}"
+    frac="${frac#0}"
+    frac="${frac:-0}"
+    printf '%d\n' $(( sec * 1000 + frac * 10 ))
+  else
+    printf '0\n'
+  fi
+}
+
+log_line() {
+  ts=$(uptime_ms)
+  printf '[ohdev-bootd %sms] %s\n' "$ts" "$*" >>"$BOOT_LOG" 2>/dev/null || true
+}
+
+emit_console() {
+  # Read-only status telemetry; never reads console input.
+  if [ "${OHDEV_QUIET_BOOT:-0}" != "1" ]; then
+    if [ -w /dev/hvc0 ]; then
+      printf '%s\n' "$*" >/dev/hvc0 2>/dev/null || true
+    elif [ -w /dev/kmsg ]; then
+      printf '%s\n' "$*" >/dev/kmsg 2>/dev/null || true
+    fi
+  fi
+}
+
+hex_le_to_ipv4() {
+  hex="$1"
+  [ "${#hex}" -eq 8 ] || return 1
+  val=$(printf '%d' "0x$hex" 2>/dev/null) || return 1
+  [ "$val" -gt 0 ] || return 1
+  b1=$(( val & 255 ))
+  b2=$(( (val >> 8) & 255 ))
+  b3=$(( (val >> 16) & 255 ))
+  b4=$(( (val >> 24) & 255 ))
+  printf '%d.%d.%d.%d\n' "$b1" "$b2" "$b3" "$b4"
+}
+
+detect_default_route() {
+  # Echoes "<iface> <gateway_ipv4>" if an UP non-loopback default route exists.
+  [ -r /proc/net/route ] || return 1
+  while read -r iface dest gw flags _rest; do
+    if [ "$iface" = "Iface" ] || [ "$iface" = "lo" ]; then continue; fi
+    if [ "$dest" != "00000000" ]; then continue; fi
+    fdec=$(printf '%d' "0x$flags" 2>/dev/null || echo 0)
+    if [ $((fdec & 1)) -ne 1 ]; then continue; fi
+    if [ -r "/sys/class/net/$iface/operstate" ]; then
+      st=$(cat "/sys/class/net/$iface/operstate" 2>/dev/null || echo unknown)
+      if [ "$st" = "down" ]; then continue; fi
+    fi
+    gw_ip=$(hex_le_to_ipv4 "$gw" 2>/dev/null || true)
+    if [ -n "$gw_ip" ] && [ "$gw_ip" != "0.0.0.0" ]; then
+      printf '%s %s\n' "$iface" "$gw_ip"
+      return 0
+    fi
+  done < /proc/net/route
+  return 1
+}
+
+cmd_sync_dns() {
+  mkdir -p "$RUNTIME"
+  tmp="$RESOLV_OUT.tmp.$$"
+  : > "$tmp"
+  added=""
+
+  add_ns() {
+    ip="$1"
+    if [ -z "$ip" ]; then return 0; fi
+    case "$ip" in
+      [0-9]*.[0-9]*.[0-9]*.[0-9]*) ;;
+      *) return 0 ;;
+    esac
+    case " $added " in
+      *" $ip "*) return 0 ;;
+    esac
+    added="$added $ip"
+    printf 'nameserver %s\n' "$ip" >> "$tmp"
+  }
+
+  # Prefer active gateway DNS forwarder (VZ NAT or router) first when online.
+  route_info=$(detect_default_route 2>/dev/null || true)
+  if [ -n "$route_info" ]; then
+    # shellcheck disable=SC2086
+    set -- $route_info
+    add_ns "${2:-}"
+  fi
+
+  if [ -r /etc/resolv.conf ]; then
+    while read -r key val _rest; do
+      if [ "$key" = "nameserver" ]; then
+        add_ns "$val"
+      fi
+    done < /etc/resolv.conf
+  fi
+
+  if command -v param >/dev/null 2>&1; then
+    for pkey in const.wifi.wifi_first_dns const.wifi.wifi_second_dns; do
+      raw_val=$(param get "$pkey" 2>/dev/null || true)
+      val=$(trim_line "$raw_val")
+      add_ns "$val"
+    done
+  fi
+
+  if [ ! -s "$tmp" ]; then
+    printf 'nameserver 8.8.8.8\n' > "$tmp"
+  fi
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$RESOLV_OUT"
+}
+
+enforce_autonomous_isolation() {
+  if [ ! -f "$AUTONOMOUS_FLAG" ]; then return 0; fi
+  log_line "autonomous mode active: disabling HDC and host control channels"
+  if command -v param >/dev/null 2>&1; then
+    param set persist.hdc.mode.tcp disable >/dev/null 2>&1 || true
+    param set persist.hdc.mode.usb disable >/dev/null 2>&1 || true
+    param set persist.hdc.mode.uart disable >/dev/null 2>&1 || true
+  fi
+  if command -v service_control >/dev/null 2>&1; then
+    service_control stop hdcd >/dev/null 2>&1 || true
+  fi
+  if command -v begetctl >/dev/null 2>&1; then
+    begetctl stop_service hdcd >/dev/null 2>&1 || true
+  fi
+  if [ -f "$AUTH_DIR/proxy" ] && [ -f "$RUNTIME/autonomous-direct-net" ]; then
+    rm -f "$AUTH_DIR/proxy"
+  fi
+}
+
+cleanup_stale_staging() {
+  if [ ! -d "$PROJECTS" ]; then return 0; fi
+  for d in "$PROJECTS"/*/app/releases/staging-*; do
+    if [ -d "$d" ]; then
+      rm -rf "$d"
+    fi
+  done
+}
+
+pid_matches_comm() {
+  pid="$1"
+  want="$2"
+  if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then return 1; fi
+  if [ -r "/proc/$pid/comm" ]; then
+    IFS= read -r comm < "/proc/$pid/comm" || comm=""
+    comm=$(trim_line "$comm")
+    if [ "$comm" = "$want" ]; then return 0; fi
+    return 1
+  fi
+  return 0
+}
+
+ensure_agentd() {
+  if [ ! -x "$AGENT_RT/bin/ohagent-ctl" ]; then return 0; fi
+  if [ -s "$STATE_DIR/ohagentd.pid" ]; then
+    pid=$(cat "$STATE_DIR/ohagentd.pid" 2>/dev/null || true)
+    if pid_matches_comm "$pid" "ohagentd" && [ -S "$STATE_DIR/control.sock" ]; then
+      return 0
+    fi
+    rm -f "$STATE_DIR/ohagentd.pid" "$STATE_DIR/control.sock"
+  fi
+  log_line "starting ohagentd"
+  "$AGENT_RT/bin/ohagent-ctl" start >>"$BOOT_LOG" 2>&1 || log_line "ohagentd start failed"
+}
+
+ensure_active_preview() {
+  is_boot="${1:-0}"
+  if [ ! -x "$RUNTIME/bin/ohapp" ]; then return 0; fi
+  if [ ! -f "$RUNTIME/active-preview" ]; then return 0; fi
+  IFS= read -r proj < "$RUNTIME/active-preview" || proj=""
+  proj=$(trim_line "$proj")
+  if [ -z "$proj" ]; then return 0; fi
+  app_dir="$PROJECTS/$proj/app"
+  if [ ! -f "$app_dir/current.state" ]; then return 0; fi
+
+  need_start=0
+  if [ -f "$app_dir/tx.state" ]; then
+    if [ "$is_boot" = "1" ]; then
+      log_line "recovering interrupted ohapp tx for $proj"
+      "$RUNTIME/bin/ohapp" recover "$proj" >>"$BOOT_LOG" 2>&1 || true
+      need_start=1
+    else
+      # An active ohapp build/try/keep/rollback transaction is in progress; do not interfere.
+      return 0
+    fi
+  fi
+  if [ "$is_boot" = "1" ]; then
+    # Clear stale pidfiles/sockets left from an unclean shutdown so PID reuse never masks dead services.
+    if [ -s "$app_dir/preview/app.pid" ]; then
+      rm -f "$app_dir/preview/app.pid" "$app_dir/preview/rfb.sock"
+    fi
+    if [ -s "$RUNTIME/preview-relay.pid" ]; then
+      rpid=$(cat "$RUNTIME/preview-relay.pid" 2>/dev/null || true)
+      if ! pid_matches_comm "$rpid" "ohpreview-relay"; then
+        rm -f "$RUNTIME/preview-relay.pid"
+      fi
+    fi
+    need_start=1
+  else
+    if [ -s "$app_dir/preview/app.pid" ]; then
+      apid=$(cat "$app_dir/preview/app.pid" 2>/dev/null || true)
+      if [ -z "$apid" ] || ! kill -0 "$apid" 2>/dev/null; then
+        need_start=1
+      fi
+    else
+      need_start=1
+    fi
+    if [ -s "$RUNTIME/preview-relay.pid" ]; then
+      rpid=$(cat "$RUNTIME/preview-relay.pid" 2>/dev/null || true)
+      if ! pid_matches_comm "$rpid" "ohpreview-relay"; then
+        rm -f "$RUNTIME/preview-relay.pid"
+        need_start=1
+      fi
+    else
+      need_start=1
+    fi
+  fi
+
+  if [ "$need_start" -eq 1 ]; then
+    log_line "starting active preview $proj"
+    "$RUNTIME/bin/ohapp" start "$proj" >>"$BOOT_LOG" 2>&1 || log_line "ohapp start $proj failed"
+  fi
+}
+
+ensure_ghostty() {
+  if [ ! -x "$GHOSTTY_DIR/start" ]; then return 0; fi
+  if pidof ghostty >/dev/null 2>&1; then
+    return 0
+  fi
+  log_line "starting ghostty backend"
+  sh "$GHOSTTY_DIR/start" >>"$BOOT_LOG" 2>&1 || log_line "ghostty start failed"
+}
+
+launch_home_if_autonomous() {
+  if [ ! -f "$AUTONOMOUS_FLAG" ]; then return 0; fi
+  if ! command -v aa >/dev/null 2>&1; then return 0; fi
+  if [ -d /data/app/el2/100/base/com.sunfmin.desktop ]; then
+    aa start -a EntryAbility -b com.sunfmin.desktop -u 100 >>"$BOOT_LOG" 2>&1 || true
+  elif [ -d /data/app/el2/100/base/com.sunfmin.agent ]; then
+    aa start -a EntryAbility -b com.sunfmin.agent -u 100 >>"$BOOT_LOG" 2>&1 || true
+  fi
+}
+
+pid_or_zero() {
+  f="$1"
+  if [ -s "$f" ]; then
+    p=$(cat "$f" 2>/dev/null || true)
+    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+  fi
+  printf '0\n'
+}
+
+proc_pid_or_zero() {
+  plist=$(pidof "$1" 2>/dev/null || true)
+  if [ -n "$plist" ]; then
+    # shellcheck disable=SC2086
+    set -- $plist
+    printf '%s\n' "$1"
+  else
+    printf '0\n'
+  fi
+}
+
+write_boot_state() {
+  start_ms="$1"
+  ready_ms=$(uptime_ms)
+  auto_bool="false"
+  if [ -f "$AUTONOMOUS_FLAG" ]; then auto_bool="true"; fi
+
+  route_info=$(detect_default_route 2>/dev/null || true)
+  net_online="false"
+  net_iface=""
+  net_gw=""
+  if [ -n "$route_info" ]; then
+    net_online="true"
+    # shellcheck disable=SC2086
+    set -- $route_info
+    net_iface="${1:-}"
+    net_gw="${2:-}"
+  fi
+
+  active_proj=""
+  if [ -f "$RUNTIME/active-project" ]; then
+    IFS= read -r active_proj < "$RUNTIME/active-project" || active_proj=""
+    active_proj=$(trim_line "$active_proj")
+  fi
+  active_prev=""
+  prev_pid="0"
+  if [ -f "$RUNTIME/active-preview" ]; then
+    IFS= read -r active_prev < "$RUNTIME/active-preview" || active_prev=""
+    active_prev=$(trim_line "$active_prev")
+    if [ -n "$active_prev" ]; then
+      prev_pid=$(pid_or_zero "$PROJECTS/$active_prev/app/preview/app.pid")
+    fi
+  fi
+
+  bootd_pid=$(pid_or_zero "$PID_FILE")
+  agentd_pid=$(pid_or_zero "$STATE_DIR/ohagentd.pid")
+  relay_pid=$(pid_or_zero "$RUNTIME/preview-relay.pid")
+  ghostty_pid=$(proc_pid_or_zero ghostty)
+  xvnc_pid=$(proc_pid_or_zero Xvnc)
+  hdcd_pid=$(proc_pid_or_zero hdcd)
+  ohvz_pid=$(proc_pid_or_zero ohvz-desktop)
+  revtun_pid=$(proc_pid_or_zero revtun)
+  proxy_present="false"
+  if [ -f "$AUTH_DIR/proxy" ]; then proxy_present="true"; fi
+
+  tmp="$BOOT_STATE.tmp.$$"
+  cat > "$tmp" <<EOF
+{
+  "autonomous_mode": $auto_bool,
+  "boot_start_uptime_ms": $start_ms,
+  "boot_ready_uptime_ms": $ready_ms,
+  "active_project": "$active_proj",
+  "active_preview": "$active_prev",
+  "network": {
+    "online": $net_online,
+    "interface": "$net_iface",
+    "gateway": "$net_gw",
+    "proxy_present": $proxy_present
+  },
+  "pids": {
+    "ohdev_bootd": $bootd_pid,
+    "ohagentd": $agentd_pid,
+    "ohpreview_relay": $relay_pid,
+    "preview_app": $prev_pid,
+    "ghostty": $ghostty_pid,
+    "xvnc": $xvnc_pid,
+    "hdcd": $hdcd_pid,
+    "ohvz_desktop": $ohvz_pid,
+    "revtun": $revtun_pid
+  }
+}
+EOF
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$BOOT_STATE"
+}
+
+cmd_boot() {
+  mkdir -p "$STATE_DIR" "$RUNTIME"
+  chmod 0755 "$STATE_DIR" "$RUNTIME"
+  start_ms=$(uptime_ms)
+  log_line "boot start (autonomous=$([ -f "$AUTONOMOUS_FLAG" ] && echo yes || echo no))"
+
+  enforce_autonomous_isolation
+  cmd_sync_dns
+  cleanup_stale_staging
+  ensure_agentd
+  ensure_active_preview 1
+  ensure_ghostty
+  launch_home_if_autonomous
+
+  if [ -f "$AUTONOMOUS_FLAG" ]; then
+    i=0
+    while [ "$i" -lt 20 ]; do
+      if ! pidof hdcd >/dev/null 2>&1; then break; fi
+      sleep 0.1
+      i=$((i + 1))
+    done
+  fi
+
+  write_boot_state "$start_ms"
+  ready_ms=$(uptime_ms)
+  log_line "boot ready at ${ready_ms}ms"
+  auto_num=0
+  if [ -f "$AUTONOMOUS_FLAG" ]; then auto_num=1; fi
+  emit_console "OHDEV_BOOT_READY uptime_ms=${ready_ms} autonomous=${auto_num} hdcd=$(proc_pid_or_zero hdcd) agentd=$(pid_or_zero "$STATE_DIR/ohagentd.pid") relay=$(pid_or_zero "$RUNTIME/preview-relay.pid") ghostty=$(proc_pid_or_zero ghostty)"
+}
+
+cmd_supervise() {
+  mkdir -p "$STATE_DIR" "$RUNTIME"
+  echo $$ > "$PID_FILE"
+  cmd_boot
+  while [ -f "$RUNTIME/bin/ohdev-bootd" ]; do
+    sleep 5
+    cmd_sync_dns
+    ensure_agentd
+    ensure_active_preview 0
+    ensure_ghostty
+    write_boot_state "$(uptime_ms)"
+  done
+}
+
+cmd_enable_autonomous() {
+  mkdir -p "$RUNTIME" "$STATE_DIR"
+  printf 'autonomous\n' > "$AUTONOMOUS_FLAG"
+  chmod 0644 "$AUTONOMOUS_FLAG"
+  printf 'direct\n' > "$RUNTIME/autonomous-direct-net"
+  chmod 0644 "$RUNTIME/autonomous-direct-net"
+  enforce_autonomous_isolation
+  printf 'autonomous mode enabled (HDC disabled, direct native networking, init-managed cold boot)\n'
+}
+
+cmd_disable_autonomous() {
+  rm -f "$AUTONOMOUS_FLAG" "$RUNTIME/autonomous-direct-net"
+  if command -v param >/dev/null 2>&1; then
+    param set persist.hdc.mode.tcp enable >/dev/null 2>&1 || true
+  fi
+  printf 'autonomous mode disabled (legacy Mac VM mode restored; projects and apps preserved)\n'
+}
+
+cmd_status() {
+  if [ -f "$BOOT_STATE" ]; then
+    cat "$BOOT_STATE"
+  else
+    auto_str="false"
+    if [ -f "$AUTONOMOUS_FLAG" ]; then auto_str="true"; fi
+    printf '{"autonomous_mode":%s,"boot_ready_uptime_ms":0}\n' "$auto_str"
+  fi
+}
+
+sub="${1:-status}"
+case "$sub" in
+  boot) cmd_boot ;;
+  supervise) cmd_supervise ;;
+  sync-dns) cmd_sync_dns ;;
+  enable-autonomous) cmd_enable_autonomous ;;
+  disable-autonomous) cmd_disable_autonomous ;;
+  status) cmd_status ;;
+  *)
+    printf 'Usage: ohdev-bootd {boot|supervise|sync-dns|enable-autonomous|disable-autonomous|status}\n' >&2
+    exit 2
+    ;;
+esac

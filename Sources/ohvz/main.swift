@@ -12,13 +12,17 @@ struct Options {
     var cpus = 4
     var memoryMiB: UInt64 = 2048
     var display: (width: Int, height: Int)? = nil
+    var noNet = false
+    var noConsoleInput = false
 }
 
 func usage() -> Never {
     FileHandle.standardError.write("""
     usage: ohvz --kernel Image [--initrd file] [--disk raw.img]... [--disk-ro raw.img]... [--share host_dir]
-                [--cmdline "..."] [--cpus N] [--mem MiB] [--display WxH]
+                [--cmdline "..."] [--cpus N] [--mem MiB] [--display WxH] [--no-net] [--no-console-input]
     --share mounts host_dir in the guest as virtiofs tag "host".
+    --no-net omits the virtio network device for offline testing.
+    --no-console-input keeps the serial console read-only (host cannot write commands to hvc0).
 
     """.data(using: .utf8)!)
     exit(2)
@@ -43,6 +47,8 @@ func parse() -> Options {
             if parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]), w >= 320, h >= 320 {
                 o.display = (w, h)
             } else { usage() }
+        case "--no-net": o.noNet = true
+        case "--no-console-input": o.noConsoleInput = true
         default: usage()
         }
     }
@@ -68,18 +74,22 @@ func configuration(_ o: Options) throws -> VZVirtualMachineConfiguration {
     let console = VZVirtioConsoleDeviceSerialPortConfiguration()
     let input = Pipe()
     keepAlive.append(input)
-    FileHandle.standardInput.readabilityHandler = { h in
-        let d = h.availableData
-        if d.isEmpty { h.readabilityHandler = nil } else { input.fileHandleForWriting.write(d) }
+    if !o.noConsoleInput {
+        FileHandle.standardInput.readabilityHandler = { h in
+            let d = h.availableData
+            if d.isEmpty { h.readabilityHandler = nil } else { input.fileHandleForWriting.write(d) }
+        }
     }
     console.attachment = VZFileHandleSerialPortAttachment(
         fileHandleForReading: input.fileHandleForReading,
         fileHandleForWriting: FileHandle.standardOutput)
     c.serialPorts = [console]
 
-    let net = VZVirtioNetworkDeviceConfiguration()
-    net.attachment = VZNATNetworkDeviceAttachment()
-    c.networkDevices = [net]
+    if !o.noNet {
+        let net = VZVirtioNetworkDeviceConfiguration()
+        net.attachment = VZNATNetworkDeviceAttachment()
+        c.networkDevices = [net]
+    }
 
     // Order matters: the guest sees them as vda, vdb, ... in this order.
     c.storageDevices = try o.disks.map { d in

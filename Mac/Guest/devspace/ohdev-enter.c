@@ -608,11 +608,19 @@ int main(int argc, char **argv) {
     write_text_file(dst, etc_content, 0644);
 
     char resolv_src[PATH_MAX];
-    join_path(resolv_src, sizeof(resolv_src), host_root, "/etc/resolv.conf");
     snprintf(dst, sizeof(dst), "%s/etc/resolv.conf", mnt_dir);
-    copy_file_if_present(resolv_src, dst, 0644);
+    join_path(resolv_src, sizeof(resolv_src), host_root, "/data/dev/runtime/resolv.conf");
+    if (is_real_file(resolv_src)) {
+        copy_file_if_present(resolv_src, dst, 0644);
+    } else {
+        join_path(resolv_src, sizeof(resolv_src), host_root, "/etc/resolv.conf");
+        copy_file_if_present(resolv_src, dst, 0644);
+    }
 
     snprintf(src, sizeof(src), "%s/etc/ssl", base_root);
+    if (!is_real_dir(src)) {
+        join_path(src, sizeof(src), host_root, "/etc/ssl");
+    }
     if (is_real_dir(src)) {
         snprintf(dst, sizeof(dst), "%s/etc/ssl", mnt_dir);
         mkdir_checked(dst, 0755);

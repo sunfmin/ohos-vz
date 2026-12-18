@@ -11,6 +11,7 @@ import {
   DiffLineItem,
   EvidenceHandoffItem,
   FileConflictItem,
+  NetworkInfo,
   OverviewResponse,
   PendingConfirmationItem,
   PolicyRuleDisplay,
@@ -75,6 +76,16 @@ struct Home {
     engine: 'codex',
     version: 'codex-cli 0.177.4',
   }
+  @State private network: NetworkInfo = {
+    online: true,
+    mode: 'direct',
+    interface: '',
+    gateway: '',
+    dns_configured: true,
+    proxy_present: false,
+    summary_zh: '本机网络检查中…',
+  }
+  @State private localActionNotice: string = ''
   @State private projects: ProjectSummary[] = []
   @State private tasks: TaskSummary[] = []
   @State private task: TaskDetail | null = null
@@ -235,6 +246,7 @@ struct Home {
       this.daemonError = ''
       this.coordinatorEnabled = resp.coordinator_enabled !== false
       if (resp.auth) this.auth = resp.auth
+      if (resp.network) this.network = resp.network
       this.projects = resp.projects ?? []
       this.tasks = resp.tasks ?? []
       if (resp.system_changes) this.systemChanges = resp.system_changes
@@ -279,6 +291,7 @@ struct Home {
         this.wasAuthConfigured = resp.auth.configured
         this.auth = resp.auth
       }
+      if (resp.network) this.network = resp.network
       if (resp.task) {
         const switched = this.task?.task_id !== resp.task.task_id
         this.task = resp.task
@@ -524,6 +537,7 @@ struct Home {
     try {
       const resp = JSON.parse(raw) as TaskResponse
       if (resp.auth) this.auth = resp.auth
+      if (resp.network) this.network = resp.network
       if (resp.task) this.task = resp.task
       this.running = resp.running === true
       if (!resp.ok && resp.error_code === 'auth_required') {
@@ -549,6 +563,7 @@ struct Home {
         task_id: this.task.task_id,
       }))) as TaskResponse
       if (resp.auth) this.auth = resp.auth
+      if (resp.network) this.network = resp.network
       if (resp.task) this.task = resp.task
       this.running = resp.running === true
       if (!resp.ok && resp.error_code === 'auth_required') {
@@ -556,6 +571,75 @@ struct Home {
       }
     } catch {
       this.daemonError = '重试失败'
+    }
+  }
+
+  private selectProject(projectName: string): void {
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'select_project',
+        project: projectName,
+      }))) as TaskResponse
+      if (resp.auth) this.auth = resp.auth
+      if (resp.network) this.network = resp.network
+      if (resp.task) {
+        this.task = resp.task
+        this.localActionNotice = `已切换至项目 ${projectName}`
+        this.refreshAll()
+      } else if (!resp.ok && resp.error) {
+        this.daemonError = resp.error
+      }
+    } catch {
+      this.daemonError = '切换项目失败'
+    }
+  }
+
+  private refreshGitOffline(): void {
+    if (!this.task) return
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'refresh_git',
+        task_id: this.task.task_id,
+      }))) as TaskResponse
+      if (resp.network) this.network = resp.network
+      if (resp.task) {
+        this.task = resp.task
+        this.localActionNotice = '已刷新本机 Git 改动'
+      }
+    } catch {
+      this.daemonError = '刷新改动失败'
+    }
+  }
+
+  private runLocalTestOffline(): void {
+    if (!this.task) return
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'run_local_test',
+        task_id: this.task.task_id,
+      }))) as TaskResponse
+      if (resp.network) this.network = resp.network
+      if (resp.task) this.task = resp.task
+      this.localActionNotice = resp.ok ? '本机编译与测试通过' : '本机测试返回非零退出码'
+    } catch {
+      this.daemonError = '本机编译测试失败'
+    }
+  }
+
+  private runAppActionOffline(action: string): void {
+    if (!this.task) return
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'app_action',
+        project: this.task.project,
+        task_id: this.task.task_id,
+        action: action,
+      }))) as TaskResponse
+      if (resp.network) this.network = resp.network
+      if (resp.task) this.task = resp.task
+      this.localActionNotice = resp.ok ? `本机应用操作 ${action} 成功` : (resp.error ?? `应用操作 ${action} 失败`)
+    } catch {
+      this.daemonError = `应用操作 ${action} 失败`
     }
   }
 
@@ -769,6 +853,7 @@ struct Home {
       case 'failed': return '失败'
       case 'cancelled': return '已停止'
       case 'disconnected': return '中断待恢复'
+      case 'offline': return '离线待恢复'
       case 'auth_required': return '缺少授权'
       case 'waiting_confirm': return '等待授权'
       case 'waiting_conflict': return '冲突待决'
@@ -784,7 +869,8 @@ struct Home {
       case 'running': return p.accent
       case 'waiting_confirm':
       case 'waiting_conflict':
-      case 'waiting_handoff': return p.warn
+      case 'waiting_handoff':
+      case 'offline': return p.warn
       case 'auth_required':
       case 'failed':
       case 'disconnected': return p.danger
@@ -799,7 +885,8 @@ struct Home {
       case 'running': return p.accentBg
       case 'waiting_confirm':
       case 'waiting_conflict':
-      case 'waiting_handoff': return p.warnBg
+      case 'waiting_handoff':
+      case 'offline': return p.warnBg
       case 'auth_required':
       case 'failed':
       case 'disconnected': return p.dangerBg
@@ -976,6 +1063,13 @@ struct Home {
               .fontSize(11)
               .fontColor(this.palette().accentText)
               .backgroundColor(this.palette().accentBg)
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .borderRadius(9)
+            Text(this.network.online ? (this.network.mode === 'proxy' ? '代理在线' : '本机直连') : '离线模式')
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.network.online ? this.palette().ok : this.palette().warn)
+              .backgroundColor(this.network.online ? this.palette().okBg : this.palette().warnBg)
               .padding({ left: 7, right: 7, top: 2, bottom: 2 })
               .borderRadius(9)
             if (this.viewMode === 'coordinator') {
@@ -1941,15 +2035,16 @@ struct Home {
       this.recoveryBriefCard()
       this.pendingConfirmationsView()
 
-      if (this.task && (this.task.waiting_reason ?? '').length > 0 &&
-          (this.task.status === 'failed' || this.task.status === 'disconnected' ||
-           this.task.status === 'cancelled' || this.task.status === 'waiting_conflict' ||
-           this.task.status === 'waiting_handoff')) {
+      if (this.task && (this.task.status === 'offline' ||
+          ((this.task.waiting_reason ?? '').length > 0 &&
+           (this.task.status === 'failed' || this.task.status === 'disconnected' ||
+            this.task.status === 'cancelled' || this.task.status === 'waiting_conflict' ||
+            this.task.status === 'waiting_handoff')))) {
         Column({ space: 6 }) {
-          Text(`${this.statusLabel(this.task.status)} · ${this.task.waiting_reason}`)
+          Text(`${this.statusLabel(this.task.status)} · ${this.task.waiting_reason || '离线待恢复'}`)
             .fontSize(12)
             .fontWeight(FontWeight.Bold)
-            .fontColor(this.task.status === 'waiting_conflict' || this.task.status === 'waiting_handoff'
+            .fontColor(this.task.status === 'offline' || this.task.status === 'waiting_conflict' || this.task.status === 'waiting_handoff'
               ? this.palette().warn : this.palette().danger)
           if (this.task.last_error.length > 0) {
             Text(this.task.last_error)
@@ -1958,7 +2053,7 @@ struct Home {
               .fontColor(this.palette().text)
           }
           Row({ space: 8 }) {
-            Button('继续恢复 / 重试')
+            Button(this.task.status === 'offline' ? '恢复网络后继续' : '继续恢复 / 重试')
               .height(32)
               .fontSize(12)
               .fontColor('#FFFFFF')
@@ -1985,14 +2080,42 @@ struct Home {
         .alignItems(HorizontalAlign.Start)
         .width('100%')
         .padding(10)
-        .backgroundColor(this.task.status === 'waiting_conflict' || this.task.status === 'waiting_handoff'
+        .backgroundColor(this.task.status === 'offline' || this.task.status === 'waiting_conflict' || this.task.status === 'waiting_handoff'
           ? this.palette().warnBg : this.palette().dangerBg)
         .border({
           width: 1,
-          color: this.task.status === 'waiting_conflict' || this.task.status === 'waiting_handoff'
+          color: this.task.status === 'offline' || this.task.status === 'waiting_conflict' || this.task.status === 'waiting_handoff'
             ? this.palette().warn : this.palette().danger,
         })
         .borderRadius(12)
+      }
+
+      if (this.task) {
+        Row({ space: 6 }) {
+          Button('刷新改动')
+            .height(30).fontSize(11).fontColor(this.palette().text)
+            .backgroundColor(this.palette().surfaceAlt).borderRadius(8)
+            .onClick(() => this.refreshGitOffline())
+          Button('本机编译测试')
+            .height(30).fontSize(11).fontColor(this.palette().accentText)
+            .backgroundColor(this.palette().accentBg).borderRadius(8)
+            .onClick(() => this.runLocalTestOffline())
+          Button('试用预览')
+            .height(30).fontSize(11).fontColor(this.palette().ok)
+            .backgroundColor(this.palette().okBg).borderRadius(8)
+            .onClick(() => this.runAppActionOffline('try'))
+          Button('撤回版本')
+            .height(30).fontSize(11).fontColor(this.palette().warn)
+            .backgroundColor(this.palette().warnBg).borderRadius(8)
+            .onClick(() => this.runAppActionOffline('rollback'))
+        }
+        .width('100%')
+        if (this.localActionNotice.length > 0) {
+          Text(this.localActionNotice)
+            .fontSize(11)
+            .fontColor(this.palette().textMuted)
+            .width('100%')
+        }
       }
 
       Scroll(this.chatScroller) {
@@ -2766,6 +2889,54 @@ struct Home {
               .borderRadius(8)
             }, (entry: AuditEntry, idx: number) => `${this.task?.task_id ?? ''}-aud-${idx}-${entry.timestamp_ms}`)
           }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .padding(12)
+        .backgroundColor(this.palette().surface)
+        .border({ width: 1, color: this.palette().border })
+        .borderRadius(12)
+        // Section 5: Project selector showing distinct trusted identities
+        Column({ space: 6 }) {
+          Text('项目工作区切换（按可信身份隔离）')
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.palette().text)
+          ForEach(this.projects, (proj: ProjectSummary) => {
+            Row() {
+              Column({ space: 2 }) {
+                Text(`${proj.name} · 仓库 ${proj.repo_name ?? proj.repo_subdir}`)
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.palette().text)
+                Text(`身份 ${this.shortId(proj.project_identity)} · 分支 ${proj.branch} · uid=${proj.uid} · 记住 ${proj.remembered_rules_count ?? 0} 条`)
+                  .fontSize(11)
+                  .fontColor(this.palette().textMuted)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+              Row({ space: 6 }) {
+                Button('切换项目')
+                  .height(32)
+                  .fontSize(12)
+                  .fontColor('#FFFFFF')
+                  .backgroundColor(this.palette().accent)
+                  .borderRadius(8)
+                  .onClick(() => this.selectProject(proj.name))
+                Button('新建任务')
+                  .height(32)
+                  .fontSize(12)
+                  .fontColor(this.palette().accentText)
+                  .backgroundColor(this.palette().accentBg)
+                  .borderRadius(8)
+                  .onClick(() => this.createTaskForProject(proj.name))
+              }
+            }
+            .width('100%')
+            .padding(8)
+            .backgroundColor(this.palette().surfaceAlt)
+            .borderRadius(8)
+          }, (proj: ProjectSummary) => `${proj.name}-${proj.project_identity ?? ''}-${proj.remembered_rules_count ?? 0}`)
         }
         .alignItems(HorizontalAlign.Start)
         .width('100%')
