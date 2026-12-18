@@ -45,3 +45,26 @@ name = "exec-no-auth"
 fault = "no_auth"
 args = ["exec", "--json", "--skip-git-repo-check", "ping"]
 env = { CODEX_HOME = "." }
+
+[[standin]]
+name = "whisper"
+run = ["Tests/standins/whisper-standin"]
+real = ["whisper-cli"]
+needs = "whisper-cli 1.9.6 on PATH"
+version = ["whisper-cli", "--version"]
+compare = ["exit", "stdout"]
+fault_env = "WHISPER_STANDIN_FAULT"
+faults = ["bad_model"]
+
+[[standin.case]]
+name = "version"
+args = ["--version"]
+
+[[standin.case]]
+name = "missing-input"
+args = ["-m", "/nonexistent.bin", "-f", "/nonexistent.wav"]
+
+[[standin.case]]
+name = "missing-model"
+fault = "bad_model"
+args = ["-m", "/nonexistent.bin", "-f", "truefit.toml"]

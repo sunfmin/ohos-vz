@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Crop only the explicitly selected sub-region via `@kit.ImageKit` into a private PNG, immediately delete the temporary full-screen snapshot, disallow default full-screen uploads, filter layout text strictly inside the crop rect, exclude password fields and Ghostty terminal history, and pass only the confirmed crop into `ohdev-enter --evidence-file` (`/run/evidence/crop.png`).",
+  "source": "docs/adr/0009-system-capture-voice-handoff.md:10",
+  "why": "Guest-side cropping and privacy filter; covered by Mac/Tests/Guest/system_capture_test.cpp and scripts/verify-system-capture-voice.py"
+}

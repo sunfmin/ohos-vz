@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "**Always-on mic or cloud ASR**: breaks dual-authorization silence guarantees, risks leaking unconfirmed speech, and adds external cost.",
+  "source": "docs/adr/0009-system-capture-voice-handoff.md:18",
+  "why": "Considered option rationale, not a SwiftPM promise"
+}

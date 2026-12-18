@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Route apps via `scene.json`, `AppScope/app.json5`, and `.ohdev/app.json`; block blind sends on cross-project ambiguity until the user picks a project or isolated read-only `ask-only` mode (UID `59990`, `0700`, writes denied).",
+  "source": "docs/adr/0009-system-capture-voice-handoff.md:11",
+  "why": "Guest-side project router and ask-only sandbox; covered by Mac/Tests/Guest/system_capture_test.cpp and scripts/verify-system-capture-voice.py"
+}
