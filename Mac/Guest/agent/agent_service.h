@@ -3,6 +3,7 @@
 
 #include "agent_policy.h"
 #include "codex_adapter.h"
+#include "dev_desktop.h"
 #include "json.h"
 #include "network_probe.h"
 #include "power_scheduler.h"
@@ -135,6 +136,7 @@ public:
         : cfg_(std::move(cfg)),
           store_(cfg_.state_dir),
           coord_store_(cfg_.state_dir),
+          desktop_store_(cfg_.state_dir),
           power_store_(cfg_.state_dir, cfg_.sysfs_root),
           policy_store_(cfg_.state_dir),
           system_mgr_(cfg_.dev_root, cfg_.state_dir),
@@ -144,6 +146,16 @@ public:
         ensure_dir_recursive(cfg_.auth_dir, 0700);
         ::chmod(cfg_.auth_dir.c_str(), 0700);
         coordinator_ = coord_store_.load();
+        desktop_ = desktop_store_.load();
+        boot_id_ = DesktopEnvironment::current_boot_id();
+        if (desktop_.last_boot_id != boot_id_) {
+            cold_boot_pending_ = true;
+            desktop_.tiled_mode = false;
+            desktop_.open_panes.clear();
+            desktop_.focused_pane = "chat";
+        } else {
+            cold_boot_pending_ = false;
+        }
         power_ = power_store_.load();
         power_store_.save(power_);
         auto projects = scan_projects();
@@ -168,11 +180,40 @@ public:
             store_.save(t);
             tasks_[t.task_id] = std::move(t);
         }
+        if (!desktop_.active_task_id.empty() && tasks_.count(desktop_.active_task_id)) {
+            active_task_id_ = desktop_.active_task_id;
+        }
+        desktop_store_.save(desktop_);
         coord_store_.save(coordinator_);
     }
 
     ~AgentService() {
         stop_all_workers();
+        pty_mgr_.stop_all();
+    }
+
+    std::string active_preview_socket_path() {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string proj = desktop_.preview_project;
+        if (proj.empty() && !active_task_id_.empty()) {
+            auto it = tasks_.find(active_task_id_);
+            if (it != tasks_.end()) proj = it->second.project;
+        }
+        if (!proj.empty()) {
+            std::string sock = cfg_.dev_root + "/projects/" + proj + "/app/preview/rfb.sock";
+            struct stat st {};
+            if (::stat(sock.c_str(), &st) == 0) return sock;
+        }
+        // Fallback to active-preview pointer managed by ohapp.
+        std::string ptr_raw;
+        read_file_content(cfg_.dev_root + "/runtime/active-preview", ptr_raw);
+        std::string ptr = trim(ptr_raw);
+        if (!ptr.empty()) {
+            std::string sock = cfg_.dev_root + "/projects/" + ptr + "/app/preview/rfb.sock";
+            struct stat st {};
+            if (::stat(sock.c_str(), &st) == 0) return sock;
+        }
+        return "";
     }
 
     Json handle_request(const Json& req) {
@@ -252,6 +293,22 @@ public:
         if (op == "integrate_task") return op_integrate_task(req);
         if (op == "resolve_conflict") return op_resolve_conflict(req);
         if (op == "recover_task") return op_recover_task(req);
+        if (op == "get_desktop_state") return op_get_desktop_state(req);
+        if (op == "save_desktop_state") return op_save_desktop_state(req);
+        if (op == "set_dev_desktop_mode") return op_set_dev_desktop_mode(req);
+        if (op == "set_keyboard_state") return op_set_keyboard_state(req);
+        if (op == "set_network_offline") return op_set_network_offline(req);
+        if (op == "toggle_tiling") return op_toggle_tiling(req);
+        if (op == "task_list_files") return op_task_list_files(req);
+        if (op == "task_read_file") return op_task_read_file(req);
+        if (op == "task_write_file") return op_task_write_file(req);
+        if (op == "task_pty_open") return op_task_pty_open(req);
+        if (op == "task_pty_exec") return op_task_pty_exec(req);
+        if (op == "task_pty_write") return op_task_pty_write(req);
+        if (op == "task_pty_status") return op_task_pty_status(req);
+        if (op == "task_preview_info") return op_task_preview_info(req);
+        if (op == "task_preview_start") return op_task_preview_start(req);
+        if (op == "open_native_desktop") return op_open_native_desktop();
         if (op == "get_power_status") return op_get_power_status();
         if (op == "report_power_event") return op_report_power_event(req);
         if (op == "set_task_run_to_completion") return op_set_task_run_to_completion(req);
@@ -288,6 +345,7 @@ private:
     ServiceConfig cfg_;
     TaskStore store_;
     CoordinatorStore coord_store_;
+    DesktopStateStore desktop_store_;
     PowerStateStore power_store_;
     ProjectPolicyStore policy_store_;
     SystemChangeManager system_mgr_;
@@ -295,6 +353,10 @@ private:
     std::mutex mu_;
     std::map<std::string, TaskState> tasks_;
     CoordinatorState coordinator_;
+    DesktopState desktop_;
+    std::string boot_id_;
+    bool cold_boot_pending_ = false;
+    PersistentTerminalManager pty_mgr_;
     PowerRuntimeState power_;
     std::map<std::string, SelectionDraft> drafts_;
     std::map<std::string, WebSelectionDraft> web_drafts_;
@@ -6232,6 +6294,716 @@ private:
         r["recovery_brief"] = task.build_recovery_brief();
         r["task"] = task.to_json();
         r["power"] = build_power_status_locked();
+        return r;
+    }
+
+    // ---- On-device Dev Desktop (conversation-first, explicit tiling, real editor, persistent PTY, preview) ----
+
+    static std::string read_file_text(const std::string& path) {
+        std::string out;
+        read_file_content(path, out);
+        return out;
+    }
+
+    bool dev_desktop_enabled_locked() {
+        if (desktop_store_.is_disabled_flag_present()) {
+            desktop_.dev_desktop_enabled = false;
+        } else {
+            std::string flag = trim(read_file_text(desktop_store_.mode_flag_path()));
+            if (flag == "dev") desktop_.dev_desktop_enabled = true;
+            else if (flag == "classic") desktop_.dev_desktop_enabled = false;
+        }
+        return desktop_.dev_desktop_enabled;
+    }
+
+    Json build_preview_info_locked(const std::string& project) {
+        Json j = Json::object();
+        j["project"] = project;
+        j["supported"] = false;
+        j["running"] = false;
+        j["pid"] = -1;
+        j["socket_ready"] = false;
+        j["active_role"] = "";
+        j["active_release"] = "";
+        j["stable_release"] = "";
+        j["candidate_release"] = "";
+        j["clock"] = "";
+        j["timer_status"] = "";
+        if (project.empty()) return j;
+
+        std::string app_dir = cfg_.dev_root + "/projects/" + project + "/app";
+        std::string state_text = read_file_text(app_dir + "/current.state");
+        std::string pid_text = trim(read_file_text(app_dir + "/preview/app.pid"));
+        std::string sock_path = app_dir + "/preview/rfb.sock";
+        std::string timer_json = read_file_text(app_dir + "/state/state.json");
+
+        std::string active_role, active_rel, stable_rel, cand_rel;
+        std::istringstream iss(state_text);
+        std::string line;
+        while (std::getline(iss, line)) {
+            size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string k = trim(line.substr(0, eq));
+            std::string v = trim(line.substr(eq + 1));
+            if (k == "active") active_role = v;
+            else if (k == "active_release") active_rel = v;
+            else if (k == "stable") stable_rel = v;
+            else if (k == "candidate") cand_rel = v;
+        }
+
+        int pid = -1;
+        bool running = false;
+        if (!pid_text.empty()) {
+            try {
+                pid = std::stoi(pid_text);
+            } catch (...) {
+                pid = -1;
+            }
+            if (pid > 0 && ::kill(static_cast<pid_t>(pid), 0) == 0) {
+                running = true;
+            } else {
+                pid = -1;
+            }
+        }
+        struct stat st {};
+        bool sock_ready = (::stat(sock_path.c_str(), &st) == 0);
+        bool has_app_state = !state_text.empty() || !active_rel.empty() || !stable_rel.empty() || running;
+
+        if (!timer_json.empty()) {
+            Json tj;
+            if (Json::parse(timer_json, tj) && tj.is_object()) {
+                int64_t rem = tj.get_int("remaining_sec", -1);
+                if (rem >= 0) {
+                    char buf[32];
+                    std::snprintf(buf, sizeof(buf), "%02lld:%02lld",
+                                  static_cast<long long>(rem / 60),
+                                  static_cast<long long>(rem % 60));
+                    j["clock"] = std::string(buf);
+                }
+                j["timer_status"] = tj.get_bool("running", false) ? "running" : "paused";
+            }
+        }
+
+        j["supported"] = has_app_state || (project == "focus-timer");
+        j["running"] = running;
+        j["pid"] = pid;
+        j["socket_ready"] = sock_ready;
+        j["active_role"] = active_role;
+        j["active_release"] = active_rel;
+        j["stable_release"] = stable_rel;
+        j["candidate_release"] = cand_rel;
+        return j;
+    }
+
+    Json build_desktop_response_locked(const std::string& focus_tid = "") {
+        dev_desktop_enabled_locked();
+        std::string kbd_source;
+        bool kbd_connected = DesktopEnvironment::resolve_keyboard(desktop_, kbd_source);
+        std::string tid = !focus_tid.empty() ? focus_tid
+                        : (!desktop_.active_task_id.empty() ? desktop_.active_task_id : active_task_id_);
+        std::string proj_name;
+        if (!tid.empty()) {
+            auto it = tasks_.find(tid);
+            if (it != tasks_.end()) proj_name = it->second.project;
+        }
+        if (proj_name.empty()) proj_name = desktop_.preview_project;
+
+        Json r = Json::object();
+        r["ok"] = true;
+        r["desktop"] = desktop_.to_json(boot_id_, cold_boot_pending_, kbd_connected, kbd_source);
+        r["dev_desktop_enabled"] = desktop_.dev_desktop_enabled;
+        r["cold_boot"] = cold_boot_pending_;
+        r["entry_view_mode"] = cold_boot_pending_ ? "coordinator" : desktop_.last_view_mode;
+        r["keyboard_connected"] = kbd_connected;
+        r["keyboard_source"] = kbd_source;
+        r["network_offline"] = desktop_.network_offline_override;
+
+        auto sess = tid.empty() ? nullptr : pty_mgr_.get_session(tid);
+        Json pty = Json::object();
+        pty["task_id"] = tid;
+        pty["alive"] = sess && sess->alive.load();
+        pty["pid"] = (sess && sess->alive.load()) ? static_cast<int64_t>(sess->pid.load()) : -1;
+        pty["last_exit_code"] = sess ? sess->last_exit_code : -1;
+        r["active_pty"] = std::move(pty);
+        r["preview"] = build_preview_info_locked(proj_name);
+        return r;
+    }
+
+    Json op_get_desktop_state(const Json& req) {
+        std::lock_guard<std::mutex> lk(mu_);
+        bool ack = req.get_bool("ack_cold_boot", false);
+        std::string tid = req.get_string("task_id");
+        Json r = build_desktop_response_locked(tid);
+        if (ack && cold_boot_pending_) {
+            desktop_.last_boot_id = boot_id_;
+            desktop_.last_view_mode = "coordinator";
+            desktop_.tiled_mode = false;
+            desktop_.open_panes.clear();
+            desktop_.focused_pane = "chat";
+            cold_boot_pending_ = false;
+            desktop_.updated_at = epoch_ms();
+            desktop_store_.save(desktop_);
+        }
+        return r;
+    }
+
+    Json op_save_desktop_state(const Json& req) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (const Json* vm = req.get("last_view_mode")) {
+            std::string s = vm->string_or("");
+            if (s == "coordinator" || s == "task") desktop_.last_view_mode = s;
+        }
+        if (const Json* at = req.get("active_task_id")) {
+            std::string s = at->string_or("");
+            desktop_.active_task_id = s;
+            if (!s.empty() && tasks_.count(s)) {
+                active_task_id_ = s;
+                desktop_.preview_project = tasks_[s].project;
+            }
+        }
+        if (const Json* tm = req.get("tiled_mode")) {
+            if (tm->is_bool()) desktop_.tiled_mode = tm->as_bool();
+        }
+        if (const Json* op = req.get("open_panes")) {
+            if (op->is_array()) {
+                std::vector<std::string> raw;
+                for (const auto& item : op->as_array()) {
+                    if (item.is_string()) raw.push_back(item.as_string());
+                }
+                desktop_.open_panes = DesktopState::sanitize_panes(raw);
+                if (!desktop_.open_panes.empty()) desktop_.saved_panes = desktop_.open_panes;
+            }
+        }
+        if (const Json* fp = req.get("focused_pane")) {
+            std::string s = fp->string_or("chat");
+            if (s == "chat" || DesktopState::is_valid_pane(s)) desktop_.focused_pane = s;
+        }
+        if (const Json* pp = req.get("preview_project")) {
+            std::string s = pp->string_or("");
+            if (!s.empty()) desktop_.preview_project = s;
+        }
+        if (const Json* ts = req.get("task_session")) {
+            if (ts->is_object()) {
+                TaskUiSession sess = TaskUiSession::from_json(*ts);
+                if (!sess.task_id.empty()) {
+                    sess.updated_at = epoch_ms();
+                    desktop_.task_sessions[sess.task_id] = std::move(sess);
+                }
+            }
+        }
+        desktop_.last_boot_id = boot_id_;
+        cold_boot_pending_ = false;
+        desktop_.updated_at = epoch_ms();
+        desktop_store_.save(desktop_);
+        return build_desktop_response_locked(desktop_.active_task_id);
+    }
+
+    Json op_set_dev_desktop_mode(const Json& req) {
+        std::lock_guard<std::mutex> lk(mu_);
+        bool enabled = req.get_bool("enabled", true);
+        desktop_.dev_desktop_enabled = enabled;
+        desktop_.updated_at = epoch_ms();
+        desktop_store_.save(desktop_);
+        Json r = build_desktop_response_locked();
+        r["message"] = enabled
+            ? "已启用开发桌面模式（上滑与 Home 进入同一总管对话入口）"
+            : "已退出开发桌面（Undo）：回到原有自适应 Home，所有任务与项目副本均完整保留";
+        return r;
+    }
+
+    Json op_set_keyboard_state(const Json& req) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string st = req.get_string("state", "auto");
+        if (st != "connected" && st != "disconnected" && st != "auto") {
+            return error_resp("invalid_keyboard_state", "键盘状态仅支持 connected/disconnected/auto");
+        }
+        std::string prev_src;
+        bool was_connected = DesktopEnvironment::resolve_keyboard(desktop_, prev_src);
+        desktop_.keyboard_override = st;
+        std::string next_src;
+        bool now_connected = DesktopEnvironment::resolve_keyboard(desktop_, next_src);
+
+        // Policy invariant:
+        // - Plugging in keyboard NEVER auto-jumps or auto-tiles.
+        // - Unplugging collapses visual tiling back to conversation-only home while saving saved_panes.
+        if (was_connected && !now_connected) {
+            desktop_.on_keyboard_detached();
+        }
+        desktop_.updated_at = epoch_ms();
+        desktop_store_.save(desktop_);
+        return build_desktop_response_locked();
+    }
+
+    Json op_set_network_offline(const Json& req) {
+        std::lock_guard<std::mutex> lk(mu_);
+        desktop_.network_offline_override = req.get_bool("offline", false);
+        desktop_.updated_at = epoch_ms();
+        desktop_store_.save(desktop_);
+        return build_desktop_response_locked();
+    }
+
+    Json op_toggle_tiling(const Json& req) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string pane = req.get_string("pane");
+        if (!pane.empty()) {
+            if (!DesktopState::is_valid_pane(pane)) {
+                return error_resp("invalid_pane", "未知平铺面板: " + pane);
+            }
+            bool focus_only = req.get_bool("focus_only", false);
+            if (focus_only && desktop_.tiled_mode &&
+                std::find(desktop_.open_panes.begin(), desktop_.open_panes.end(), pane) != desktop_.open_panes.end()) {
+                desktop_.focused_pane = pane;
+            } else {
+                desktop_.toggle_pane(pane);
+            }
+        } else {
+            std::vector<std::string> panes;
+            if (const Json* arr = req.get("panes")) {
+                for (const auto& item : arr->as_array()) {
+                    if (item.is_string()) panes.push_back(item.as_string());
+                }
+            }
+            bool next_enabled = req.get("enabled") ? req.get_bool("enabled", !desktop_.tiled_mode)
+                                                   : !desktop_.tiled_mode;
+            desktop_.set_tiling(next_enabled, panes);
+        }
+        desktop_.last_boot_id = boot_id_;
+        cold_boot_pending_ = false;
+        desktop_store_.save(desktop_);
+        return build_desktop_response_locked();
+    }
+
+    Json op_task_list_files(const Json& req) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string tid = req.get_string("task_id", active_task_id_);
+        auto it = tasks_.find(tid);
+        if (it == tasks_.end()) return error_resp("task_not_found", "未找到任务: " + tid);
+        ProjectInfo proj;
+        if (!find_project(it->second.project, proj)) {
+            return error_resp("project_not_found", "未找到项目: " + it->second.project);
+        }
+        std::string repo_dir = task_repo_host_dir(it->second, proj);
+        if (!is_dir(repo_dir)) {
+            return error_resp("workspace_missing", "任务工作区不存在: " + repo_dir);
+        }
+        std::set<std::string> dirty;
+        for (const auto& mf : it->second.modified_files) dirty.insert(mf);
+        std::vector<WorkspaceFileEditor::FileItem> files;
+        WorkspaceFileEditor::list_files_recursive(repo_dir, "", dirty, files);
+
+        Json arr = Json::array();
+        for (const auto& f : files) {
+            Json fj = Json::object();
+            fj["path"] = f.path;
+            fj["size"] = f.size;
+            fj["modified"] = f.modified;
+            arr.push_back(std::move(fj));
+        }
+        Json r = Json::object();
+        r["ok"] = true;
+        r["task_id"] = tid;
+        r["project"] = it->second.project;
+        r["files"] = std::move(arr);
+        return r;
+    }
+
+    Json op_task_read_file(const Json& req) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string tid = req.get_string("task_id", active_task_id_);
+        std::string rel = trim(req.get_string("path"));
+        auto it = tasks_.find(tid);
+        if (it == tasks_.end()) return error_resp("task_not_found", "未找到任务: " + tid);
+        ProjectInfo proj;
+        if (!find_project(it->second.project, proj)) {
+            return error_resp("project_not_found", "未找到项目: " + it->second.project);
+        }
+        refresh_task_policy_locked(it->second, proj);
+        std::string repo_dir = task_repo_host_dir(it->second, proj);
+        std::string full_path, err;
+        if (!WorkspaceFileEditor::resolve_safe_target(repo_dir, rel, false, it->second.policy, full_path, err)) {
+            return error_resp("policy_blocked", err);
+        }
+        std::string content;
+        if (!WorkspaceFileEditor::read_file(full_path, content, err)) {
+            return error_resp("read_failed", err);
+        }
+        Json r = Json::object();
+        r["ok"] = true;
+        r["task_id"] = tid;
+        r["project"] = it->second.project;
+        r["path"] = rel;
+        r["content"] = content;
+        r["size"] = static_cast<int64_t>(content.size());
+        return r;
+    }
+
+    Json op_task_write_file(const Json& req) {
+        std::string tid = req.get_string("task_id", active_task_id_);
+        std::string rel = trim(req.get_string("path"));
+        const Json* content_j = req.get("content");
+        if (!content_j || !content_j->is_string()) {
+            return error_resp("missing_content", "缺少写入文件内容");
+        }
+        std::string content = content_j->as_string();
+
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = tasks_.find(tid);
+        if (it == tasks_.end()) return error_resp("task_not_found", "未找到任务: " + tid);
+        ProjectInfo proj;
+        if (!find_project(it->second.project, proj)) {
+            return error_resp("project_not_found", "未找到项目: " + it->second.project);
+        }
+        TaskState& task = it->second;
+        refresh_task_policy_locked(task, proj);
+        std::string repo_dir = task_repo_host_dir(task, proj);
+        std::string full_path, err;
+        if (!WorkspaceFileEditor::resolve_safe_target(repo_dir, rel, true, task.policy, full_path, err)) {
+            PolicyDecision dec;
+            dec.category = ActionCategory::SensitiveResource;
+            dec.effect = PolicyEffect::Deny;
+            dec.reason = err;
+            dec.scope = rel;
+            dec.rule_source = "editor_guard";
+            dec.sanitized_command = "editor write " + rel;
+            record_audit_locked(&task, task.policy.project_identity,
+                                dec.to_audit_json(task.project, tid, epoch_ms(),
+                                                  task.policy.project_identity, "editor_write_blocked"));
+            store_.save(task);
+            return error_resp("policy_blocked", err);
+        }
+        if (!WorkspaceFileEditor::write_file(full_path, content, proj.uid, err)) {
+            return error_resp("write_failed", err);
+        }
+        refresh_git_evidence(task, proj);
+        if (task.isolated_workspace) {
+            detect_conflicts_locked(proj.name);
+        }
+        PolicyDecision dec;
+        dec.category = ActionCategory::LocalEditExec;
+        dec.effect = PolicyEffect::Allow;
+        dec.reason = "已在任务工作区保存文件 " + rel;
+        dec.scope = rel;
+        dec.scope_branch = task.branch;
+        dec.rule_source = "editor_write";
+        dec.sanitized_command = "editor write " + rel;
+        record_audit_locked(&task, task.policy.project_identity,
+                            dec.to_audit_json(task.project, tid, epoch_ms(),
+                                              task.policy.project_identity, "editor_write"));
+        task.updated_at = epoch_ms();
+        store_.save(task);
+
+        Json r = Json::object();
+        r["ok"] = true;
+        r["task_id"] = tid;
+        r["path"] = rel;
+        r["size"] = static_cast<int64_t>(content.size());
+        r["git_diff"] = Redactor::redact(task.evidence.git_diff);
+        r["git_status"] = Redactor::redact(task.evidence.git_status);
+        r["task"] = task.to_json();
+        return r;
+    }
+
+    std::vector<std::string> build_pty_spawn_argv(const ProjectInfo& proj,
+                                                  const TaskState& task,
+                                                  const std::string& policy_dir_path) const {
+        std::vector<std::string> argv;
+        std::string work_dir = (task.repo_name.empty() || task.repo_name == ".")
+                                   ? (cfg_.direct_exec ? task_workspace_host_path(task, proj) : "/workspace")
+                                   : (cfg_.direct_exec ? task_repo_host_dir(task, proj)
+                                                       : ("/workspace/" + task.repo_name));
+        if (!cfg_.direct_exec) {
+            argv.push_back(cfg_.ohdev_enter_bin);
+            argv.push_back("--project");
+            argv.push_back(proj.name);
+            if (!task.task_copy_id.empty()) {
+                argv.push_back("--task-copy");
+                argv.push_back(task.task_copy_id);
+            }
+            if (!policy_dir_path.empty()) {
+                argv.push_back("--policy-dir");
+                argv.push_back(policy_dir_path);
+            }
+            argv.push_back("--workdir");
+            argv.push_back(work_dir);
+            if (!task.task_id.empty()) {
+                argv.push_back("--task-id");
+                argv.push_back(task.task_id);
+            }
+            argv.push_back("--");
+            argv.push_back("/bin/sh");
+        } else {
+            argv.push_back("/bin/sh");
+        }
+        return argv;
+    }
+
+    Json pty_session_json(const std::shared_ptr<TaskPtySession>& sess, const std::string& tid) const {
+        Json r = Json::object();
+        r["ok"] = true;
+        r["task_id"] = tid;
+        if (!sess) {
+            r["alive"] = false;
+            r["pid"] = -1;
+            r["output"] = "";
+            r["output_seq"] = 0;
+            r["last_exit_code"] = -1;
+            return r;
+        }
+        int64_t seq = 0;
+        std::string out = sess->snapshot_output(seq);
+        r["alive"] = sess->check_alive();
+        r["pid"] = sess->alive.load() ? static_cast<int64_t>(sess->pid.load()) : -1;
+        r["output"] = Redactor::redact(out);
+        r["output_seq"] = seq;
+        r["last_exit_code"] = sess->last_exit_code;
+        r["started_at"] = sess->started_at;
+        return r;
+    }
+
+    Json op_task_pty_open(const Json& req) {
+        std::string tid = req.get_string("task_id", active_task_id_);
+        ProjectInfo proj;
+        TaskState task_copy;
+        std::string policy_dir_path;
+        std::string repo_dir;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = tasks_.find(tid);
+            if (it == tasks_.end()) return error_resp("task_not_found", "未找到任务: " + tid);
+            if (!find_project(it->second.project, proj)) {
+                return error_resp("project_not_found", "未找到项目: " + it->second.project);
+            }
+            refresh_task_policy_locked(it->second, proj);
+            task_copy = it->second;
+            policy_dir_path = store_.policy_dir(tid);
+            repo_dir = task_repo_host_dir(it->second, proj);
+        }
+        auto argv = build_pty_spawn_argv(proj, task_copy, policy_dir_path);
+        std::string err;
+        auto sess = pty_mgr_.ensure_session(tid, proj.name, repo_dir, argv, cfg_.direct_exec, err);
+        if (!sess) return error_resp("pty_open_failed", err);
+        return pty_session_json(sess, tid);
+    }
+
+    Json op_task_pty_status(const Json& req) {
+        std::string tid = req.get_string("task_id", active_task_id_);
+        auto sess = pty_mgr_.get_session(tid);
+        return pty_session_json(sess, tid);
+    }
+
+    Json op_task_pty_write(const Json& req) {
+        std::string tid = req.get_string("task_id", active_task_id_);
+        std::string data = req.get_string("data");
+        if (data.empty()) return error_resp("empty_data", "缺少终端输入数据");
+        auto sess = pty_mgr_.get_session(tid);
+        if (!sess || !sess->check_alive()) {
+            return error_resp("pty_not_running", "任务终端进程未启动");
+        }
+        if (!PersistentTerminalManager::write_raw(sess, data)) {
+            return error_resp("pty_write_failed", "向任务终端写入失败");
+        }
+        ::usleep(40000);
+        return pty_session_json(sess, tid);
+    }
+
+    Json op_task_pty_exec(const Json& req) {
+        std::string tid = req.get_string("task_id", active_task_id_);
+        std::string cmd = trim(req.get_string("command"));
+        int timeout_ms = static_cast<int>(req.get_int("timeout_ms", 45000));
+        if (timeout_ms < 500) timeout_ms = 500;
+        if (timeout_ms > 180000) timeout_ms = 180000;
+        if (cmd.empty()) return error_resp("empty_command", "请输入终端命令");
+
+        ProjectInfo proj;
+        TaskState task_copy;
+        std::string policy_dir_path;
+        std::string repo_dir;
+        std::string term_cwd;
+        PolicyDecision policy_dec;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = tasks_.find(tid);
+            if (it == tasks_.end()) return error_resp("task_not_found", "未找到任务: " + tid);
+            if (!find_project(it->second.project, proj)) {
+                return error_resp("project_not_found", "未找到项目: " + it->second.project);
+            }
+            TaskState& task = it->second;
+            expire_and_audit_locked(task);
+            refresh_task_policy_locked(task, proj);
+            std::string ws_root = cfg_.direct_exec ? task_workspace_host_path(task, proj) : "/workspace";
+            std::string cwd_eval = cfg_.direct_exec ? task_repo_host_dir(task, proj)
+                                                    : ((task.repo_name.empty() || task.repo_name == ".")
+                                                           ? "/workspace"
+                                                           : ("/workspace/" + task.repo_name));
+            policy_dec = SharedPolicyEvaluator::evaluate_command(
+                task.policy, cmd, cwd_eval, epoch_ms(), task_repo_host_dir(task, proj));
+            if (policy_dec.effect == PolicyEffect::Deny) {
+                task.add_terminal_entry(cmd, cwd_eval, 126, policy_dec.reason, 0, true);
+                record_audit_locked(&task, task.policy.project_identity,
+                                    policy_dec.to_audit_json(task.project, tid, epoch_ms(),
+                                                             task.policy.project_identity, "pty_blocked"));
+                store_.save(task);
+                Json r = Json::object();
+                r["ok"] = false;
+                r["error_code"] = "policy_blocked";
+                r["error"] = Redactor::redact(policy_dec.reason);
+                r["exit_code"] = 126;
+                r["blocked"] = true;
+                r["task"] = task.to_json();
+                return r;
+            }
+            if (policy_dec.effect == PolicyEffect::Ask) {
+                std::string idk = "pty-" + fnv1a_hex(tid + "|" + cmd + "|" + std::to_string(epoch_ms())).substr(0, 12);
+                PendingConfirmation pc;
+                pc.id = "cfm-" + fnv1a_hex(idk).substr(0, 10);
+                pc.idempotency_key = idk;
+                pc.project = task.project;
+                pc.project_identity = task.policy.project_identity;
+                pc.task_id = tid;
+                pc.category = category_name(policy_dec.category);
+                pc.category_zh = category_label_zh(policy_dec.category);
+                pc.command = cmd;
+                pc.scope = policy_dec.scope;
+                pc.scope_branch = policy_dec.scope_branch;
+                pc.scope_target = policy_dec.scope_target;
+                pc.scope_workspace = ws_root;
+                pc.reason = policy_dec.reason;
+                pc.rememberable = is_project_configurable_category(policy_dec.category);
+                pc.status = "pending";
+                pc.created_at = epoch_ms();
+                pc.expires_at = pc.created_at + 10 * 60 * 1000;
+                task.pending_confirmations.push_back(pc);
+                task.status = "waiting_confirm";
+                task.waiting_reason = task.compute_waiting_reason();
+                task.add_terminal_entry(cmd, cwd_eval, 125, "需要人工确认: " + policy_dec.reason, 0, true);
+                record_audit_locked(&task, task.policy.project_identity,
+                                    policy_dec.to_audit_json(task.project, tid, epoch_ms(),
+                                                             task.policy.project_identity, "pty_needs_confirm"));
+                store_.save(task);
+                Json r = Json::object();
+                r["ok"] = false;
+                r["error_code"] = "needs_confirmation";
+                r["error"] = Redactor::redact(policy_dec.reason);
+                r["exit_code"] = 125;
+                r["needs_confirmation"] = true;
+                r["confirmation"] = pc.to_json();
+                r["task"] = task.to_json();
+                return r;
+            }
+            task_copy = task;
+            policy_dir_path = store_.policy_dir(tid);
+            repo_dir = task_repo_host_dir(task, proj);
+            term_cwd = task.terminal_cwd.empty() ? task.evidence.workspace_path : task.terminal_cwd;
+        }
+
+        auto argv = build_pty_spawn_argv(proj, task_copy, policy_dir_path);
+        std::string err;
+        auto sess = pty_mgr_.ensure_session(tid, proj.name, repo_dir, argv, cfg_.direct_exec, err);
+        if (!sess) return error_resp("pty_open_failed", err);
+
+        auto t0 = std::chrono::steady_clock::now();
+        int rc = -1;
+        std::string cmd_out;
+        bool finished = PersistentTerminalManager::run_command(sess, cmd, timeout_ms, rc, cmd_out);
+        int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - t0)
+                         .count();
+
+        std::lock_guard<std::mutex> lk(mu_);
+        TaskState& task = tasks_[tid];
+        task.add_terminal_entry(cmd, term_cwd, rc, cmd_out, ms, false);
+        task.evidence.commands_run += 1;
+        if (finished && (cmd.find("test") != std::string::npos || cmd == proj.default_test_cmd)) {
+            if (task.evidence.baseline_exit_code < 0) task.evidence.baseline_exit_code = rc;
+            task.evidence.final_exit_code = rc;
+            task.evidence.final_output = cmd_out;
+            task.evidence.test_command = cmd;
+        }
+        refresh_git_evidence(task, proj);
+        refresh_task_policy_locked(task, proj);
+        if (task.isolated_workspace) {
+            detect_conflicts_locked(proj.name);
+        }
+        store_.save(task);
+
+        Json r = pty_session_json(sess, tid);
+        r["exit_code"] = rc;
+        r["finished"] = finished;
+        r["command_output"] = Redactor::redact(cmd_out);
+        r["elapsed_ms"] = ms;
+        r["task"] = task.to_json();
+        return r;
+    }
+
+    Json op_task_preview_info(const Json& req) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string tid = req.get_string("task_id", active_task_id_);
+        std::string proj = req.get_string("project");
+        if (proj.empty() && !tid.empty() && tasks_.count(tid)) {
+            proj = tasks_[tid].project;
+        }
+        if (!proj.empty()) {
+            desktop_.preview_project = proj;
+            desktop_store_.save(desktop_);
+        }
+        Json r = Json::object();
+        r["ok"] = true;
+        r["task_id"] = tid;
+        r["preview"] = build_preview_info_locked(proj);
+        return r;
+    }
+
+    Json op_task_preview_start(const Json& req) {
+        std::string tid = req.get_string("task_id", active_task_id_);
+        std::string proj;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            proj = req.get_string("project");
+            if (proj.empty() && !tid.empty() && tasks_.count(tid)) {
+                proj = tasks_[tid].project;
+            }
+            if (!proj.empty()) {
+                desktop_.preview_project = proj;
+                desktop_store_.save(desktop_);
+            }
+        }
+        if (proj.empty()) return error_resp("missing_project", "未指定预览项目");
+
+        if (!cfg_.direct_exec && !cfg_.ohapp_bin.empty() && ::access(cfg_.ohapp_bin.c_str(), X_OK) == 0) {
+            std::string app_dir = cfg_.dev_root + "/projects/" + proj + "/app";
+            std::string state_text = read_file_text(app_dir + "/current.state");
+            std::string cmd_out;
+            int64_t ms = 0;
+            if (state_text.empty()) {
+                (void)run_ohapp({"init", proj}, cmd_out, ms);
+                state_text = read_file_text(app_dir + "/current.state");
+            }
+            if (state_text.find("active_release=") == std::string::npos ||
+                state_text.find("active_release=\n") != std::string::npos) {
+                (void)run_ohapp({"build", proj}, cmd_out, ms);
+            }
+            (void)run_ohapp({"start", proj}, cmd_out, ms);
+        }
+
+        std::lock_guard<std::mutex> lk(mu_);
+        Json r = Json::object();
+        r["ok"] = true;
+        r["task_id"] = tid;
+        r["preview"] = build_preview_info_locked(proj);
+        return r;
+    }
+
+    Json op_open_native_desktop() {
+        Json r = Json::object();
+        if (!cfg_.direct_exec) {
+            int rc = std::system("uitest uiInput keyEvent Home >/dev/null 2>&1");
+            r["ok"] = (rc == 0);
+            r["output"] = (rc == 0) ? "native_home_sent" : "native_home_failed";
+            if (rc != 0) r["error"] = "切换系统原桌面失败";
+        } else {
+            r["ok"] = true;
+            r["output"] = "direct_exec_noop";
+        }
         return r;
     }
 

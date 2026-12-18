@@ -124,6 +124,54 @@
       ]
     },
     {
+      "name": "Use AI conversation as the OpenHarmony Dev Desktop and tile task tools on demand",
+      "description": "A developer cold-boots into Coordinator conversation with touch-only AI chat, attaches a keyboard without auto-jumping, explicitly tiles the current task's persistent terminal, real file editor, live git diff, and embedded running preview, rotates or unplugs the keyboard without losing state, and recovers cleanly from failures",
+      "steps": [
+        {
+          "name": "Cold-boot into conversation-only Dev Desktop with no tasks",
+          "description": "Cold boot enters Coordinator conversation with pure-touch AI chat, clear top-bar project and task status, touch-accessible Apps and Native Desktop entries, and graceful no-task tiling protection",
+          "screen": "dev-desktop",
+          "state": "first-open-empty"
+        },
+        {
+          "name": "Stay in AI conversation on touch and after attaching a keyboard",
+          "description": "A selected task shows only AI conversation with preserved draft and cursor offset while pure touch discovers shortcuts, apps, and tiling without auto-jumping on keyboard attach",
+          "screen": "dev-desktop",
+          "state": "conversation-only"
+        },
+        {
+          "name": "Explicitly tile persistent terminal, real file editor, live diff, and preview",
+          "description": "User-triggered keyboard shortcuts or touch controls tile the task's persistent shell, real workspace file editor, unified git diff, and preview with unified focus rings and shortcut hints",
+          "screen": "dev-desktop",
+          "state": "tiled-workspace"
+        },
+        {
+          "name": "Run live embedded app preview alongside isolated task terminal",
+          "description": "A previewable task embeds its live running RFB app inside the tiled preview pane alongside its own persistent terminal and isolated draft without cross-workspace input bleed",
+          "screen": "dev-desktop",
+          "state": "tiled-live-preview"
+        },
+        {
+          "name": "Handle pending confirmation and offline mode without blocking local tools",
+          "description": "Pending confirmation cards and offline indicators surface clearly while local file editing, persistent terminal, git diff, and preview keep working offline",
+          "screen": "dev-desktop",
+          "state": "pending-and-offline"
+        },
+        {
+          "name": "Surface daemon failure clearly and recover after restart or rotation",
+          "description": "When ohagentd stops, the desktop displays an actionable recovery banner while preserving the draft and cursor",
+          "screen": "dev-desktop",
+          "state": "failure-daemon-down"
+        },
+        {
+          "name": "Resume conversation-only home cleanly after recovery and keyboard detach",
+          "description": "After daemon recovery, rotation to portrait, and keyboard detach, the desktop returns to conversation-only mode with draft, cursor, selected task, and live processes intact",
+          "screen": "dev-desktop",
+          "state": "failure-recovered"
+        }
+      ]
+    },
+    {
       "name": "Capture a region and speak Chinese from any OpenHarmony app",
       "description": "A developer triggers the system capture entry via touch, pen, or shortcut from any app, crops only the selected region, speaks or types Chinese instructions, confirms recipient project or ask-only routing, and returns to the original app",
       "steps": [

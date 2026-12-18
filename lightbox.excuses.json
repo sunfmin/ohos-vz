@@ -6,6 +6,10 @@
     {
       "screen": "desktop",
       "reason": "the screen is the OpenHarmony virtual desktop window itself, not a viewport size variant"
+    },
+    {
+      "screen": "dev-desktop",
+      "reason": "dev-desktop names the OpenHarmony on-device conversation-first developer desktop product surface, not a viewport size variant"
     }
   ]
 }

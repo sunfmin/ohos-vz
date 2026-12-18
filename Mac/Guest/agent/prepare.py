@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Build, install, or uninstall the OpenHarmony Codex Project Agent runtime."""
 
+from __future__ import annotations
+
 import argparse
 import os
 from pathlib import Path
