@@ -256,19 +256,23 @@ static void drop_privileges(uid_t uid, gid_t gid) {
 
 static void usage(void) {
     fprintf(stderr,
-            "Usage: ohdev-enter [--host-root DIR] [--project NAME] [--policy FILE | --policy-dir DIR]\n"
-            "                   [--workdir DIR] [--codex-auth DIR] [--task-id ID] [--audit-fd N]\n"
-            "                   [--agent-guard] [--shell | -- CMD [ARGS...]]\n");
+            "Usage: ohdev-enter [--host-root DIR] [--project NAME] [--task-copy ID] [--mount-primary-ro]\n"
+            "                   [--policy FILE | --policy-dir DIR] [--workdir DIR] [--codex-auth DIR]\n"
+            "                   [--evidence-file FILE] [--task-id ID] [--audit-fd N] [--agent-guard]\n"
+            "                   [--shell | -- CMD [ARGS...]]\n");
     _exit(2);
 }
 
 int main(int argc, char **argv) {
     const char *host_root = "/";
     const char *project_arg = NULL;
+    const char *task_copy = NULL;
+    bool mount_primary_ro = false;
     const char *policy_file = NULL;
     const char *policy_dir = NULL;
     const char *workdir_arg = NULL;
     const char *codex_auth_dir = NULL;
+    const char *evidence_file = NULL;
     const char *task_id = NULL;
     int audit_fd = -1;
     bool agent_guard = false;
@@ -282,6 +286,11 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--project") == 0) {
             if (++i >= argc) usage();
             project_arg = argv[i];
+        } else if (strcmp(argv[i], "--task-copy") == 0) {
+            if (++i >= argc) usage();
+            task_copy = argv[i];
+        } else if (strcmp(argv[i], "--mount-primary-ro") == 0) {
+            mount_primary_ro = true;
         } else if (strcmp(argv[i], "--policy") == 0) {
             if (++i >= argc) usage();
             policy_file = argv[i];
@@ -294,6 +303,9 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--codex-auth") == 0) {
             if (++i >= argc) usage();
             codex_auth_dir = argv[i];
+        } else if (strcmp(argv[i], "--evidence-file") == 0) {
+            if (++i >= argc) usage();
+            evidence_file = argv[i];
         } else if (strcmp(argv[i], "--task-id") == 0) {
             if (++i >= argc) usage();
             task_id = argv[i];
@@ -317,6 +329,8 @@ int main(int argc, char **argv) {
     }
 
     if (task_id && !ohdev_valid_project_name(task_id)) die_msg("invalid task-id");
+    if (task_copy && !ohdev_valid_project_name(task_copy)) die_msg("invalid task-copy");
+    if (mount_primary_ro && !task_copy) die_msg("--mount-primary-ro requires --task-copy");
 
     if (!interactive_shell && (cmd_index < 0 || cmd_index >= argc)) {
         interactive_shell = true;
@@ -355,15 +369,24 @@ int main(int argc, char **argv) {
     struct ohdev_project_meta meta;
     if (!ohdev_parse_meta(meta_buf, project, &meta)) die_msg("invalid project metadata");
 
-    char proj_ws_rel[PATH_MAX], proj_home_rel[PATH_MAX], proj_app_rel[PATH_MAX];
-    char proj_ws[PATH_MAX], proj_home[PATH_MAX], proj_app[PATH_MAX];
-    snprintf(proj_ws_rel, sizeof(proj_ws_rel), "/data/dev/projects/%s/workspace", project);
+    char proj_ws_rel[PATH_MAX], proj_primary_ws_rel[PATH_MAX], proj_home_rel[PATH_MAX], proj_app_rel[PATH_MAX];
+    char proj_ws[PATH_MAX], proj_primary_ws[PATH_MAX], proj_home[PATH_MAX], proj_app[PATH_MAX];
+    snprintf(proj_primary_ws_rel, sizeof(proj_primary_ws_rel), "/data/dev/projects/%s/workspace", project);
+    join_path(proj_primary_ws, sizeof(proj_primary_ws), host_root, proj_primary_ws_rel);
+    if (task_copy) {
+        snprintf(proj_ws_rel, sizeof(proj_ws_rel), "/data/dev/projects/%s/tasks/%s/workspace", project, task_copy);
+    } else {
+        snprintf(proj_ws_rel, sizeof(proj_ws_rel), "/data/dev/projects/%s/workspace", project);
+    }
     snprintf(proj_home_rel, sizeof(proj_home_rel), "/data/dev/projects/%s/home", project);
     snprintf(proj_app_rel, sizeof(proj_app_rel), "/data/dev/projects/%s/app", project);
     join_path(proj_ws, sizeof(proj_ws), host_root, proj_ws_rel);
     join_path(proj_home, sizeof(proj_home), host_root, proj_home_rel);
     join_path(proj_app, sizeof(proj_app), host_root, proj_app_rel);
     verify_project_dir(proj_ws, (uid_t)meta.uid, (gid_t)meta.gid);
+    if (mount_primary_ro) {
+        verify_project_dir(proj_primary_ws, (uid_t)meta.uid, (gid_t)meta.gid);
+    }
     verify_project_dir(proj_home, (uid_t)meta.uid, (gid_t)meta.gid);
     bool has_proj_app = false;
     {
@@ -405,6 +428,16 @@ int main(int argc, char **argv) {
     int env_count = ohdev_build_env(project, caller_term, env_storage, 48, envp);
     if (env_count < 0) {
         die_msg("failed to construct clean environment");
+    }
+    if (task_copy) {
+        for (int ei = 0; ei < env_count; ++ei) {
+            if (strncmp(envp[ei], "PS1=", 4) == 0) {
+                snprintf(env_storage[ei], 256, "PS1=dev-%s[%s]:\\w$ ", project, task_copy);
+            }
+        }
+        snprintf(env_storage[env_count], 256, "OHDEV_TASK_COPY=%s", task_copy);
+        envp[env_count] = env_storage[env_count];
+        env_count++;
     }
     if (has_ohsdk) {
         for (int ei = 0; ei < env_count; ++ei) {
@@ -600,19 +633,34 @@ int main(int argc, char **argv) {
     snprintf(dst, sizeof(dst), "%s/etc/nsswitch.conf", mnt_dir);
     write_text_file(dst, "passwd: files\ngroup: files\nhosts: files dns\n", 0644);
 
-    snprintf(etc_content, sizeof(etc_content),
-             "umask 0022\n"
-             "export PS1='dev-%s:\\w$ '\n",
-             project);
+    if (task_copy) {
+        snprintf(etc_content, sizeof(etc_content),
+                 "umask 0022\n"
+                 "export PS1='dev-%s[%s]:\\w$ '\n",
+                 project, task_copy);
+    } else {
+        snprintf(etc_content, sizeof(etc_content),
+                 "umask 0022\n"
+                 "export PS1='dev-%s:\\w$ '\n",
+                 project);
+    }
     snprintf(dst, sizeof(dst), "%s/etc/profile", mnt_dir);
     write_text_file(dst, etc_content, 0644);
 
     char resolv_src[PATH_MAX];
-    join_path(resolv_src, sizeof(resolv_src), host_root, "/etc/resolv.conf");
     snprintf(dst, sizeof(dst), "%s/etc/resolv.conf", mnt_dir);
-    copy_file_if_present(resolv_src, dst, 0644);
+    join_path(resolv_src, sizeof(resolv_src), host_root, "/data/dev/runtime/resolv.conf");
+    if (is_real_file(resolv_src)) {
+        copy_file_if_present(resolv_src, dst, 0644);
+    } else {
+        join_path(resolv_src, sizeof(resolv_src), host_root, "/etc/resolv.conf");
+        copy_file_if_present(resolv_src, dst, 0644);
+    }
 
     snprintf(src, sizeof(src), "%s/etc/ssl", base_root);
+    if (!is_real_dir(src)) {
+        join_path(src, sizeof(src), host_root, "/etc/ssl");
+    }
     if (is_real_dir(src)) {
         snprintf(dst, sizeof(dst), "%s/etc/ssl", mnt_dir);
         mkdir_checked(dst, 0755);
@@ -635,13 +683,17 @@ int main(int argc, char **argv) {
         die_errno("remount etc ro");
     }
 
-    // Ephemeral /run/codex-home for authorized Codex sessions (never inside /workspace).
-    // Persist only thread sessions under /home/dev/.codex-sessions so resume works across turns.
-    if (codex_auth_dir && is_real_dir(codex_auth_dir)) {
+    // Ephemeral /run/codex-home for authorized Codex sessions (never inside /workspace),
+    // and optional /run/evidence/crop.png for user-confirmed cropped selection images.
+    bool need_run_tmpfs = (codex_auth_dir && is_real_dir(codex_auth_dir)) ||
+                          (evidence_file && is_real_file(evidence_file));
+    if (need_run_tmpfs) {
         snprintf(dst, sizeof(dst), "%s/run", mnt_dir);
         if (mount("tmpfs", dst, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=32m,mode=0755") != 0) {
             die_errno("mount run tmpfs");
         }
+    }
+    if (codex_auth_dir && is_real_dir(codex_auth_dir)) {
         snprintf(dst, sizeof(dst), "%s/run/codex-home", mnt_dir);
         mkdir_checked(dst, 0700);
         if (chown(dst, (uid_t)meta.uid, (gid_t)meta.gid) != 0) die_errno("chown codex-home");
@@ -651,11 +703,26 @@ int main(int argc, char **argv) {
         snprintf(src, sizeof(src), "%s/config.toml", codex_auth_dir);
         snprintf(dst, sizeof(dst), "%s/run/codex-home/config.toml", mnt_dir);
         copy_file_if_present_sized(src, dst, 0400, 65536, (uid_t)meta.uid, (gid_t)meta.gid, true);
-        snprintf(src, sizeof(src), "%s/.codex-sessions", proj_home);
+        char sess_name[128];
+        if (task_copy) {
+            snprintf(sess_name, sizeof(sess_name), ".codex-sessions-%s", task_copy);
+        } else {
+            snprintf(sess_name, sizeof(sess_name), ".codex-sessions");
+        }
+        snprintf(src, sizeof(src), "%s/%s", proj_home, sess_name);
         mkdir_checked(src, 0700);
         if (chown(src, (uid_t)meta.uid, (gid_t)meta.gid) != 0) die_errno("chown codex-sessions");
         snprintf(dst, sizeof(dst), "%s/run/codex-home/sessions", mnt_dir);
-        if (symlink("/home/dev/.codex-sessions", dst) != 0) die_errno("symlink codex sessions");
+        char sess_target[160];
+        snprintf(sess_target, sizeof(sess_target), "/home/dev/%s", sess_name);
+        if (symlink(sess_target, dst) != 0) die_errno("symlink codex sessions");
+    }
+    if (evidence_file && is_real_file(evidence_file)) {
+        snprintf(dst, sizeof(dst), "%s/run/evidence", mnt_dir);
+        mkdir_checked(dst, 0700);
+        if (chown(dst, (uid_t)meta.uid, (gid_t)meta.gid) != 0) die_errno("chown evidence dir");
+        snprintf(dst, sizeof(dst), "%s/run/evidence/crop.png", mnt_dir);
+        copy_file_if_present_sized(evidence_file, dst, 0400, 8 * 1024 * 1024, (uid_t)meta.uid, (gid_t)meta.gid, true);
     }
 
     // Private /dev with allowlisted safe devices only (no hvc*, uinput, ohvz*, block/*).
@@ -710,6 +777,11 @@ int main(int argc, char **argv) {
     // Project's own persistent writable directories only.
     snprintf(dst, sizeof(dst), "%s/workspace", mnt_dir);
     bind_mount(proj_ws, dst, false);
+    if (mount_primary_ro) {
+        snprintf(dst, sizeof(dst), "%s/primary", mnt_dir);
+        mkdir_checked(dst, 0755);
+        bind_mount(proj_primary_ws, dst, true);
+    }
     snprintf(dst, sizeof(dst), "%s/home/dev", mnt_dir);
     bind_mount(proj_home, dst, false);
     if (has_proj_app) {

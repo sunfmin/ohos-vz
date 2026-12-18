@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Build, install, or uninstall the non-privileged OpenHarmony dev workspace."""
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import io
@@ -19,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 MAC_DIR = HERE.parents[1]
 REPO_ROOT = MAC_DIR.parent
 GHOSTTY_SRC = HERE.parent / "ghostty"
+BOOT_SRC = HERE.parent / "boot"
 SAMPLE_REPO_SRC = HERE / "sample-repo"
 FOCUS_TIMER_SRC = HERE / "focus-timer"
 
@@ -261,7 +264,9 @@ cp "$SRC_DIR/runtime/bin/ohdev" "$RUNTIME/bin/ohdev"
 cp "$SRC_DIR/runtime/bin/ohapp-ctl" "$RUNTIME/bin/ohapp-ctl"
 cp "$SRC_DIR/runtime/bin/ohpreview-relay" "$RUNTIME/bin/ohpreview-relay"
 cp "$SRC_DIR/runtime/bin/ohapp" "$RUNTIME/bin/ohapp"
-chmod 0755 "$RUNTIME/bin/ohdev-enter" "$RUNTIME/bin/ohdev" "$RUNTIME/bin/ohapp-ctl" "$RUNTIME/bin/ohpreview-relay" "$RUNTIME/bin/ohapp"
+cp "$SRC_DIR/runtime/bin/ohdev-bootd" "$RUNTIME/bin/ohdev-bootd"
+cp "$SRC_DIR/runtime/bin/ohdev-doctor" "$RUNTIME/bin/ohdev-doctor"
+chmod 0755 "$RUNTIME/bin/ohdev-enter" "$RUNTIME/bin/ohdev" "$RUNTIME/bin/ohapp-ctl" "$RUNTIME/bin/ohpreview-relay" "$RUNTIME/bin/ohapp" "$RUNTIME/bin/ohdev-bootd" "$RUNTIME/bin/ohdev-doctor"
 chmod 0700 "$RUNTIME/.mnt"
 
 cp -RP "$SRC_DIR/runtime/tools" "$RUNTIME/tools"
@@ -293,6 +298,8 @@ done
 
 ln -sf "$RUNTIME/bin/ohdev" /data/tools/ohdev
 ln -sf "$RUNTIME/bin/ohapp" /data/tools/ohapp
+ln -sf "$RUNTIME/bin/ohdev-bootd" /data/tools/ohdev-bootd
+ln -sf "$RUNTIME/bin/ohdev-doctor" /data/tools/ohdev-doctor
 
 # Hook Ghostty's session wrapper while leaving /root/talk untouched.
 if [ -d "$GHOSTTY_DIR/root" ]; then
@@ -369,10 +376,13 @@ def cmd_build(args: argparse.Namespace) -> Path:
         build_ohdev_enter(rt / "bin/ohdev-enter")
         build_static_c(HERE / "ohapp-ctl.c", rt / "bin/ohapp-ctl")
         build_static_c(HERE / "ohpreview-relay.c", rt / "bin/ohpreview-relay")
+        build_static_c(BOOT_SRC / "ohdev-doctor.c", rt / "bin/ohdev-doctor")
         shutil.copy2(HERE / "ohdev", rt / "bin/ohdev")
         (rt / "bin/ohdev").chmod(0o755)
         shutil.copy2(HERE / "ohapp", rt / "bin/ohapp")
         (rt / "bin/ohapp").chmod(0o755)
+        shutil.copy2(BOOT_SRC / "ohdev-bootd", rt / "bin/ohdev-bootd")
+        (rt / "bin/ohdev-bootd").chmod(0o755)
 
         tools_dir = rt / "tools"
         for apk_name, digest in GIT_APKS.items():

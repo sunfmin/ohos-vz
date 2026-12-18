@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Users need to circle a region and speak or type Chinese from any OpenHarmony app, confirm cropped evidence and recipient project before sending, and return to their original position without leaking full-screen pixels, out-of-region private text, terminal history, or always-on audio.",
+  "source": "docs/adr/0010-system-capture-voice-handoff.md:3",
+  "why": "Guest-side system capture / voice behavior tested in Mac/Tests/Guest/system_capture_test.cpp and scripts/verify-system-capture-voice.py"
+}

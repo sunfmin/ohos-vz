@@ -50,7 +50,11 @@ final class TouchSurface: NSView {
             }
             return
         }
-        if let command = Desktop.key(code: event.keyCode, text: event.characters ?? "") { send(command) }
+        let flags = event.modifierFlags
+        let control = flags.contains(.control)
+        let option = flags.contains(.option)
+        let text = (control || option ? event.charactersIgnoringModifiers : event.characters) ?? ""
+        if let command = Desktop.key(code: event.keyCode, text: text, control: control, option: option) { send(command) }
     }
     private var drag = TouchDrag()
     private var pressed: Bool { drag.active || scrollPoint != nil }
@@ -349,4 +353,5 @@ final class DesktopController: NSViewController {
     @objc func systemHome() { machine?.send(Desktop.systemHome) }
     @objc func home() { machine?.send(Desktop.home) }
     @objc func terminal() { machine?.send(Desktop.terminal) }
+    @objc func capture() { machine?.send(Desktop.capture) }
 }

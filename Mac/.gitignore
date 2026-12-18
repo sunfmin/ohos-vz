@@ -29,3 +29,17 @@
 /Guest/AgentChat/local.properties
 /Guest/AgentChat/**/.cxx/
 /Guest/AgentChat/**/.preview/
+
+/Guest/Capture/**/.hvigor/
+/Guest/Capture/**/build/
+/Guest/Capture/**/oh_modules/
+/Guest/Capture/local.properties
+/Guest/Capture/**/.cxx/
+/Guest/Capture/**/.preview/
+
+/Guest/MemoBoard/**/.hvigor/
+/Guest/MemoBoard/**/build/
+/Guest/MemoBoard/**/oh_modules/
+/Guest/MemoBoard/local.properties
+/Guest/MemoBoard/**/.cxx/
+/Guest/MemoBoard/**/.preview/

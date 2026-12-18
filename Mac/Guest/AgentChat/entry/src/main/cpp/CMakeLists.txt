@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(agentclient)
 add_library(agentclient SHARED agentclient.cpp)
+target_include_directories(agentclient PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../Terminal/entry/src/main/cpp")
 target_compile_features(agentclient PRIVATE cxx_std_17)
 target_compile_options(agentclient PRIVATE -O2 -Wall -Wextra -Werror -Qunused-arguments)
-target_link_libraries(agentclient PUBLIC libace_napi.z.so libhilog_ndk.z.so)
+target_link_libraries(agentclient PUBLIC libace_napi.z.so libnative_window.so libnative_buffer.so libhilog_ndk.z.so)

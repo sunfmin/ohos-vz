@@ -15,6 +15,7 @@ public enum Desktop {
     public static let home = "echo H >&3"
     public static let systemHome = keyPress(1)
     public static let terminal = "echo G >&3"
+    public static let capture = "echo C >&3"
     // This is the host's private command console. Leave the user's PTY alone.
     // Without line editing, the console can also work on images without stty.
     public static let quietConsole = "PS1= PS2=; set +o emacs; set +o vi; "
@@ -53,6 +54,7 @@ public enum Desktop {
         let keys = [
             "while read -r kind data; do case \"$kind\" in",
             #"K) uinput -K -d "$data" -u "$data" </dev/null ;;"#,
+            #"C) set -- $data; uinput -K -d "$1" -d "$2" -u "$2" -u "$1" </dev/null ;;"#,
             #"T) uinput -K -t "$(echo "$data" | base64 -d)" </dev/null ;;"#,
             "esac; done"
         ].joined(separator: " ")
@@ -79,9 +81,21 @@ public enum Desktop {
     }
 
     // The emulator kernel has no USB keyboard. Use the guest's input tool.
-    public static func key(code: UInt16, text: String) -> String? {
+    public static func key(code: UInt16, text: String, control: Bool = false, option: Bool = false) -> String? {
         let special: [UInt16: Int] = [36: 2054, 76: 2054, 51: 2055, 53: 2070,
                                       48: 2049, 123: 2014, 124: 2015, 125: 2013, 126: 2012]
+        if control || option {
+            let mod = control ? 2072 : 2045
+            if let id = special[code] { return "echo C \(mod) \(id) >&4" }
+            guard text.utf8.count == 1, let ch = text.lowercased().utf8.first else { return nil }
+            let id: Int? = switch ch {
+            case 97...122: 2017 + Int(ch - 97)
+            case 48...57: 2000 + Int(ch - 48)
+            case 47: 2064
+            default: nil
+            }
+            return id.map { "echo C \(mod) \($0) >&4" }
+        }
         if let id = special[code] { return keyPress(id) }
         guard !text.isEmpty, text.utf8.count <= 64 else { return nil }
         let data = Data(text.utf8).base64EncodedString()

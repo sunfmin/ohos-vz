@@ -94,6 +94,138 @@
       ]
     },
     {
+      "name": "Coordinate parallel Agent tasks and hand off evidence on OpenHarmony",
+      "description": "A developer dispatches same-repo and cross-repo parallel Agent tasks from the Coordinator, enters any Agent with its own isolated copy and terminal, resolves same-file conflicts and validated cross-project evidence handoffs, and recovers cleanly after forced interruption",
+      "steps": [
+        {
+          "name": "Dispatch and monitor parallel tasks from the Coordinator",
+          "description": "The Coordinator surfaces tasks waiting on human decisions with explicit reasons alongside real-time progress, same-repo and cross-repo badges, and per-task controls",
+          "screen": "coordinator",
+          "state": "parallel-board"
+        },
+        {
+          "name": "Resolve same-file conflicts and validated cross-project handoffs",
+          "description": "Conflicting edits display real unified diffs and explicit preservation choices without silent overwrites, while cross-project evidence handoffs validate source, scope, and permission before delivery",
+          "screen": "coordinator",
+          "state": "conflict-and-handoff"
+        },
+        {
+          "name": "Take over an individual Agent and its isolated terminal",
+          "description": "Entering any Agent shows its isolated branch, dedicated terminal, real test exit codes, git diff, recovery brief, and a one-tap return to the Coordinator",
+          "screen": "coordinator",
+          "state": "task-takeover"
+        },
+        {
+          "name": "Recover cleanly after forced interrupt or Coordinator disable",
+          "description": "After forced interruption or Undo disabling Coordinator dispatch, tasks reconnect to their original isolated workspaces with zero replayed commands and preserved authorization state",
+          "screen": "coordinator",
+          "state": "failure-recovered"
+        }
+      ]
+    },
+    {
+      "name": "Use AI conversation as the OpenHarmony Dev Desktop and tile task tools on demand",
+      "description": "A developer cold-boots into Coordinator conversation with touch-only AI chat, attaches a keyboard without auto-jumping, explicitly tiles the current task's persistent terminal, real file editor, live git diff, and embedded running preview, rotates or unplugs the keyboard without losing state, and recovers cleanly from failures",
+      "steps": [
+        {
+          "name": "Cold-boot into conversation-only Dev Desktop with no tasks",
+          "description": "Cold boot enters Coordinator conversation with pure-touch AI chat, clear top-bar project and task status, touch-accessible Apps and Native Desktop entries, and graceful no-task tiling protection",
+          "screen": "dev-desktop",
+          "state": "first-open-empty"
+        },
+        {
+          "name": "Stay in AI conversation on touch and after attaching a keyboard",
+          "description": "A selected task shows only AI conversation with preserved draft and cursor offset while pure touch discovers shortcuts, apps, and tiling without auto-jumping on keyboard attach",
+          "screen": "dev-desktop",
+          "state": "conversation-only"
+        },
+        {
+          "name": "Explicitly tile persistent terminal, real file editor, live diff, and preview",
+          "description": "User-triggered keyboard shortcuts or touch controls tile the task's persistent shell, real workspace file editor, unified git diff, and preview with unified focus rings and shortcut hints",
+          "screen": "dev-desktop",
+          "state": "tiled-workspace"
+        },
+        {
+          "name": "Run live embedded app preview alongside isolated task terminal",
+          "description": "A previewable task embeds its live running RFB app inside the tiled preview pane alongside its own persistent terminal and isolated draft without cross-workspace input bleed",
+          "screen": "dev-desktop",
+          "state": "tiled-live-preview"
+        },
+        {
+          "name": "Handle pending confirmation and offline mode without blocking local tools",
+          "description": "Pending confirmation cards and offline indicators surface clearly while local file editing, persistent terminal, git diff, and preview keep working offline",
+          "screen": "dev-desktop",
+          "state": "pending-and-offline"
+        },
+        {
+          "name": "Surface daemon failure clearly and recover after restart or rotation",
+          "description": "When ohagentd stops, the desktop displays an actionable recovery banner while preserving the draft and cursor",
+          "screen": "dev-desktop",
+          "state": "failure-daemon-down"
+        },
+        {
+          "name": "Resume conversation-only home cleanly after recovery and keyboard detach",
+          "description": "After daemon recovery, rotation to portrait, and keyboard detach, the desktop returns to conversation-only mode with draft, cursor, selected task, and live processes intact",
+          "screen": "dev-desktop",
+          "state": "failure-recovered"
+        }
+      ]
+    },
+    {
+      "name": "Capture a region and speak Chinese from any OpenHarmony app",
+      "description": "A developer triggers the system capture entry via touch, pen, or shortcut from any app, crops only the selected region, speaks or types Chinese instructions, confirms recipient project or ask-only routing, and returns to the original app",
+      "steps": [
+        {
+          "name": "Select a sub-region on the frozen foreground app",
+          "description": "The full-bleed system overlay freezes the foreground app for touch or pen region selection without defaulting to full-screen upload",
+          "screen": "system-capture",
+          "state": "selecting"
+        },
+        {
+          "name": "Confirm cropped evidence, Chinese voice transcript, and recipient project",
+          "description": "The pre-send sheet shows only the cropped thumbnail, app version, optional confirmed recent actions, editable Chinese speech transcript, and matched project or ask-only routing",
+          "screen": "system-capture",
+          "state": "confirm-handoff"
+        },
+        {
+          "name": "Confirm cropped evidence on a second independent app",
+          "description": "The system entry crops only the selected card on MemoBoard while excluding out-of-region private text and routes to the matching project across orientations and themes",
+          "screen": "system-capture",
+          "state": "confirm-second-app"
+        },
+        {
+          "name": "Review handoff result and return to the original app",
+          "description": "After confirmation the cropped evidence is handed off to the bound project and the user returns directly to the original app with live state intact",
+          "screen": "system-capture",
+          "state": "submitted"
+        }
+      ]
+    },
+    {
+      "name": "Schedule OpenHarmony tasks across screen lock, power, and suspend",
+      "description": "A developer monitors real vs VM simulated power telemetry, runs tasks continuously on AC, drains current compile and test while pausing next rounds on battery lock with lock-screen content hidden, enables single-task run-to-completion without unlocking siblings, and recovers cleanly from low battery, thermal limits, forced suspend, and Undo",
+      "steps": [
+        {
+          "name": "Inspect power-aware scheduling board and separated telemetry",
+          "description": "The Coordinator displays real hardware vs VM simulated power telemetry separately, honest background execution guarantees, per-task run-to-completion controls, and explicit pause reasons with resume actions",
+          "screen": "lockscreen-power",
+          "state": "power-board"
+        },
+        {
+          "name": "Hide project content on lock screen while showing pause reason and recovery",
+          "description": "When locked, the app hides project names, diffs, and prompts by default while showing anonymous task slots, draining or paused status, pause reason, and resume instructions",
+          "screen": "lockscreen-power",
+          "state": "lock-privacy"
+        },
+        {
+          "name": "Enforce low-battery, thermal, forced suspend, and Undo limits",
+          "description": "Hard hardware limits and Undo background-continue disable pause all tasks including single-task run-to-completion, clearly displaying limit reasons and checkpoint-preserving manual recovery",
+          "screen": "lockscreen-power",
+          "state": "limit-paused"
+        }
+      ]
+    },
+    {
       "name": "Build, test, install, try, and roll back a native ArkUI app on OpenHarmony",
       "description": "A developer builds, unit-tests, signs, verifies, installs, trials, keeps, and rolls back a standalone ArkUI Stage-model HAP entirely inside the ARM64 OpenHarmony device while preserving user data and a single desktop tile",
       "steps": [

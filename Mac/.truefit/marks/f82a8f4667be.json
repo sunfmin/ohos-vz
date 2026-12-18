@@ -1,0 +1,5 @@
+{
+  "mark": "not",
+  "sentence": "Detect QWERTY keyboards via `/proc/bus/input/devices` bitmask plus `ohagent-ctl keyboard attach|detach`: attaching leaves the active conversation untouched; detaching collapses tiling to conversation-only while keeping drafts, cursors, terminal PIDs, and live preview alive.",
+  "source": "docs/adr/0013-on-device-dev-desktop-and-tiling.md:10"
+}
