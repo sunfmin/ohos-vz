@@ -445,6 +445,20 @@ usage() {
 sub="${1:-}"
 [ -n "$sub" ] || usage
 shift
+# Dispatch native OpenHarmony ArkUI HAP projects (app/kind == hap) to ohhap so
+# ohagentd selection-handoff, try, keep, rollback, and recover reuse one path.
+ohapp_proj="${1:-}"
+ohapp_kind=""
+if [ -n "$ohapp_proj" ] && [ -f "$PROJECTS/$ohapp_proj/app/kind" ]; then
+  read -r ohapp_kind < "$PROJECTS/$ohapp_proj/app/kind" || true
+fi
+if [ "$ohapp_kind" = "hap" ] && [ -x "$RUNTIME/bin/ohhap" ]; then
+  case "$sub" in
+    build|try|keep|rollback|recover|status|scene)
+      exec "$RUNTIME/bin/ohhap" "$sub" "$@"
+      ;;
+  esac
+fi
 case "$sub" in
   init) cmd_init "$@" ;;
   build) cmd_build "$@" ;;

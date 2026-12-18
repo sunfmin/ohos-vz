@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""Build the optional ARM64 OpenHarmony ArkUI SDK runtime bundle for on-device HAP builds.
+
+Stages:
+- Static aarch64-linux-musl OpenHarmony 7.0 native compilers (restool, es2abc, syscap_tool)
+  built from pinned Apache-2.0 OpenHarmony-v7.0-Release sources.
+- Pinned Alpine edge aarch64 runtime packages (nodejs, openjdk17-jre-headless, zip, unzip, musl libs).
+- Architecture-independent OpenHarmony API 26 SDK assets (ets/api, ets/kits, ets/component,
+  ets-loader JS, toolchains/lib JARs & debug keystore) and Hvigor 6.26.8 (with linux-arm64-musl oxc-resolver).
+- Static ARM64 ohdev-enter, ohhap-ctl, ohhap CLI, and read-only bare git repo native-arkui.git.
+"""
+
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+
+HERE = Path(__file__).resolve().parent
+MAC_DIR = HERE.parents[1]
+REPO_ROOT = MAC_DIR.parent
+NATIVE_ARKUI_SRC = HERE / "native-arkui"
+
+OPENHARMONY_TAG = "OpenHarmony-v7.0-Release"
+ALPINE_ROOTS = ("nodejs", "openjdk17-jre-headless", "zip", "unzip")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def should_ignore_sdk_entry(name: str) -> bool:
+    if name in ("build-mac", "build-win", "fsevents", "test", "__pycache__", ".DS_Store"):
+        return True
+    if name.endswith((".dylib", ".exe", ".dll")):
+        return True
+    return False
+
+
+def should_ignore_hvigor_entry(name: str) -> bool:
+    if name in (".DS_Store", "__pycache__"):
+        return True
+    if name.endswith((".dylib", ".exe", ".dll")):
+        return True
+    if name.endswith(".node") and "linux-arm64-musl" not in name:
+        return True
+    return False
+
+
+def locate_deveco_contents(explicit: Path | None) -> Path:
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(explicit)
+    if os.environ.get("OHSDK_DEVECO_CONTENTS"):
+        candidates.append(Path(os.environ["OHSDK_DEVECO_CONTENTS"]))
+    candidates.append(Path.home() / "Applications/DevEco-Studio.app/Contents")
+    candidates.append(Path("/Applications/DevEco-Studio.app/Contents"))
+    for p in candidates:
+        if (p / "sdk/default/openharmony/toolchains/lib/app_packing_tool.jar").is_file() and (
+            p / "tools/hvigor/hvigor/bin/hvigor.js"
+        ).is_file():
+            return p
+    raise SystemExit(
+        "DevEco Studio OpenHarmony SDK/Hvigor not found; pass --deveco-contents or set OHSDK_DEVECO_CONTENTS"
+    )
+
+
+def build_static_c(src_file: Path, out_bin: Path) -> None:
+    out_bin.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "zig",
+            "cc",
+            "-target",
+            "aarch64-linux-musl",
+            "-static",
+            "-O2",
+            "-s",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            str(src_file),
+            "-o",
+            str(out_bin),
+        ],
+        check=True,
+    )
+
+
+def build_native_arkui_bare_repo(dest_bare: Path) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp) / "native-arkui"
+        shutil.copytree(
+            NATIVE_ARKUI_SRC,
+            work,
+            ignore=shutil.ignore_patterns(".hvigor", "build", "oh_modules", ".DS_Store"),
+        )
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "OpenHarmony Dev",
+            "GIT_AUTHOR_EMAIL": "dev@openharmony.local",
+            "GIT_COMMITTER_NAME": "OpenHarmony Dev",
+            "GIT_COMMITTER_EMAIL": "dev@openharmony.local",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+        subprocess.run(["git", "-C", str(work), "init", "-b", "main"], check=True, env=env, stdout=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", str(work), "add", "."], check=True, env=env)
+        subprocess.run(
+            ["git", "-C", str(work), "commit", "-m", "Initial native-arkui OpenHarmony application"],
+            check=True,
+            env=env,
+            stdout=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["git", "clone", "--bare", str(work), str(dest_bare)],
+            check=True,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def fetch_or_load_alpine_apks(cache_dir: Path, allow_fetch: bool) -> list[Path]:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    manifest = cache_dir / "manifest.json"
+    if manifest.is_file():
+        items = json.loads(manifest.read_text(encoding="utf-8"))
+        paths: list[Path] = []
+        valid = True
+        for item in items:
+            p = cache_dir / item["file"]
+            if not p.is_file() or sha256_file(p) != item["sha256"]:
+                valid = False
+                break
+            paths.append(p)
+        if valid and paths:
+            return paths
+    if not allow_fetch:
+        raise SystemExit(
+            f"Pinned Alpine aarch64 APKs missing from {cache_dir}; pass --fetch to download"
+        )
+
+    def load_index(repo: str) -> tuple[dict[str, dict], dict[str, str]]:
+        url = f"https://dl-cdn.alpinelinux.org/alpine/edge/{repo}/aarch64/APKINDEX.tar.gz"
+        data = urllib.request.urlopen(url, timeout=30).read()
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+            txt = tf.extractfile("APKINDEX").read().decode("utf-8")
+        pkgs, prov = {}, {}
+        for block in txt.strip().split("\n\n"):
+            d: dict[str, str] = {}
+            for line in block.splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    d[k] = v
+            if "P" not in d:
+                continue
+            p = d["P"]
+            d["_repo"] = repo
+            pkgs[p] = d
+            prov[p] = p
+            for item in d.get("p", "").split():
+                prov.setdefault(item.split("=")[0], p)
+        return pkgs, prov
+
+    mp, mpr = load_index("main")
+    cp, cpr = load_index("community")
+    pkgs = {**cp, **mp}
+    prov = {**cpr, **mpr}
+
+    seen: set[str] = set()
+    queue = list(ALPINE_ROOTS)
+    while queue:
+        name = queue.pop(0)
+        if name in seen or name not in pkgs:
+            continue
+        seen.add(name)
+        for dep in pkgs[name].get("D", "").split():
+            if dep.startswith("!"):
+                continue
+            key = dep.split("=")[0].split(">")[0].split("<")[0].split("~")[0]
+            target = prov.get(key)
+            if target and target not in seen:
+                queue.append(target)
+
+    records = []
+    paths = []
+    for name in sorted(seen):
+        d = pkgs[name]
+        fn = f"{name}-{d['V']}.apk"
+        dest = cache_dir / fn
+        if not dest.is_file():
+            url = f"https://dl-cdn.alpinelinux.org/alpine/edge/{d['_repo']}/aarch64/{fn}"
+            tmp = cache_dir / f"{fn}.tmp"
+            subprocess.run(["curl", "-fsSL", "--retry", "4", "--retry-delay", "1", "-o", str(tmp), url], check=True)
+            tmp.replace(dest)
+        records.append({
+            "repo": d["_repo"],
+            "pkg": name,
+            "version": d["V"],
+            "file": fn,
+            "sha256": sha256_file(dest),
+        })
+        paths.append(dest)
+    manifest.write_text(json.dumps(records, indent=2), encoding="utf-8")
+    return paths
+
+
+def extract_apk(apk_path: Path, dest_dir: Path) -> None:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["bsdtar", "-xkf", str(apk_path), "-C", str(dest_dir), "--exclude=.*", "--no-same-owner"],
+        check=True,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def locate_native_arm64_bins(native_cache: Path) -> tuple[Path, Path, Path]:
+    restool = native_cache / "restool"
+    es2abc = native_cache / "es2abc"
+    syscap = native_cache / "syscap_tool"
+    missing = [str(p) for p in (restool, es2abc, syscap) if not p.is_file()]
+    if missing:
+        raise SystemExit(
+            f"Static ARM64 OpenHarmony 7.0 native compiler binaries missing: {', '.join(missing)}; "
+            f"pass --native-bin-dir with compiled aarch64-linux-musl restool, es2abc, syscap_tool"
+        )
+    return restool, es2abc, syscap
+
+
+def write_install_script(dest: Path) -> None:
+    script = """#!/bin/sh
+# On-device installer for the optional ARM64 OpenHarmony ArkUI SDK runtime.
+# Preserves /data/dev/projects and all protected system/desktop/terminal apps.
+set -eu
+
+SRC_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+DEV_ROOT="${OHDEV_ROOT:-/data/dev}"
+RUNTIME="$DEV_ROOT/runtime"
+OHSDK="$RUNTIME/ohsdk"
+SOURCES="$DEV_ROOT/sources"
+
+mkdir -p "$DEV_ROOT" "$RUNTIME/bin" "$RUNTIME/.mnt" "$SOURCES" /data/tools
+chmod 0755 "$DEV_ROOT" "$RUNTIME" "$RUNTIME/bin" "$SOURCES"
+chmod 0700 "$RUNTIME/.mnt"
+
+if [ -x "$SRC_DIR/runtime/bin/ohdev-enter" ]; then
+  cp "$SRC_DIR/runtime/bin/ohdev-enter" "$RUNTIME/bin/ohdev-enter"
+  chmod 0755 "$RUNTIME/bin/ohdev-enter"
+fi
+if [ -x "$SRC_DIR/runtime/bin/ohapp" ]; then
+  cp "$SRC_DIR/runtime/bin/ohapp" "$RUNTIME/bin/ohapp"
+  chmod 0755 "$RUNTIME/bin/ohapp"
+fi
+cp "$SRC_DIR/runtime/bin/ohhap-ctl" "$RUNTIME/bin/ohhap-ctl"
+cp "$SRC_DIR/runtime/bin/ohhap" "$RUNTIME/bin/ohhap"
+chmod 0755 "$RUNTIME/bin/ohhap-ctl" "$RUNTIME/bin/ohhap"
+ln -sf "$RUNTIME/bin/ohhap" /data/tools/ohhap
+
+rm -rf "$OHSDK"
+cp -RP "$SRC_DIR/runtime/ohsdk" "$OHSDK"
+chown -R 0:0 "$OHSDK" "$RUNTIME/bin/ohhap" "$RUNTIME/bin/ohhap-ctl"
+chmod -R a+rX,go-w "$OHSDK"
+
+if [ -d "$RUNTIME/base/usr/share" ] && [ -d "$OHSDK/usr/share/icu" ]; then
+  rm -rf "$RUNTIME/base/usr/share/icu"
+  ln -s /opt/ohsdk/usr/share/icu "$RUNTIME/base/usr/share/icu"
+fi
+
+if [ -d "$SRC_DIR/sources/native-arkui.git" ]; then
+  rm -rf "$SOURCES/native-arkui.git"
+  cp -RP "$SRC_DIR/sources/native-arkui.git" "$SOURCES/native-arkui.git"
+  chown -R 0:0 "$SOURCES/native-arkui.git"
+  chmod -R a+rX,go-w "$SOURCES/native-arkui.git"
+fi
+
+printf 'installed ARM64 OpenHarmony ArkUI SDK runtime at %s\\n' "$OHSDK"
+"""
+    dest.write_text(script, encoding="utf-8")
+    dest.chmod(0o755)
+
+
+def normalize_tarinfo(ti: tarfile.TarInfo) -> tarfile.TarInfo:
+    ti.uid = 0
+    ti.gid = 0
+    ti.uname = "root"
+    ti.gname = "root"
+    if ti.isdir():
+        ti.mode = ((ti.mode & 0o777) | 0o755) & ~0o022
+    elif ti.isreg():
+        ti.mode = 0o755 if (ti.mode & 0o111) else 0o644
+    return ti
+
+
+def pack_padded_tar(stage_dir: Path, output_tar: Path) -> None:
+    output_tar.parent.mkdir(parents=True, exist_ok=True)
+    tmp_tar = output_tar.with_suffix(output_tar.suffix + ".tmp")
+    with tarfile.open(tmp_tar, "w", format=tarfile.PAX_FORMAT) as tf:
+        for entry in sorted(stage_dir.iterdir()):
+            tf.add(entry, arcname=entry.name, filter=normalize_tarinfo)
+    size = tmp_tar.stat().st_size
+    padded = ((size + 511) // 512) * 512
+    if padded != size:
+        with tmp_tar.open("ab") as f:
+            f.write(b"\0" * (padded - size))
+    tmp_tar.replace(output_tar)
+
+
+def cmd_build(args: argparse.Namespace) -> Path:
+    output_tar = Path(args.output).resolve()
+    deveco = locate_deveco_contents(Path(args.deveco_contents) if args.deveco_contents else None)
+    apk_cache = Path(args.apk_cache).expanduser()
+    native_cache = Path(args.native_bin_dir).expanduser()
+
+    restool_bin, es2abc_bin, syscap_bin = locate_native_arm64_bins(native_cache)
+    apks = fetch_or_load_alpine_apks(apk_cache, allow_fetch=args.fetch)
+
+    with tempfile.TemporaryDirectory(prefix="ohsdk-stage-") as tmp:
+        stage = Path(tmp)
+        rt_bin = stage / "runtime/bin"
+        ohsdk = stage / "runtime/ohsdk"
+        rt_bin.mkdir(parents=True)
+        ohsdk.mkdir(parents=True)
+
+        # Build static ARM64 helpers
+        build_static_c(HERE / "ohdev-enter.c", rt_bin / "ohdev-enter")
+        build_static_c(HERE / "ohhap-ctl.c", rt_bin / "ohhap-ctl")
+        shutil.copy2(HERE / "ohhap", rt_bin / "ohhap")
+        (rt_bin / "ohhap").chmod(0o755)
+        shutil.copy2(HERE / "ohapp", rt_bin / "ohapp")
+        (rt_bin / "ohapp").chmod(0o755)
+
+        # Extract pinned Alpine aarch64 Node.js + OpenJDK 17 JRE + zip/unzip
+        for apk in apks:
+            extract_apk(apk, ohsdk)
+
+        bin_dir = ohsdk / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        for src_bin, name in ((restool_bin, "restool"), (es2abc_bin, "es2abc"), (syscap_bin, "syscap_tool")):
+            shutil.copy2(src_bin, bin_dir / name)
+            (bin_dir / name).chmod(0o755)
+
+        # Stage OpenHarmony API 26 SDK (architecture-independent + ARM64 native compilers)
+        src_sdk = deveco / "sdk/default/openharmony"
+        sdk_default = ohsdk / "sdk/default"
+        sdk_oh = sdk_default / "openharmony"
+        sdk_oh.mkdir(parents=True)
+        shutil.copy2(deveco / "sdk/default/sdk-pkg.json", sdk_default / "sdk-pkg.json")
+
+        # Symlink API 26 paths required by runtimeOS: "OpenHarmony"
+        os.symlink("default/openharmony", ohsdk / "sdk/26.0.0")
+        os.symlink("default/openharmony", ohsdk / "sdk/26")
+
+        tc_dst = sdk_oh / "toolchains"
+        tc_dst.mkdir()
+        shutil.copy2(restool_bin, tc_dst / "restool")
+        (tc_dst / "restool").chmod(0o755)
+        shutil.copy2(syscap_bin, tc_dst / "syscap_tool")
+        (tc_dst / "syscap_tool").chmod(0o755)
+        for fn in ("id_defined.json", "oh-uni-package.json", "restool_faq.json"):
+            shutil.copy2(src_sdk / "toolchains" / fn, tc_dst / fn)
+        shutil.copytree(src_sdk / "toolchains/lib", tc_dst / "lib")
+        for sub in ("configcheck", "modulecheck", "rescheck", "syscapcheck"):
+            src_sub = src_sdk / "toolchains" / sub
+            if src_sub.is_dir():
+                shutil.copytree(src_sub, tc_dst / sub)
+
+        ets_dst = sdk_oh / "ets"
+        ets_dst.mkdir()
+        shutil.copy2(src_sdk / "ets/oh-uni-package.json", ets_dst / "oh-uni-package.json")
+        for sub in ("api", "arkts", "component", "kits"):
+            shutil.copytree(src_sdk / "ets" / sub, ets_dst / sub)
+
+        shutil.copytree(
+            src_sdk / "ets/build-tools/ets-loader",
+            ets_dst / "build-tools/ets-loader",
+            ignore=lambda _d, names: [n for n in names if should_ignore_sdk_entry(n)],
+        )
+        ark_bin = ets_dst / "build-tools/ets-loader/bin/ark/build/bin"
+        ark_bin.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(es2abc_bin, ark_bin / "es2abc")
+        (ark_bin / "es2abc").chmod(0o755)
+
+        # Component metadata stubs for unused optional components (js, native, previewer)
+        for comp_path, disp in (("js", "Js"), ("native", "Native"), ("previewer", "Previewer")):
+            comp_dir = sdk_oh / comp_path
+            comp_dir.mkdir(exist_ok=True)
+            (comp_dir / "oh-uni-package.json").write_text(
+                json.dumps({
+                    "apiVersion": "26",
+                    "displayName": disp,
+                    "meta": {"metaVersion": "3.0.2"},
+                    "path": comp_path,
+                    "platformVersion": "26.0.0",
+                    "releaseType": "Release",
+                    "version": "26.0.0.105",
+                }, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+        # Stage Hvigor 6.26.8 (keeping linux-arm64-musl oxc-resolver) + offline NODE_PATH symlinks
+        shutil.copytree(
+            deveco / "tools/hvigor",
+            ohsdk / "hvigor",
+            ignore=lambda _d, names: [n for n in names if should_ignore_hvigor_entry(n)],
+        )
+        nm_ohos = ohsdk / "node_modules/@ohos"
+        nm_ohos.mkdir(parents=True)
+        os.symlink("../../hvigor/hvigor", nm_ohos / "hvigor")
+        os.symlink("../../hvigor/hvigor-ohos-plugin", nm_ohos / "hvigor-ohos-plugin")
+
+        # Build read-only bare git repo for native-arkui sample app
+        build_native_arkui_bare_repo(stage / "sources/native-arkui.git")
+
+        write_install_script(stage / "install.sh")
+        pack_padded_tar(stage, output_tar)
+
+    print(f"built {output_tar} ({output_tar.stat().st_size // (1024 * 1024)} MiB)")
+    return output_tar
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_build = sub.add_parser("build", help="build the ARM64 OpenHarmony ArkUI SDK runtime bundle tar")
+    p_build.add_argument(
+        "--output",
+        default=str(MAC_DIR / ".build/ohsdk/ohsdk-bundle.tar"),
+        help="output padded tar path",
+    )
+    p_build.add_argument("--deveco-contents", help="path to DevEco-Studio.app/Contents")
+    p_build.add_argument(
+        "--apk-cache",
+        default="~/.cache/ohos-vz/ohsdk-apks",
+        help="cache directory for pinned Alpine edge aarch64 APKs",
+    )
+    p_build.add_argument(
+        "--native-bin-dir",
+        default="~/.cache/ohos-vz/ohsdk-native/v7.0",
+        help="directory holding static aarch64-linux-musl restool, es2abc, and syscap_tool",
+    )
+    p_build.add_argument("--fetch", action="store_true", help="allow downloading pinned APKs if missing from cache")
+    p_build.set_defaults(func=cmd_build)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

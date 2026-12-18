@@ -221,10 +221,14 @@ static void resolve_exec_path(const char *cmd, bool agent_guard, char *out, size
         return;
     }
     static const char *const agent_dirs[] = {
-        "/opt/agent/guard-bin", "/opt/codex/bin", "/opt/dev/bin", "/opt/zig", "/usr/bin", "/bin"
+        "/opt/agent/guard-bin", "/opt/codex/bin", "/opt/ohsdk/bin",
+        "/opt/ohsdk/usr/lib/jvm/java-17-openjdk/bin", "/opt/ohsdk/usr/bin",
+        "/opt/dev/bin", "/opt/zig", "/usr/bin", "/bin"
     };
     static const char *const std_dirs[] = {
-        "/opt/dev/bin", "/opt/zig", "/opt/codex/bin", "/usr/bin", "/bin"
+        "/opt/ohsdk/bin", "/opt/ohsdk/usr/lib/jvm/java-17-openjdk/bin",
+        "/opt/ohsdk/usr/bin", "/opt/dev/bin", "/opt/zig", "/opt/codex/bin",
+        "/usr/bin", "/bin"
     };
     const char *const *dirs = agent_guard ? agent_dirs : std_dirs;
     size_t count = agent_guard ? (sizeof(agent_dirs) / sizeof(agent_dirs[0]))
@@ -382,29 +386,61 @@ int main(int argc, char **argv) {
     }
 
     char tools_dir[PATH_MAX], zig_dir[PATH_MAX], sources_dir[PATH_MAX], mnt_dir[PATH_MAX];
-    char codex_dir[PATH_MAX], agent_dir[PATH_MAX];
+    char codex_dir[PATH_MAX], agent_dir[PATH_MAX], ohsdk_dir[PATH_MAX];
     join_path(tools_dir, sizeof(tools_dir), host_root, "/data/dev/runtime/tools/usr");
     join_path(zig_dir, sizeof(zig_dir), host_root, "/data/dev/runtime/zig");
     join_path(codex_dir, sizeof(codex_dir), host_root, "/data/dev/runtime/codex");
     join_path(agent_dir, sizeof(agent_dir), host_root, "/data/dev/runtime/agent");
+    join_path(ohsdk_dir, sizeof(ohsdk_dir), host_root, "/data/dev/runtime/ohsdk");
     join_path(sources_dir, sizeof(sources_dir), host_root, "/data/dev/sources");
     join_path(mnt_dir, sizeof(mnt_dir), host_root, "/data/dev/runtime/.mnt");
     if (!is_real_dir(tools_dir)) die_msg("dev tools runtime missing");
     if (!is_real_dir(zig_dir)) die_msg("zig runtime missing");
     if (!is_real_dir(mnt_dir)) die_msg("runtime mountpoint missing");
+    bool has_ohsdk = is_real_dir(ohsdk_dir);
 
     const char *caller_term = getenv("TERM");
-    char env_storage[36][256];
-    char *envp[36];
-    int env_count = ohdev_build_env(project, caller_term, env_storage, 36, envp);
+    char env_storage[48][256];
+    char *envp[48];
+    int env_count = ohdev_build_env(project, caller_term, env_storage, 48, envp);
     if (env_count < 0) {
         die_msg("failed to construct clean environment");
+    }
+    if (has_ohsdk) {
+        for (int ei = 0; ei < env_count; ++ei) {
+            if (strncmp(envp[ei], "PATH=", 5) == 0) {
+                snprintf(env_storage[ei], 256,
+                         "PATH=/opt/ohsdk/bin:/opt/ohsdk/usr/lib/jvm/java-17-openjdk/bin:/opt/ohsdk/usr/bin:/opt/dev/bin:/opt/zig:/usr/bin:/bin");
+            }
+        }
+        static const char *const kOhSdkEnv[] = {
+            "JAVA_HOME=/opt/ohsdk/usr/lib/jvm/java-17-openjdk",
+            "NODE_HOME=/opt/ohsdk/usr",
+            "DEVECO_SDK_HOME=/opt/ohsdk/sdk",
+            "OHOS_BASE_SDK_HOME=/opt/ohsdk/sdk",
+            "HVIGOR_USER_HOME=/home/dev/.hvigor",
+            "NODE_PATH=/opt/ohsdk/node_modules:/opt/ohsdk/hvigor/hvigor/node_modules:/opt/ohsdk/hvigor/hvigor-ohos-plugin/node_modules",
+            "LD_LIBRARY_PATH=/opt/ohsdk/usr/lib:/opt/ohsdk/lib:/opt/ohsdk/usr/lib/jvm/java-17-openjdk/lib:/opt/ohsdk/usr/lib/jvm/java-17-openjdk/lib/server",
+            "ICU_DATA=/opt/ohsdk/usr/share/icu/78.3",
+            "NODE_ICU_DATA=/opt/ohsdk/usr/share/icu/78.3",
+            "TZ=UTC",
+        };
+        for (size_t oi = 0; oi < sizeof(kOhSdkEnv) / sizeof(kOhSdkEnv[0]) && env_count + 1 < 48; ++oi) {
+            snprintf(env_storage[env_count], 256, "%s", kOhSdkEnv[oi]);
+            envp[env_count] = env_storage[env_count];
+            env_count++;
+        }
     }
     if (agent_guard) {
         for (int ei = 0; ei < env_count; ++ei) {
             if (strncmp(envp[ei], "PATH=", 5) == 0) {
-                snprintf(env_storage[ei], 256,
-                         "PATH=/opt/agent/guard-bin:/opt/codex/bin:/opt/dev/bin:/opt/zig:/usr/bin:/bin");
+                if (has_ohsdk) {
+                    snprintf(env_storage[ei], 256,
+                             "PATH=/opt/agent/guard-bin:/opt/codex/bin:/opt/ohsdk/bin:/opt/ohsdk/usr/lib/jvm/java-17-openjdk/bin:/opt/ohsdk/usr/bin:/opt/dev/bin:/opt/zig:/usr/bin:/bin");
+                } else {
+                    snprintf(env_storage[ei], 256,
+                             "PATH=/opt/agent/guard-bin:/opt/codex/bin:/opt/dev/bin:/opt/zig:/usr/bin:/bin");
+                }
             } else if (strncmp(envp[ei], "SHELL=", 6) == 0) {
                 snprintf(env_storage[ei], 256, "SHELL=/opt/agent/guard-bin/ohdev-sh");
             }
@@ -432,7 +468,7 @@ int main(int argc, char **argv) {
         snprintf(proxy_path, sizeof(proxy_path), "%s/proxy", codex_auth_dir);
         if (read_small_file(proxy_path, proxy_buf, sizeof(proxy_buf))) {
             trim_whitespace(proxy_buf);
-            if (valid_proxy_url(proxy_buf) && env_count + 8 < 36) {
+            if (valid_proxy_url(proxy_buf) && env_count + 8 < 48) {
                 static const char *const kProxyKeys[] = {
                     "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"
                 };
@@ -500,7 +536,7 @@ int main(int argc, char **argv) {
 
     char dst[PATH_MAX], src[PATH_MAX];
     const char *skeleton[] = {
-        "bin", "lib", "usr", "opt", "opt/dev", "opt/zig", "opt/codex", "opt/agent",
+        "bin", "lib", "usr", "opt", "opt/dev", "opt/zig", "opt/codex", "opt/agent", "opt/ohsdk",
         "etc", "dev", "proc", "run", "tmp", "home", "home/dev", "workspace"
     };
     for (size_t i = 0; i < sizeof(skeleton) / sizeof(skeleton[0]); ++i) {
@@ -526,6 +562,10 @@ int main(int argc, char **argv) {
     if (is_real_dir(agent_dir)) {
         snprintf(dst, sizeof(dst), "%s/opt/agent", mnt_dir);
         bind_mount(agent_dir, dst, true);
+    }
+    if (has_ohsdk) {
+        snprintf(dst, sizeof(dst), "%s/opt/ohsdk", mnt_dir);
+        bind_mount(ohsdk_dir, dst, true);
     }
 
     if (is_real_dir(sources_dir)) {
