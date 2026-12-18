@@ -1,6 +1,0 @@
-{
-  "mark": "not",
-  "sentence": "**Flat peer chats only**: forces manual coordination of parallel tasks, conflicts, and cross-project evidence.",
-  "source": "docs/adr/0009-coordinator-parallel-agents-and-handoff.md:18",
-  "why": "Guest-side C++ coordinator/handoff invariant verified by Mac/Tests/Guest/coordinator_test.cpp and scripts/verify-coordinator-handoff.py (not a Swift OpenHarmonyKit test)"
-}

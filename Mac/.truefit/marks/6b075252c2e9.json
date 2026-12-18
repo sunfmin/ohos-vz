@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "**Coordinator-only**: hides per-task terminals, diffs, and direct intervention.",
+  "source": "docs/adr/0009-coordinator-parallel-agents-and-handoff.md:17",
+  "why": "Considered option rejected in favor of combined Coordinator and Agent takeover UI"
+}
