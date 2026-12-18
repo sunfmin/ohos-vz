@@ -1,0 +1,779 @@
+#!/bin/sh
+# On-device OpenHarmony ArkUI HAP build, test, sign, verify, install, trial, and rollback manager.
+# All compilation, testing, packaging, and signing execute strictly inside `ohdev` (uid 50001..59999).
+# Device installation uses OpenHarmony's native `bm` and `aa` with zero Mac or HDC dependency.
+set -eu
+
+DEV_ROOT="${OHDEV_ROOT:-/data/dev}"
+RUNTIME="$DEV_ROOT/runtime"
+PROJECTS="$DEV_ROOT/projects"
+OHDEV="$RUNTIME/bin/ohdev"
+OHHAP_CTL="$RUNTIME/bin/ohhap-ctl"
+OHSDK="$RUNTIME/ohsdk"
+DESKTOP_BUNDLE="com.sunfmin.desktop"
+DESKTOP_FILES="${OHHAP_DESKTOP_FILES:-/data/app/el2/100/base/${DESKTOP_BUNDLE}/haps/entry/files}"
+
+die() {
+  printf 'ohhap: %s\n' "$*" >&2
+  exit 1
+}
+
+require_runtime() {
+  [ -x "$OHDEV" ] || die "ohdev runtime missing at $RUNTIME"
+  [ -x "$OHHAP_CTL" ] || die "ohhap-ctl missing at $RUNTIME"
+}
+
+require_sdk() {
+  require_runtime
+  [ -d "$OHSDK/sdk/default/openharmony" ] || die "ARM64 OpenHarmony SDK runtime missing at $OHSDK"
+}
+
+project_uid() {
+  meta="$PROJECTS/$1/meta"
+  [ -f "$meta" ] || die "project '$1' not initialized"
+  sed -n 's/^uid=//p' "$meta" | head -n 1
+}
+
+ensure_app_dirs() {
+  proj="$1"
+  uid=$(project_uid "$proj")
+  app_dir="$PROJECTS/$proj/app"
+  mkdir -p "$app_dir/state" "$app_dir/releases" "$app_dir/preview"
+  chown -R "$uid:$uid" "$app_dir"
+  chmod 0700 "$app_dir" "$app_dir/state" "$app_dir/releases" "$app_dir/preview"
+}
+
+parse_kv_value() {
+  # Usage: parse_kv_value <key> <kv-text>
+  printf '%s\n' "$2" | sed -n "s/^$1=//p" | head -n 1
+}
+
+recorded_signer() {
+  f="$PROJECTS/$1/app/signer.sha256"
+  if [ -f "$f" ]; then
+    val=""
+    read -r val < "$f" || true
+    printf '%s' "$val"
+  else
+    printf 'none'
+  fi
+}
+
+recorded_bundle() {
+  f="$PROJECTS/$1/app/bundle.name"
+  if [ -f "$f" ]; then
+    val=""
+    read -r val < "$f" || true
+    printf '%s' "$val"
+  else
+    printf ''
+  fi
+}
+
+publish_single_tile() {
+  bundle="$1"
+  ability="$2"
+  title="$3"
+  icon_png="$4"
+
+  [ -d "$DESKTOP_FILES" ] || return 0
+  # Never write a tile for protected or preinstalled desktop/terminal bundles.
+  case "$bundle" in
+    com.sunfmin.desktop|com.sunfmin.ghostty|com.sunfmin.preview|com.sunfmin.agent)
+      die "refusing to publish tile for protected bundle $bundle"
+      ;;
+  esac
+
+  pic=""
+  if [ -n "$icon_png" ]; then
+    # Encode PNG icon as data URI using ARM64 node inside ohdev (no host dependency).
+    b64=$(
+      "$OHDEV" exec "$proj" -- node -e '
+        const fs = require("fs");
+        if (!fs.existsSync(process.argv[1])) process.exit(0);
+        const b = fs.readFileSync(process.argv[1]);
+        if (b.length >= 8 && b[0] === 137 && b[1] === 80 && b[2] === 78 && b[3] === 71) {
+          process.stdout.write("data:image/png;base64," + b.toString("base64"));
+        }
+      ' "$icon_png" 2>/dev/null || true
+    )
+    pic="$b64"
+  fi
+
+  tile_tmp="$DESKTOP_FILES/.${bundle}.tmp.$$"
+  tile_dst="$DESKTOP_FILES/${bundle}.tile"
+  # Escape JSON strings cleanly via node (or safe printf fallback).
+  if [ -x "$OHSDK/usr/bin/node" ]; then
+    "$OHDEV" exec "$proj" -- node -e '
+      const tile = {
+        bundle: process.argv[1],
+        ability: process.argv[2],
+        title: process.argv[3],
+        picture: process.argv[4] || undefined
+      };
+      process.stdout.write(JSON.stringify(tile));
+    ' "$bundle" "$ability" "$title" "$pic" > "$tile_tmp"
+  else
+    printf '{"bundle":"%s","ability":"%s","title":"%s"}\n' "$bundle" "$ability" "$title" > "$tile_tmp"
+  fi
+
+  owner=$(stat -c '%u:%g' "$DESKTOP_FILES" 2>/dev/null || true)
+  if [ -n "$owner" ]; then
+    chown "$owner" "$tile_tmp" 2>/dev/null || true
+  fi
+  chmod 0644 "$tile_tmp" 2>/dev/null || true
+  mv -f "$tile_tmp" "$tile_dst"
+
+  # Refresh adaptive Home launcher if installed.
+  if bm dump -n "$DESKTOP_BUNDLE" >/dev/null 2>&1; then
+    aa start -b "$DESKTOP_BUNDLE" -a EntryAbility --ps refreshTiles yes >/dev/null 2>&1 || true
+  fi
+}
+
+remove_single_tile() {
+  bundle="$1"
+  [ -d "$DESKTOP_FILES" ] || return 0
+  rm -f "$DESKTOP_FILES/${bundle}.tile"
+  if bm dump -n "$DESKTOP_BUNDLE" >/dev/null 2>&1; then
+    aa start -b "$DESKTOP_BUNDLE" -a EntryAbility --ps refreshTiles yes >/dev/null 2>&1 || true
+  fi
+}
+
+verify_hap_in_sandbox() {
+  # Verifies HAP zip integrity, module.json manifest, signature, and signer policy.
+  # Prints key=value lines on stdout on success; exits non-zero with actionable error on stderr.
+  proj="$1"
+  sandbox_hap="$2"
+  expected_signer="$3"
+  out_dir_sandbox="$4"
+  out_dir_host="$5"
+
+  rm -rf "$out_dir_host"
+  uid=$(project_uid "$proj")
+  mkdir -p "$out_dir_host"
+  chown -R "$uid:$uid" "$out_dir_host"
+
+  if ! "$OHDEV" exec "$proj" -- sh -eu -c "
+    hap='$sandbox_hap'
+    od='$out_dir_sandbox'
+    mkdir -p \"\$od\"
+    unzip -p \"\$hap\" module.json > \"\$od/module.json\"
+    if java -jar /opt/ohsdk/sdk/default/openharmony/toolchains/lib/hap-sign-tool.jar verify-app \
+      -inFile \"\$hap\" \
+      -outCertChain \"\$od/cert_chain.cer\" \
+      -outProfile \"\$od/profile.p7b\" >\"\$od/verify.log\" 2>&1; then
+      printf '1\n' > \"\$od/sig_ok\"
+    else
+      printf '0\n' > \"\$od/sig_ok\"
+    fi
+  " >/dev/null 2>&1; then
+    die "无法读取 HAP 的 module.json，包可能已损坏或不是合法的 ZIP/HAP 文件。"
+  fi
+
+  manifest_kv=$("$OHHAP_CTL" validate-manifest "$out_dir_host/module.json")
+  sig_ok="0"
+  if [ -f "$out_dir_host/sig_ok" ]; then
+    read -r sig_ok < "$out_dir_host/sig_ok" || sig_ok="0"
+  fi
+  signer_sha="invalid"
+  if [ "$sig_ok" = "1" ] && [ -s "$out_dir_host/cert_chain.cer" ]; then
+    signer_sha=$("$OHHAP_CTL" sha256 "$out_dir_host/cert_chain.cer")
+  fi
+  "$OHHAP_CTL" check-signer "$expected_signer" "$signer_sha" "$sig_ok" >/dev/null
+
+  printf '%s\nsigner_sha256=%s\n' "$manifest_kv" "$signer_sha"
+}
+
+write_controls_for_project() {
+  proj="$1"
+  repo="$2"
+  rel_id="$3"
+  "$OHDEV" exec "$proj" -- node -e '
+    const fs = require("fs");
+    const repo = process.argv[1];
+    const rel = process.argv[2];
+    const indexPath = repo + "/entry/src/main/ets/pages/Index.ets";
+    const modelPath = repo + "/entry/src/main/ets/model/WorkshopModel.ets";
+    const idxLines = fs.existsSync(indexPath) ? fs.readFileSync(indexPath, "utf8").split("\n") : [];
+    const modLines = fs.existsSync(modelPath) ? fs.readFileSync(modelPath, "utf8").split("\n") : [];
+    function findLine(lines, needle, fallback) {
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].includes(needle)) return i + 1;
+      }
+      return fallback;
+    }
+    const headlineLine = findLine(modLines, "APP_HEADLINE", 19);
+    const badgeLine = findLine(modLines, "APP_BADGE", 20);
+    const incLine = findLine(idxLines, "btn_increment", 164);
+    const noteLine = findLine(idxLines, "btn_add_note", 171);
+    const themeLine = findLine(idxLines, "btn_theme", 180);
+    const doc = {
+      project: "native-arkui",
+      release_id: rel,
+      viewport: { width: 1280, height: 800, orientation: "landscape" },
+      controls: [
+        { id: "lab_title", label: "主标题", action: "edit_headline", source_file: "entry/src/main/ets/model/WorkshopModel.ets", source_line: headlineLine, rect: { x: 40, y: 24, w: 680, h: 96 } },
+        { id: "lab_badge", label: "版本徽章", action: "edit_badge", source_file: "entry/src/main/ets/model/WorkshopModel.ets", source_line: badgeLine, rect: { x: 960, y: 36, w: 260, h: 64 } },
+        { id: "btn_increment", label: "+1 计数", action: "increment", source_file: "entry/src/main/ets/pages/Index.ets", source_line: incLine, rect: { x: 48, y: 340, w: 270, h: 88 } },
+        { id: "btn_add_note", label: "记一条笔记", action: "add_note", source_file: "entry/src/main/ets/pages/Index.ets", source_line: noteLine, rect: { x: 336, y: 340, w: 270, h: 88 } },
+        { id: "btn_theme", label: "切换主题", action: "toggle_theme", source_file: "entry/src/main/ets/pages/Index.ets", source_line: themeLine, rect: { x: 48, y: 444, w: 558, h: 80 } }
+      ]
+    };
+    fs.writeFileSync("/app/preview/controls.json", JSON.stringify(doc, null, 2));
+  ' "$repo" "$rel_id" >/dev/null 2>&1 || true
+}
+
+install_verified_hap_on_device() {
+  proj="$1"
+  host_hap="$2"
+  bundle="$3"
+  service_flag="$4"
+  allow_downgrade="$5"
+  icon_sandbox="$6"
+
+  # Check if bundle is currently installed; refuse preinstalled system apps.
+  existing_dump="/data/local/tmp/ohhap-pre-${proj}-$$.dump"
+  installed=0
+  if bm dump -n "$bundle" > "$existing_dump" 2>/dev/null; then
+    if grep -q '"bundleName"' "$existing_dump" 2>/dev/null; then
+      installed=1
+      "$OHHAP_CTL" check-bm-dump "$bundle" "$existing_dump" >/dev/null
+    fi
+  fi
+  rm -f "$existing_dump"
+
+  # Stage world-readable copy in /data/local/tmp for bm (bundle_framework runs as its own UID).
+  tmp_hap="/data/local/tmp/ohhap-${proj}-$$.hap"
+  cp "$host_hap" "$tmp_hap"
+  chmod 0644 "$tmp_hap"
+
+  bm_out="/data/local/tmp/ohhap-bm-${proj}-$$.out"
+  bm_flags="-p"
+  if [ "$installed" = "1" ]; then
+    if [ "$allow_downgrade" = "1" ]; then
+      bm_flags="-r -d -p"
+    else
+      bm_flags="-r -p"
+    fi
+  fi
+  # shellcheck disable=SC2086
+  bm install $bm_flags "$tmp_hap" > "$bm_out" 2>&1 || true
+  rm -f "$tmp_hap"
+
+  if ! "$OHHAP_CTL" check-bm-install "$service_flag" "$bm_out" >/dev/null; then
+    err=$(cat "$bm_out" 2>/dev/null || true)
+    rm -f "$bm_out"
+    die "bm install rejected package: $err"
+  fi
+  rm -f "$bm_out"
+
+  post_dump="/data/local/tmp/ohhap-post-${proj}-$$.dump"
+  bm dump -n "$bundle" > "$post_dump" 2>&1 || die "bm dump failed for $bundle after install"
+  dev_kv=$("$OHHAP_CTL" check-bm-dump "$bundle" "$post_dump")
+  rm -f "$post_dump"
+
+  main_ab=$(parse_kv_value main_ability "$dev_kv")
+  visible=$(parse_kv_value visible "$dev_kv")
+  if [ "$visible" = "1" ] && [ -n "$main_ab" ]; then
+    label=""
+    str_json="$PROJECTS/$proj/workspace/native-arkui/AppScope/resources/base/element/string.json"
+    if [ -f "$str_json" ]; then
+      label=$(
+        "$OHDEV" exec "$proj" -- node -e '
+          const fs = require("fs");
+          const j = JSON.parse(fs.readFileSync("/workspace/native-arkui/AppScope/resources/base/element/string.json", "utf8"));
+          const hit = (j.string || []).find(s => s.name === "app_name");
+          if (hit && hit.value) process.stdout.write(String(hit.value));
+        ' 2>/dev/null || true
+      )
+    fi
+    if [ -z "$label" ]; then
+      label=$(bm dump -l -n "$bundle" 2>/dev/null | head -n 1 | sed 's/\r$//' || true)
+    fi
+    case "$label" in
+      ''|error:*|*:$bundle*|*$bundle:*) label="$bundle" ;;
+    esac
+    publish_single_tile "$bundle" "$main_ab" "$label" "$icon_sandbox"
+  fi
+
+  printf '%s\n' "$dev_kv"
+}
+
+cmd_doctor() {
+  require_sdk
+  proj="${1:-native-arkui}"
+  if [ ! -f "$PROJECTS/$proj/meta" ]; then
+    "$OHDEV" init "$proj" >/dev/null
+  fi
+  printf '=== Device Host ===\n'
+  uname -srm
+  printf 'bm: %s\n' "$(command -v bm || printf missing)"
+  printf 'aa: %s\n' "$(command -v aa || printf missing)"
+  printf 'uitest: %s\n' "$(command -v uitest || printf missing)"
+  printf 'snapshot_display: %s\n' "$(command -v snapshot_display || printf missing)"
+  printf '=== Non-Privileged ARM64 Sandbox (ohdev) ===\n'
+  "$OHDEV" exec "$proj" -- sh -eu -c '
+    printf "uid=%s arch=%s\n" "$(id -u)" "$(uname -m)"
+    printf "node=%s\n" "$(node -v)"
+    printf "java=%s\n" "$(java -version 2>&1 | head -n 1)"
+    printf "restool=%s\n" "$(/opt/ohsdk/sdk/default/openharmony/toolchains/restool -v 2>&1 | grep -i Restool | head -n 1)"
+    printf "syscap_tool=%s\n" "$(/opt/ohsdk/sdk/default/openharmony/toolchains/syscap_tool -h 2>&1 | head -n 1)"
+    printf "export const ok = 1;\n" > /tmp/ohhap_doctor.ts
+    /opt/ohsdk/sdk/default/openharmony/ets/build-tools/ets-loader/bin/ark/build/bin/es2abc --module /tmp/ohhap_doctor.ts --output /tmp/ohhap_doctor.abc
+    printf "es2abc=ok (%s bytes)\n" "$(wc -c < /tmp/ohhap_doctor.abc)"
+    rm -f /tmp/ohhap_doctor.ts /tmp/ohhap_doctor.abc
+    test -f /opt/ohsdk/sdk/default/openharmony/toolchains/lib/app_packing_tool.jar && printf "app_packing_tool.jar=present\n"
+    test -f /opt/ohsdk/sdk/default/openharmony/toolchains/lib/hap-sign-tool.jar && printf "hap-sign-tool.jar=present\n"
+    test -f /opt/ohsdk/hvigor/hvigor/bin/hvigor.js && printf "hvigor.js=present\n"
+    test -f /opt/ohsdk/hvigor/hvigor-ohos-plugin/node_modules/oxc-resolver/resolver.linux-arm64-musl.node && printf "oxc-resolver-arm64-musl=present\n"
+  '
+  printf '=== Upstream Non-ARM64 Optional SDK Gaps ===\n'
+  printf 'official-ohos-sdk-linux-prebuilt: x86_64-only (mitigated by static ARM64 restool/es2abc/syscap_tool builds)\n'
+  printf 'optional-gaps: ark_aot_compiler (AOT), panda_guard (obfuscation), previewer (IDE UI), native-ndk-clang (C++ NAPI)\n'
+}
+
+cmd_init() {
+  require_sdk
+  proj="${1:-native-arkui}"
+  repo="${2:-/workspace/native-arkui}"
+  "$OHDEV" init "$proj"
+  ensure_app_dirs "$proj"
+  app_dir="$PROJECTS/$proj/app"
+  "$OHHAP_CTL" init "$app_dir" "$proj" "$repo"
+  if [ ! -d "$PROJECTS/$proj/workspace/native-arkui/.git" ] && [ -d "$DEV_ROOT/sources/native-arkui.git" ]; then
+    "$OHDEV" exec "$proj" -- git clone /sources/native-arkui.git "$repo"
+  fi
+  uid=$(project_uid "$proj")
+  "$OHHAP_CTL" write-scene "$app_dir" "$uid" "com.sunfmin.ohoslab" "0" "0.0.0" "none" "0" "none"
+  printf 'initialized OpenHarmony ArkUI project %s (repo=%s, uid=%s)\n' "$proj" "$repo" "$uid"
+}
+
+cmd_test() {
+  require_sdk
+  proj="${1:-native-arkui}"
+  ensure_app_dirs "$proj"
+  app_dir="$PROJECTS/$proj/app"
+  repo=$("$OHHAP_CTL" get "$app_dir" repo)
+  [ -n "$repo" ] || repo="/workspace/native-arkui"
+  "$OHDEV" exec "$proj" -- sh -eu -c "
+    cd '$repo'
+    node --test tests/model.test.mjs
+  "
+}
+
+build_and_install() {
+  proj="$1"
+  as_candidate="$2"
+  app_dir="$PROJECTS/$proj/app"
+  uid=$(project_uid "$proj")
+  repo=$("$OHHAP_CTL" get "$app_dir" repo)
+  [ -n "$repo" ] || repo="/workspace/native-arkui"
+
+  stage_rel="staging-$$"
+  stage_host="$app_dir/releases/$stage_rel"
+  op="build"
+  [ "$as_candidate" = "1" ] && op="try"
+
+  "$OHHAP_CTL" tx-begin "$app_dir" "$op" "building" "" "$stage_rel"
+
+  build_log="$app_dir/preview/last-build.log"
+  if ! "$OHDEV" exec "$proj" -- sh -eu -c "
+    cd '$repo'
+    echo '=== [1/4] Unit tests (node --test) ==='
+    node --test tests/model.test.mjs
+
+    echo '=== [2/4] ArkUI HAP build (Hvigor + restool + syscap_tool + es2abc + app_packing_tool.jar) ==='
+    node /opt/ohsdk/hvigor/hvigor/bin/hvigor.js \
+      --mode module -p product=default -p module=entry@default -p buildMode=debug \
+      assembleHap --no-daemon
+
+    UNSIGNED='$repo/entry/build/default/outputs/default/entry-default-unsigned.hap'
+    test -f \"\$UNSIGNED\"
+
+    echo '=== [3/4] Sign HAP on device (hap-sign-tool.jar) ==='
+    STAGE='/app/releases/$stage_rel'
+    mkdir -p \"\$STAGE/sign\"
+    TC_LIB='/opt/ohsdk/sdk/default/openharmony/toolchains/lib'
+    SIGNJAR=\"\$TC_LIB/hap-sign-tool.jar\"
+    BUNDLE=\$(node -e 'console.log(JSON.parse(require(\"fs\").readFileSync(\"AppScope/app.json5\",\"utf8\")).app.bundleName)')
+    node -e '
+      const fs = require(\"fs\");
+      const t = JSON.parse(fs.readFileSync(process.argv[1], \"utf8\"));
+      t[\"bundle-info\"][\"bundle-name\"] = process.argv[2];
+      t[\"validity\"][\"not-before\"] = 1700000000;
+      t[\"validity\"][\"not-after\"] = 2050000000;
+      t[\"debug-info\"][\"device-ids\"] = [\"*\"];
+      fs.writeFileSync(process.argv[3], JSON.stringify(t, null, 2));
+      const pems = fs.readFileSync(process.argv[4], \"utf8\").match(/-----BEGIN CERTIFICATE-----[\\s\\S]*?-----END CERTIFICATE-----/g);
+      const leaf = t[\"bundle-info\"][\"development-certificate\"].trim();
+      fs.writeFileSync(process.argv[5], leaf + \"\\n\" + pems[1] + \"\\n\" + pems[0] + \"\\n\");
+    ' \"\$TC_LIB/UnsgnedDebugProfileTemplate.json\" \"\$BUNDLE\" \"\$STAGE/sign/profile.json\" \"\$TC_LIB/OpenHarmonyProfileRelease.pem\" \"\$STAGE/sign/app-chain.cer\"
+
+    java -jar \"\$SIGNJAR\" sign-profile \
+      -keyAlias 'openharmony application profile release' \
+      -signAlg SHA256withECDSA \
+      -mode localSign \
+      -profileCertFile \"\$TC_LIB/OpenHarmonyProfileRelease.pem\" \
+      -inFile \"\$STAGE/sign/profile.json\" \
+      -keystoreFile \"\$TC_LIB/OpenHarmony.p12\" \
+      -outFile \"\$STAGE/sign/profile.p7b\" \
+      -keyPwd 123456 \
+      -keystorePwd 123456
+
+    java -jar \"\$SIGNJAR\" sign-app \
+      -keyAlias 'openharmony application release' \
+      -signAlg SHA256withECDSA \
+      -mode localSign \
+      -appCertFile \"\$STAGE/sign/app-chain.cer\" \
+      -profileFile \"\$STAGE/sign/profile.p7b\" \
+      -inFile \"\$UNSIGNED\" \
+      -keystoreFile \"\$TC_LIB/OpenHarmony.p12\" \
+      -outFile \"\$STAGE/entry-signed.hap\" \
+      -keyPwd 123456 \
+      -keystorePwd 123456 \
+      -signCode 0
+
+    echo '=== [4/4] Verify signed HAP ==='
+    java -jar \"\$SIGNJAR\" verify-app \
+      -inFile \"\$STAGE/entry-signed.hap\" \
+      -outCertChain \"\$STAGE/verify-chain.cer\" \
+      -outProfile \"\$STAGE/verify-profile.p7b\"
+
+    cp \"\$UNSIGNED\" \"\$STAGE/entry-unsigned.hap\"
+    unzip -p \"\$STAGE/entry-signed.hap\" module.json > \"\$STAGE/module.json\"
+    if unzip -p \"\$STAGE/entry-signed.hap\" resources/base/media/app_icon.png > \"\$STAGE/app_icon.png\" 2>/dev/null; then
+      true
+    elif [ -f AppScope/resources/base/media/app_icon.png ]; then
+      cp AppScope/resources/base/media/app_icon.png \"\$STAGE/app_icon.png\"
+    else
+      rm -f \"\$STAGE/app_icon.png\"
+    fi
+    git rev-parse HEAD > \"\$STAGE/git.head\" 2>/dev/null || printf 'unknown\n' > \"\$STAGE/git.head\"
+    if [ -n \"\$(git status --porcelain 2>/dev/null || true)\" ]; then
+      printf 'true\n' > \"\$STAGE/git.dirty\"
+      git diff > \"\$STAGE/source-patch.diff\" 2>/dev/null || true
+    else
+      printf 'false\n' > \"\$STAGE/git.dirty\"
+    fi
+  " >"$build_log" 2>&1; then
+    err_line=$(grep -E 'ERROR:|AssertionError|not ok|error:|failed' "$build_log" | head -n 1 || true)
+    [ -n "$err_line" ] || err_line=$(tail -n 1 "$build_log" 2>/dev/null || printf 'ArkUI build or test failed')
+    rm -rf "$stage_host"
+    "$OHHAP_CTL" tx-clear "$app_dir"
+    "$OHHAP_CTL" record-error "$app_dir" "$err_line"
+    cat "$build_log" >&2
+    printf 'ohhap: %s failed; existing stable release remains active (%s)\n' "$op" "$("$OHHAP_CTL" get "$app_dir" stable)" >&2
+    return 1
+  fi
+
+  manifest_kv=$("$OHHAP_CTL" validate-manifest "$stage_host/module.json") || {
+    rm -rf "$stage_host"
+    "$OHHAP_CTL" tx-clear "$app_dir"
+    die "manifest validation failed"
+  }
+  bundle=$(parse_kv_value bundle "$manifest_kv")
+  ver_code=$(parse_kv_value version_code "$manifest_kv")
+  ver_name=$(parse_kv_value version_name "$manifest_kv")
+  main_ab=$(parse_kv_value main_ability "$manifest_kv")
+  service_flag=$(parse_kv_value service "$manifest_kv")
+
+  signer_sha=$("$OHHAP_CTL" sha256 "$stage_host/verify-chain.cer")
+  expected_signer=$(recorded_signer "$proj")
+  if ! "$OHHAP_CTL" check-signer "$expected_signer" "$signer_sha" 1 >/dev/null; then
+    rm -rf "$stage_host"
+    "$OHHAP_CTL" tx-clear "$app_dir"
+    die "signer check failed; existing installed version preserved"
+  fi
+
+  id_and_sha=$("$OHHAP_CTL" next-id "$app_dir" "$stage_host/entry-signed.hap")
+  # shellcheck disable=SC2086
+  set -- $id_and_sha
+  rel_id="$1"
+  sha_hex="$2"
+
+  "$OHHAP_CTL" tx-phase "$app_dir" "staging" "$rel_id"
+  final_host="$app_dir/releases/$rel_id"
+  rm -rf "$final_host"
+  mv "$stage_host" "$final_host"
+  chown -R "$uid:$uid" "$final_host"
+
+  git_head=$(cat "$final_host/git.head" 2>/dev/null || printf 'unknown')
+  git_dirty=$(cat "$final_host/git.dirty" 2>/dev/null || printf 'false')
+
+  "$OHHAP_CTL" tx-phase "$app_dir" "installing" "$rel_id"
+  icon_sandbox=""
+  [ -f "$final_host/app_icon.png" ] && icon_sandbox="/app/releases/$rel_id/app_icon.png"
+  if ! dev_kv=$(install_verified_hap_on_device "$proj" "$final_host/entry-signed.hap" "$bundle" "$service_flag" 1 "$icon_sandbox"); then
+    "$OHHAP_CTL" record-error "$app_dir" "bm install failed for $rel_id"
+    if [ "$as_candidate" = "1" ]; then
+      cmd_recover "$proj" >/dev/null 2>&1 || true
+    else
+      "$OHHAP_CTL" tx-clear "$app_dir"
+    fi
+    die "install failed for $rel_id; existing stable release preserved"
+  fi
+
+  dev_uid=$(parse_kv_value uid "$dev_kv")
+  app_id=$(parse_kv_value app_id "$dev_kv")
+  bm_fp=$(parse_kv_value fingerprint "$dev_kv")
+  [ -n "$dev_uid" ] || dev_uid="0"
+  [ -n "$app_id" ] || app_id="none"
+
+  "$OHHAP_CTL" tx-phase "$app_dir" "switching" "$rel_id"
+  "$OHHAP_CTL" commit-release "$app_dir" "$rel_id" "$as_candidate" "$git_head" "$git_dirty" "$bundle" "$ver_code" "$ver_name" "$signer_sha" >/dev/null
+  printf '%s\n' "$signer_sha" > "$app_dir/signer.sha256"
+  printf '%s\n' "$bundle" > "$app_dir/bundle.name"
+  write_controls_for_project "$proj" "$repo" "$rel_id"
+  "$OHHAP_CTL" write-scene "$app_dir" "$uid" "$bundle" "$ver_code" "$ver_name" "$signer_sha" "$dev_uid" "$app_id"
+  "$OHHAP_CTL" tx-clear "$app_dir"
+
+  # Launch the installed ability cleanly.
+  if [ -n "$main_ab" ]; then
+    aa force-stop "$bundle" >/dev/null 2>&1 || true
+    if [ "$as_candidate" = "1" ]; then
+      aa start -b "$bundle" -a "$main_ab" --ps trialBanner "$rel_id (v$ver_name)" --ps failureBanner none >/dev/null 2>&1 || true
+    else
+      aa start -b "$bundle" -a "$main_ab" --ps trialBanner none --ps failureBanner none >/dev/null 2>&1 || true
+    fi
+  fi
+
+  printf 'release=%s bundle=%s versionCode=%s versionName=%s sha256=%s signer=%s device_uid=%s appId=%s bm_fingerprint=%s active=%s\n' \
+    "$rel_id" "$bundle" "$ver_code" "$ver_name" "$sha_hex" "$signer_sha" "$dev_uid" "$app_id" "$bm_fp" "$("$OHHAP_CTL" get "$app_dir" active)"
+}
+
+cmd_build() {
+  require_sdk
+  proj="${1:-native-arkui}"
+  ensure_app_dirs "$proj"
+  app_dir="$PROJECTS/$proj/app"
+  [ ! -f "$app_dir/tx.state" ] || cmd_recover "$proj"
+  build_and_install "$proj" 0
+}
+
+cmd_try() {
+  require_sdk
+  proj="${1:-native-arkui}"
+  ensure_app_dirs "$proj"
+  app_dir="$PROJECTS/$proj/app"
+  [ ! -f "$app_dir/tx.state" ] || cmd_recover "$proj"
+  stable=$("$OHHAP_CTL" get "$app_dir" stable)
+  if [ -z "$stable" ]; then
+    build_and_install "$proj" 0
+  else
+    build_and_install "$proj" 1
+  fi
+}
+
+cmd_keep() {
+  require_sdk
+  proj="${1:-native-arkui}"
+  ensure_app_dirs "$proj"
+  app_dir="$PROJECTS/$proj/app"
+  uid=$(project_uid "$proj")
+  cand=$("$OHHAP_CTL" get "$app_dir" candidate)
+  [ -n "$cand" ] || die "no candidate release to keep for $proj"
+  "$OHHAP_CTL" tx-begin "$app_dir" "keep" "switching" "$cand" ""
+  promoted=$("$OHHAP_CTL" keep "$app_dir")
+  bundle=$(recorded_bundle "$proj")
+  signer_sha=$(recorded_signer "$proj")
+  manifest_kv=$("$OHHAP_CTL" validate-manifest "$app_dir/releases/$promoted/module.json")
+  ver_code=$(parse_kv_value version_code "$manifest_kv")
+  ver_name=$(parse_kv_value version_name "$manifest_kv")
+  main_ab=$(parse_kv_value main_ability "$manifest_kv")
+  post_dump="/data/local/tmp/ohhap-keep-${proj}-$$.dump"
+  dev_uid="0"; app_id="none"
+  if bm dump -n "$bundle" > "$post_dump" 2>/dev/null; then
+    dev_kv=$("$OHHAP_CTL" check-bm-dump "$bundle" "$post_dump" 2>/dev/null || true)
+    dev_uid=$(parse_kv_value uid "$dev_kv")
+    app_id=$(parse_kv_value app_id "$dev_kv")
+  fi
+  rm -f "$post_dump"
+  [ -n "$dev_uid" ] || dev_uid="0"
+  [ -n "$app_id" ] || app_id="none"
+  "$OHHAP_CTL" write-scene "$app_dir" "$uid" "$bundle" "$ver_code" "$ver_name" "$signer_sha" "$dev_uid" "$app_id"
+  "$OHHAP_CTL" tx-clear "$app_dir"
+  if [ -n "$bundle" ] && [ -n "$main_ab" ]; then
+    aa start -b "$bundle" -a "$main_ab" --ps trialBanner none --ps failureBanner none >/dev/null 2>&1 || true
+  fi
+  printf 'kept candidate as stable: %s (bundle=%s versionName=%s)\n' "$promoted" "$bundle" "$ver_name"
+}
+
+reinstall_release_by_id() {
+  proj="$1"
+  rel_id="$2"
+  app_dir="$PROJECTS/$proj/app"
+  uid=$(project_uid "$proj")
+  rel_dir="$app_dir/releases/$rel_id"
+  [ -f "$rel_dir/entry-signed.hap" ] || die "release hap missing: $rel_id"
+
+  expected_signer=$(recorded_signer "$proj")
+  ver_kv=$(verify_hap_in_sandbox "$proj" "/app/releases/$rel_id/entry-signed.hap" "$expected_signer" "/app/preview/verify-rb" "$app_dir/preview/verify-rb")
+  bundle=$(parse_kv_value bundle "$ver_kv")
+  ver_code=$(parse_kv_value version_code "$ver_kv")
+  ver_name=$(parse_kv_value version_name "$ver_kv")
+  main_ab=$(parse_kv_value main_ability "$ver_kv")
+  service_flag=$(parse_kv_value service "$ver_kv")
+  signer_sha=$(parse_kv_value signer_sha256 "$ver_kv")
+
+  icon_sandbox=""
+  [ -f "$rel_dir/app_icon.png" ] && icon_sandbox="/app/releases/$rel_id/app_icon.png"
+  dev_kv=$(install_verified_hap_on_device "$proj" "$rel_dir/entry-signed.hap" "$bundle" "$service_flag" 1 "$icon_sandbox")
+  dev_uid=$(parse_kv_value uid "$dev_kv")
+  app_id=$(parse_kv_value app_id "$dev_kv")
+  [ -n "$dev_uid" ] || dev_uid="0"
+  [ -n "$app_id" ] || app_id="none"
+
+  "$OHHAP_CTL" write-scene "$app_dir" "$uid" "$bundle" "$ver_code" "$ver_name" "$signer_sha" "$dev_uid" "$app_id"
+  if [ -n "$main_ab" ]; then
+    aa force-stop "$bundle" >/dev/null 2>&1 || true
+    aa start -b "$bundle" -a "$main_ab" --ps trialBanner none --ps failureBanner none >/dev/null 2>&1 || true
+  fi
+}
+
+cmd_rollback() {
+  require_sdk
+  proj="${1:-native-arkui}"
+  mode="${2:-}"
+  ensure_app_dirs "$proj"
+  app_dir="$PROJECTS/$proj/app"
+  "$OHHAP_CTL" tx-begin "$app_dir" "rollback" "switching" "" ""
+  if [ "$mode" = "--to-previous" ]; then
+    reverted=$("$OHHAP_CTL" rollback "$app_dir" previous)
+  else
+    reverted=$("$OHHAP_CTL" rollback "$app_dir")
+  fi
+  reinstall_release_by_id "$proj" "$reverted"
+  "$OHHAP_CTL" tx-clear "$app_dir"
+  printf 'rolled back to verified stable: %s\n' "$reverted"
+}
+
+cmd_recover() {
+  require_sdk
+  proj="${1:-native-arkui}"
+  ensure_app_dirs "$proj"
+  app_dir="$PROJECTS/$proj/app"
+  for d in "$app_dir/releases"/staging-*; do
+    [ -d "$d" ] && rm -rf "$d"
+  done
+  reason=$("$OHHAP_CTL" recover "$app_dir")
+  active_rel=$("$OHHAP_CTL" get "$app_dir" active_release)
+  if [ -n "$active_rel" ] && [ -f "$app_dir/releases/$active_rel/entry-signed.hap" ]; then
+    reinstall_release_by_id "$proj" "$active_rel"
+  fi
+  printf 'recovered %s: %s (active=%s release=%s)\n' \
+    "$proj" "$reason" "$("$OHHAP_CTL" get "$app_dir" active)" "$active_rel"
+}
+
+cmd_install_hap() {
+  require_sdk
+  [ $# -ge 2 ] || die "usage: ohhap install-hap <project> <hap-path>"
+  proj="$1"
+  src_hap="$2"
+  ensure_app_dirs "$proj"
+  app_dir="$PROJECTS/$proj/app"
+  uid=$(project_uid "$proj")
+  [ -f "$src_hap" ] || die "HAP file not found: $src_hap"
+
+  # Copy into project-private staging area inside /app so verification runs non-root inside ohdev.
+  in_dir="$app_dir/preview/install-check"
+  rm -rf "$in_dir"
+  mkdir -p "$in_dir"
+  cp "$src_hap" "$in_dir/candidate.hap"
+  chown -R "$uid:$uid" "$in_dir"
+
+  expected_signer=$(recorded_signer "$proj")
+  ver_kv=$(verify_hap_in_sandbox "$proj" "/app/preview/install-check/candidate.hap" "$expected_signer" "/app/preview/install-check/out" "$in_dir/out")
+  bundle=$(parse_kv_value bundle "$ver_kv")
+  service_flag=$(parse_kv_value service "$ver_kv")
+  dev_kv=$(install_verified_hap_on_device "$proj" "$in_dir/candidate.hap" "$bundle" "$service_flag" 0 "")
+  rm -rf "$in_dir"
+  printf 'installed verified HAP: %s\n%s\n' "$bundle" "$dev_kv"
+}
+
+cmd_status() {
+  require_runtime
+  proj="${1:-native-arkui}"
+  app_dir="$PROJECTS/$proj/app"
+  [ -f "$app_dir/current.json" ] || die "project '$proj' not initialized"
+  cat "$app_dir/current.json"
+}
+
+cmd_scene() {
+  require_runtime
+  proj="${1:-native-arkui}"
+  app_dir="$PROJECTS/$proj/app"
+  [ -f "$app_dir/scene.json" ] || die "scene.json missing for '$proj'"
+  cat "$app_dir/scene.json"
+}
+
+cmd_launch() {
+  require_runtime
+  proj="${1:-native-arkui}"
+  shift || true
+  bundle=$(recorded_bundle "$proj")
+  [ -n "$bundle" ] || bundle="com.sunfmin.ohoslab"
+  aa start -b "$bundle" -a EntryAbility "$@"
+}
+
+cmd_uninstall_app() {
+  require_runtime
+  proj="${1:-native-arkui}"
+  bundle=$(recorded_bundle "$proj")
+  [ -n "$bundle" ] || bundle="com.sunfmin.ohoslab"
+  case "$bundle" in
+    com.sunfmin.desktop|com.sunfmin.ghostty|com.sunfmin.preview|com.sunfmin.agent)
+      die "refusing to uninstall protected bundle $bundle"
+      ;;
+  esac
+  aa force-stop "$bundle" >/dev/null 2>&1 || true
+  bm uninstall -n "$bundle" >/dev/null 2>&1 || true
+  remove_single_tile "$bundle"
+  printf 'uninstalled dedicated test app %s and removed its desktop tile (projects and protected apps preserved)\n' "$bundle"
+}
+
+cmd_uninstall_toolchain() {
+  rm -rf "$OHSDK"
+  rm -f /data/tools/ohhap "$RUNTIME/bin/ohhap" "$RUNTIME/bin/ohhap-ctl" "$RUNTIME/base/usr/share/icu"
+  printf 'removed optional ARM64 OpenHarmony SDK toolchain; projects at %s and protected apps preserved\n' "$PROJECTS"
+}
+
+usage() {
+  printf '%s\n' \
+    'Usage: ohhap <command> [args...]' \
+    '  doctor [project]                    Audit ARM64 SDK/compiler/resource/pack/sign/test tools' \
+    '  init [project] [repo]               Initialize non-root project & clone native-arkui' \
+    '  test [project]                      Run unit tests inside ohdev (uid 50001..59999)' \
+    '  build [project]                     Test, compile, sign, verify, and install stable HAP' \
+    '  try [project]                       Test, compile, sign, verify, and install candidate HAP' \
+    '  keep [project]                      Promote active candidate HAP to stable' \
+    '  rollback [project] [--to-previous]  Reinstall verified stable HAP keeping app data' \
+    '  recover [project]                   Recover interrupted build/install transaction' \
+    '  install-hap <project> <hap>         Verify signature/policy and install explicit local HAP' \
+    '  launch [project] [aa flags...]      Launch installed test app ability' \
+    '  status [project]                    Print current HAP release JSON' \
+    '  scene [project]                     Print project/bundle/version provenance JSON' \
+    '  uninstall-app [project]             Undo: uninstall dedicated test app & remove tile' \
+    '  uninstall-toolchain                 Undo: remove optional /data/dev/runtime/ohsdk' >&2
+  exit 2
+}
+
+sub="${1:-}"
+[ -n "$sub" ] || usage
+shift
+case "$sub" in
+  doctor) cmd_doctor "$@" ;;
+  init) cmd_init "$@" ;;
+  test) cmd_test "$@" ;;
+  build) cmd_build "$@" ;;
+  try) cmd_try "$@" ;;
+  keep) cmd_keep "$@" ;;
+  rollback) cmd_rollback "$@" ;;
+  recover) cmd_recover "$@" ;;
+  install-hap) cmd_install_hap "$@" ;;
+  launch) cmd_launch "$@" ;;
+  status) cmd_status "$@" ;;
+  scene) cmd_scene "$@" ;;
+  uninstall-app) cmd_uninstall_app "$@" ;;
+  uninstall-toolchain) cmd_uninstall_toolchain "$@" ;;
+  *) usage ;;
+esac
