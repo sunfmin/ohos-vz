@@ -12,6 +12,16 @@
   },
   "loosened": [],
   "kept": [],
+  "kept_files": [
+    {
+      "suite": "openharmony-kit",
+      "file": "Mac/Packages/OpenHarmonyKit/Sources/OpenHarmonyKit/Desktop.swift",
+      "prod_lines": 112,
+      "commits_90d": 9,
+      "commits_total": 9,
+      "reason": "Cohesive 112-line guest console protocol (boot/bootstrap/key/timezone framing and line-buffered Readiness parser) with a narrow public surface that hides uinput codes, FIFO rotation, and shell escaping from Machine and DesktopController; churn reflects 9 initial feature milestones rather than shallow abstractions."
+    }
+  ],
   "measured": {
     "openharmony-kit": {
       "uncovered_lines": 1,
