@@ -48,11 +48,15 @@ clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/selection_handoff_t
 clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/coordinator_test.cpp" -o "$out/coordinator_test"
 "$out/coordinator_test" "$out/ohdev-guard"
 
+clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/system_capture_test.cpp" -o "$out/system_capture_test"
+"$out/system_capture_test" "$mac/Tests/standins/codex-standin" "$mac/Tests/standins/whisper-standin" "$out/ohdev-guard"
+
 # Check syntax of guest POSIX shell scripts without executing them.
 for script in \
 	"$mac/Guest/build.sh" \
 	"$mac/Guest/check-pointer.sh" \
 	"$mac/Guest/agent/ohagent-ctl" \
+	"$mac/Guest/agent/ohcapture" \
 	"$mac/Guest/devspace/ohdev" \
 	"$mac/Guest/devspace/ohapp" \
 	"$mac/Guest/ghostty/enter" \
@@ -65,7 +69,7 @@ for script in \
 done
 
 # Check syntax of guest Python preparation scripts without writing __pycache__ into the tree.
-python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" "$mac/Guest/devspace/prepare.py" "$mac/Guest/agent/prepare.py" "$mac/Tests/standins/codex-standin" "$mac/../scripts/verify-circle-to-fix.py" "$mac/../scripts/verify-coordinator-handoff.py" <<'PY'
+python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" "$mac/Guest/devspace/prepare.py" "$mac/Guest/agent/prepare.py" "$mac/Tests/standins/codex-standin" "$mac/Tests/standins/whisper-standin" "$mac/../scripts/verify-circle-to-fix.py" "$mac/../scripts/verify-coordinator-handoff.py" "$mac/../scripts/verify-system-capture-voice.py" <<'PY'
 import os
 import py_compile
 import sys

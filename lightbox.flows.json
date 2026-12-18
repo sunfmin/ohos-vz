@@ -122,6 +122,36 @@
           "state": "failure-recovered"
         }
       ]
+    },
+    {
+      "name": "Capture a region and speak Chinese from any OpenHarmony app",
+      "description": "A developer triggers the system capture entry via touch, pen, or shortcut from any app, crops only the selected region, speaks or types Chinese instructions, confirms recipient project or ask-only routing, and returns to the original app",
+      "steps": [
+        {
+          "name": "Select a sub-region on the frozen foreground app",
+          "description": "The full-bleed system overlay freezes the foreground app for touch or pen region selection without defaulting to full-screen upload",
+          "screen": "system-capture",
+          "state": "selecting"
+        },
+        {
+          "name": "Confirm cropped evidence, Chinese voice transcript, and recipient project",
+          "description": "The pre-send sheet shows only the cropped thumbnail, app version, optional confirmed recent actions, editable Chinese speech transcript, and matched project or ask-only routing",
+          "screen": "system-capture",
+          "state": "confirm-handoff"
+        },
+        {
+          "name": "Confirm cropped evidence on a second independent app",
+          "description": "The system entry crops only the selected card on MemoBoard while excluding out-of-region private text and routes to the matching project across orientations and themes",
+          "screen": "system-capture",
+          "state": "confirm-second-app"
+        },
+        {
+          "name": "Review handoff result and return to the original app",
+          "description": "After confirmation the cropped evidence is handed off to the bound project and the user returns directly to the original app with live state intact",
+          "screen": "system-capture",
+          "state": "submitted"
+        }
+      ]
     }
   ]
 }

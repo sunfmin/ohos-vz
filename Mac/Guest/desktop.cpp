@@ -135,6 +135,8 @@ int main(void) {
             system("aa start -a EntryAbility -b com.sunfmin.desktop -u 100 | grep -q 'start ability successfully' || uitest uiInput keyEvent Home");
         } else if (line[0] == 'G') {
             system("aa start -a EntryAbility -b com.sunfmin.ghostty -u 100");
+        } else if (line[0] == 'C') {
+            system("/data/tools/ohcapture trigger --source shortcut >/dev/null 2>&1 &");
         } else if (line[0] == 'Q') break;
     }
     contact(0, 0, 0);
