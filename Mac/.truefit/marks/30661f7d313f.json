@@ -1,0 +1,5 @@
+{
+  "mark": "not",
+  "sentence": "Cross-compile static `aarch64-linux-musl` OpenHarmony 7.0 `hdc` (`Mac/Guest/devspace/build_ohsdk_hdc.py`) from pinned `developtools_hdc`, `bounds_checking_function`, and `lz4` (`OpenHarmony-v7.0-Release`) with a TCP-only libusb stub, staged at `/data/dev/runtime/ohsdk/bin/hdc` and `/data/tools/hdc`.",
+  "source": "docs/adr/0017-on-device-arm64-ndk-and-loopback-hdc.md:7"
+}

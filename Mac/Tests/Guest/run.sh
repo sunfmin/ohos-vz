@@ -92,7 +92,7 @@ for script in \
 done
 
 # Check syntax of guest Python preparation scripts without writing __pycache__ into the tree.
-python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" "$mac/Guest/boot/prepare_vendor.py" "$mac/Guest/devspace/prepare.py" "$mac/Guest/devspace/prepare-toolchains.py" "$mac/Guest/devspace/prepare_ohsdk.py" "$mac/Guest/agent/prepare.py" "$mac/Tests/standins/codex-standin" "$mac/Tests/standins/whisper-standin" "$mac/../scripts/verify-circle-to-fix.py" "$mac/../scripts/verify-coordinator-handoff.py" "$mac/../scripts/verify-dev-desktop.py" "$mac/../scripts/verify-system-capture-voice.py" "$mac/../scripts/verify-autonomous-boot.py" "$mac/../scripts/verify-lockscreen-power.py" "$mac/../scripts/verify-native-arkui.py" "$mac/../scripts/verify-fullstack.py" <<'PY'
+python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" "$mac/Guest/boot/prepare_vendor.py" "$mac/Guest/devspace/prepare.py" "$mac/Guest/devspace/prepare-toolchains.py" "$mac/Guest/devspace/prepare_ohsdk.py" "$mac/Guest/devspace/build_ohsdk_hdc.py" "$mac/Guest/agent/prepare.py" "$mac/Tests/standins/codex-standin" "$mac/Tests/standins/whisper-standin" "$mac/../scripts/verify-circle-to-fix.py" "$mac/../scripts/verify-coordinator-handoff.py" "$mac/../scripts/verify-dev-desktop.py" "$mac/../scripts/verify-system-capture-voice.py" "$mac/../scripts/verify-autonomous-boot.py" "$mac/../scripts/verify-lockscreen-power.py" "$mac/../scripts/verify-native-arkui.py" "$mac/../scripts/verify-fullstack.py" "$mac/../scripts/verify-ohsdk-optional.py" <<'PY'
 import os
 import py_compile
 import sys
@@ -223,7 +223,138 @@ with tempfile.TemporaryDirectory() as tmp:
     inst = Path(tmp) / "install.sh"
     mod.write_install_script(inst)
     subprocess.run(["sh", "-n", str(inst)], check=True)
+    assert "/data/tools/hdc" in inst.read_text(encoding="utf-8")
+
+    # Verify ARM64 NDK clang / clang++ wrappers pass syntax checks and normalize flags properly.
+    clang_w = Path(tmp) / "clang"
+    clangxx_w = Path(tmp) / "clang++"
+    mod.write_ndk_clang_wrapper(clang_w, is_cxx=False)
+    mod.write_ndk_clang_wrapper(clangxx_w, is_cxx=True)
+    subprocess.run(["sh", "-n", str(clang_w)], check=True)
+    subprocess.run(["sh", "-n", str(clangxx_w)], check=True)
+
+    # Execute generated wrapper against a local arg-echo stand-in.
+    fake_real = Path(tmp) / "fake-clang"
+    fake_real.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+    fake_real.chmod(0o755)
+    test_cxx = Path(tmp) / "test-clang++"
+    test_cxx.write_text(
+        clangxx_w.read_text(encoding="utf-8").replace(
+            'REAL_BIN="/opt/ohsdk/usr/lib/llvm21/bin/clang++"',
+            f'REAL_BIN="{fake_real}"',
+        ),
+        encoding="utf-8",
+    )
+    test_cxx.chmod(0o755)
+    ver_out = subprocess.check_output([str(test_cxx), "--version"], text=True).splitlines()
+    assert ver_out == ["--version"], f"unexpected --version passthrough: {ver_out}"
+    compile_out = subprocess.check_output(
+        [str(test_cxx), "--target=aarch64-linux-ohos26.0.0", "-c", "foo.cpp"], text=True
+    ).splitlines()
+    assert "--target=aarch64-linux-ohos" in compile_out
+    assert "-nostdinc++" in compile_out
+    assert any("libcxx-ohos/include/c++/v1" in a for a in compile_out)
+    assert not any(a.startswith("-L") for a in compile_out)
+    link_out = subprocess.check_output(
+        [str(test_cxx), "-target", "aarch64-linux-ohos26.0.0", "foo.o", "-o", "libfoo.so"], text=True
+    ).splitlines()
+    assert "aarch64-linux-ohos" in link_out
+    assert "-stdlib=libc++" in link_out
+    assert any(a.endswith("/llvm/lib/aarch64-linux-ohos") for a in link_out)
+
+    # Verify static ARM64 hdc builder metadata and ELF checker offline.
+    hdc_spec = importlib.util.spec_from_file_location("ohsdk_hdc", devspace_dir / "build_ohsdk_hdc.py")
+    hdc_mod = importlib.util.module_from_spec(hdc_spec)
+    hdc_spec.loader.exec_module(hdc_mod)
+    assert len(hdc_mod.SRC_ARCHIVES) >= 3
+    for _fname, (_url, digest) in hdc_mod.SRC_ARCHIVES.items():
+        assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+    good_elf = Path(tmp) / "good.elf"
+    good_elf.write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + (183).to_bytes(2, "little") + b"\x00" * 44)
+    hdc_mod.verify_static_aarch64_elf(good_elf)
+    bad_elf = Path(tmp) / "bad.elf"
+    bad_elf.write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + (62).to_bytes(2, "little") + b"\x00" * 44)
+    try:
+        hdc_mod.verify_static_aarch64_elf(bad_elf)
+        raise AssertionError("expected x86_64 ELF to be rejected")
+    except SystemExit:
+        pass
 print("guest ohsdk packaging checks passed")
+PY
+# Verify ohhap loopback hdc routing and exit-code propagation offline with stand-ins.
+python3 -B - "$mac/Guest/devspace/ohhap" <<'PY'
+from pathlib import Path
+import os
+import subprocess
+import sys
+import tempfile
+
+ohhap = Path(sys.argv[1])
+with tempfile.TemporaryDirectory() as tmp:
+    t = Path(tmp)
+    bin_dir = t / "bin"
+    bin_dir.mkdir()
+    log = t / "hdc.log"
+    # Fake bm that simulates fTokenId=0 failure on direct invocation
+    fake_bm = bin_dir / "bm"
+    fake_bm.write_text("#!/bin/sh\necho 'error: failed to get information and the parameters may be wrong.' >&2\nexit 1\n", encoding="utf-8")
+    fake_bm.chmod(0o755)
+    # Fake hdc that handles tconn and shell commands with CRLF + sentinel
+    fake_hdc = bin_dir / "hdc"
+    fake_hdc.write_text(
+        f"""#!/bin/sh
+printf '%s\\n' "$*" >> "{log}"
+for a in "$@"; do
+  case "$a" in
+    tconn) printf 'Connect OK\\r\\n'; exit 0 ;;
+  esac
+done
+while [ $# -gt 0 ]; do
+  if [ "$1" = "shell" ]; then
+    shift
+    case "$1" in
+      *"'fail-case'"*) printf 'simulated fail\\r\\n__OHHAP_RC=7__\\r\\n'; exit 0 ;;
+      *) printf 'routed-ok: %s\\r\\n__OHHAP_RC=0__\\r\\n' "$1"; exit 0 ;;
+    esac
+  fi
+  shift
+done
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_hdc.chmod(0o755)
+    # Source only helper functions from ohhap (everything before dispatch at `sub="${1:-}"`)
+    src = ohhap.read_text(encoding="utf-8").split('\nsub="${1:-}"', 1)[0]
+    helper = t / "ohhap_helpers.sh"
+    helper.write_text(src + "\n", encoding="utf-8")
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "OHDEV_ROOT": str(t / "dev"),
+        "OHHAP_HDC_BIN": str(fake_hdc),
+        "OHHAP_HDC_HOME": str(t / "hdc-home"),
+        "OHHAP_TMP_DIR": str(t),
+    }
+    # Use a local tmp path override if /data/local/tmp isn't writable on macOS
+    patched = src.replace("/data/local/tmp", str(t))
+    helper.write_text(patched + "\n", encoding="utf-8")
+    out = subprocess.check_output(
+        ["sh", "-eu", "-c", f'. "{helper}"; run_bm dump -n com.sunfmin.ohoslab'],
+        env=env,
+        text=True,
+    )
+    assert "routed-ok:" in out and "com.sunfmin.ohoslab" in out, f"unexpected output: {out}"
+    assert "\r" not in out
+    rc = subprocess.run(
+        ["sh", "-eu", "-c", f'. "{helper}"; run_bm dump -n fail-case'],
+        env=env,
+        capture_output=True,
+        text=True,
+    ).returncode
+    assert rc == 7, f"expected propagated rc=7, got {rc}"
+    assert "127.0.0.1:55555" in log.read_text(encoding="utf-8")
+print("guest ohhap loopback hdc routing checks passed")
 PY
 if command -v node >/dev/null 2>&1; then
 	node --test "$mac/Guest/devspace/native-arkui/tests/model.test.mjs"
