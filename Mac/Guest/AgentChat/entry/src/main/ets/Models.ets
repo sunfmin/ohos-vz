@@ -43,7 +43,139 @@ export interface TaskSummary {
   running?: boolean
   needs_human?: boolean
   waiting_reason?: string
+  run_to_completion?: boolean
+  draining_to_pause?: boolean
+  schedule_state?: string
+  pause_reason_code?: string
+  pause_reason?: string
+  resume_hint?: string
+  queued_rounds_count?: number
   updated_at: number
+}
+
+export interface RealHardwarePowerInfo {
+  available: boolean
+  source: string
+  power_source: string
+  battery_percent: number
+  charging_status: string
+  thermal_available: boolean
+  thermal_celsius: number
+  thermal_level: string
+  suspend_supported: boolean
+  suspend_modes: string
+  wake_lock_active: boolean
+  background_execution_guaranteed: boolean
+  guarantee_note: string
+  raw_nodes: string[]
+  probed_at: number
+}
+
+export interface SimulatedPowerInfo {
+  active: boolean
+  has_power_source: boolean
+  power_source: string
+  has_battery_percent: boolean
+  battery_percent: number
+  has_low_battery_override: boolean
+  low_battery_override: boolean
+  has_thermal: boolean
+  thermal_level: string
+  thermal_celsius: number
+  screen_locked: boolean
+  system_suspended: boolean
+  last_event_note: string
+  updated_at: number
+}
+
+export interface EffectivePowerInfo {
+  telemetry_origin: string
+  screen_locked: boolean
+  system_suspended: boolean
+  power_source: string
+  battery_percent: number
+  low_battery: boolean
+  thermal_level: string
+  thermal_celsius: number
+  thermal_limited: boolean
+  background_execution_guaranteed: boolean
+  guarantee_note: string
+  summary_zh: string
+}
+
+export interface PowerPolicyInfo {
+  background_continue_enabled: boolean
+  low_battery_threshold: number
+  thermal_pause_level: string
+  lock_screen_hide_content: boolean
+}
+
+export interface PowerEventItem {
+  seq: number
+  timestamp_ms: number
+  origin: string
+  event_type: string
+  summary: string
+  power_source: string
+  battery_percent: number
+  thermal_level: string
+  screen_locked: boolean
+  system_suspended: boolean
+  affected_tasks: string[]
+  elapsed_ms: number
+}
+
+export interface LockScreenTaskSlot {
+  slot_index: number
+  slot_label: string
+  status: string
+  running: boolean
+  schedule_state: string
+  active_phase: string
+  draining_to_pause: boolean
+  run_to_completion: boolean
+  pause_reason_code: string
+  pause_reason: string
+  resume_hint: string
+  completed_steps_count: number
+  queued_rounds_count: number
+  elapsed_ms: number
+  content_redacted: boolean
+  task_id?: string
+  title?: string
+  project?: string
+}
+
+export interface LockScreenSummaryInfo {
+  privacy_hidden: boolean
+  screen_locked: boolean
+  lock_screen_hide_content: boolean
+  header: string
+  power_summary: string
+  telemetry_origin: string
+  background_execution_guaranteed: boolean
+  guarantee_note: string
+  slots: LockScreenTaskSlot[]
+}
+
+export interface PowerTaskCounts {
+  running: number
+  draining_to_pause: number
+  paused_power: number
+  paused_suspend: number
+  paused_manual: number
+  run_to_completion_count: number
+  queued_rounds_total: number
+}
+
+export interface PowerStatusInfo {
+  real_hardware: RealHardwarePowerInfo
+  simulated: SimulatedPowerInfo
+  effective: EffectivePowerInfo
+  policy: PowerPolicyInfo
+  events: PowerEventItem[]
+  lock_screen_summary: LockScreenSummaryInfo
+  task_counts?: PowerTaskCounts
 }
 
 export interface TerminalEntryItem {
@@ -178,6 +310,17 @@ export interface CoordinatorTaskCard {
   running: boolean
   needs_human: boolean
   waiting_reason: string
+  run_to_completion?: boolean
+  draining_to_pause?: boolean
+  schedule_state?: string
+  active_phase?: string
+  pause_reason_code?: string
+  pause_reason?: string
+  resume_hint?: string
+  queued_rounds_count?: number
+  resumed_count?: number
+  resumed_by?: string
+  elapsed_ms?: number
   baseline_exit_code: number
   final_exit_code: number
   commands_run: number
@@ -210,6 +353,7 @@ export interface CoordinatorResponse {
   conflicts?: FileConflictItem[]
   projects?: ProjectSummary[]
   system_changes?: SystemChangeItem[]
+  power?: PowerStatusInfo
   dispatched_task_ids?: string[]
 }
 
@@ -403,6 +547,16 @@ export interface TaskDetail {
   next_seq: number
   completed_steps_count: number
   pending_confirmations_count: number
+  run_to_completion?: boolean
+  draining_to_pause?: boolean
+  schedule_state?: string
+  active_phase?: string
+  pause_reason_code?: string
+  pause_reason?: string
+  resume_hint?: string
+  queued_rounds_count?: number
+  resumed_count?: number
+  resumed_by?: string
   coordinator_managed?: boolean
   isolated_workspace?: boolean
   task_copy_id?: string
@@ -442,6 +596,7 @@ export interface OverviewResponse {
   projects?: ProjectSummary[]
   tasks?: TaskSummary[]
   system_changes?: SystemChangeItem[]
+  power?: PowerStatusInfo
 }
 
 export interface TaskResponse {
@@ -451,8 +606,13 @@ export interface TaskResponse {
   running?: boolean
   coordinator_enabled?: boolean
   skipped_duplicate?: boolean
+  deferred_by_power?: boolean
+  pause_reason_code?: string
+  pause_reason?: string
+  resume_hint?: string
   task?: TaskDetail
   auth?: AuthInfo
+  power?: PowerStatusInfo
   network?: NetworkInfo
   message?: string
   output?: string
