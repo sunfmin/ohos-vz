@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Allowing AI to modify the owned Dev Desktop requires separate system-level authorization, a compliant candidate channel, and independent pre-proven recovery so broken builds never strand the user.",
+  "source": "docs/adr/0016-authorized-desktop-self-modification-and-recovery.md:3",
+  "why": "Guest-side authorized Dev Desktop self-modification and independent recovery tested in Mac/Tests/Guest/desktop_self_update_test.cpp and scripts/verify-desktop-self-update.py"
+}

@@ -1,0 +1,618 @@
+#!/bin/sh
+# On-device compliant candidate channel & independent rescue controller for owned Dev Desktop.
+# - Stable Dev Desktop (com.sunfmin.agent), Adaptive Home (com.sunfmin.desktop), and Ghostty
+#   (com.sunfmin.ghostty) are NEVER overwritten by candidate builds or ordinary HAP installs.
+# - Candidate builds execute strictly inside non-privileged `ohdev` (uid 50001..59999) and
+#   install ONLY to the dedicated candidate bundle (com.sunfmin.agent.candidate) after
+#   recoverability proof and explicit separate system_modify authorization.
+# Pure POSIX shell + toybox/busybox only (no awk dependency).
+set -eu
+
+DEV_ROOT="${OHDEV_ROOT:-/data/dev}"
+RUNTIME="$DEV_ROOT/runtime"
+PROJECTS="$DEV_ROOT/projects"
+STATE_DIR="${OHAGENT_STATE_DIR:-$DEV_ROOT/agent}"
+AUTH_DIR="${OHAGENT_AUTH_DIR:-$DEV_ROOT/auth/codex}"
+OHDEV="$RUNTIME/bin/ohdev"
+OHHAP_CTL="$RUNTIME/bin/ohhap-ctl"
+OHSDK="$RUNTIME/ohsdk"
+PROJ="dev-desktop"
+REPO_SANDBOX="/workspace/dev-desktop"
+STABLE_BUNDLE="com.sunfmin.agent"
+CANDIDATE_BUNDLE="com.sunfmin.agent.candidate"
+RESCUE_BUNDLE="com.sunfmin.desktop"
+
+ACTIVE_BUNDLE_FILE="$STATE_DIR/desktop-active.bundle"
+TX_STATE_FILE="$STATE_DIR/desktop-tx.state"
+TRIAL_PENDING_FILE="$STATE_DIR/desktop-trial.pending"
+DISABLED_FLAG="$STATE_DIR/desktop-candidate.disabled"
+LAST_RECOVERY_FILE="$STATE_DIR/last-desktop-recovery.json"
+RECOVERY_LOG="$STATE_DIR/desktop-recovery.log"
+
+die() {
+  printf 'ohdesktop: %s\n' "$*" >&2
+  exit 1
+}
+
+uptime_ms() {
+  if [ -r /proc/uptime ]; then
+    IFS=' ' read -r up _rest < /proc/uptime || up="0.00"
+    sec="${up%%.*}"
+    frac="${up#*.}"
+    if [ "$sec" = "$up" ]; then frac="00"; fi
+    case "${#frac}" in
+      0) frac="00" ;;
+      1) frac="${frac}0" ;;
+      *) frac=$(printf '%.2s' "$frac") ;;
+    esac
+    sec="${sec:-0}"
+    frac="${frac#0}"
+    frac="${frac:-0}"
+    printf '%d\n' $(( sec * 1000 + frac * 10 ))
+  else
+    printf '0\n'
+  fi
+}
+
+trim_line() {
+  v="$1"
+  cr=$(printf '\r')
+  v="${v%$cr}"
+  # shellcheck disable=SC2086
+  set -- $v
+  printf '%s' "${1:-}"
+}
+
+parse_kv_value() {
+  printf '%s\n' "$2" | sed -n "s/^$1=//p" | head -n 1
+}
+
+atomic_write() {
+  dst="$1"
+  body="$2"
+  mode="${3:-0644}"
+  mkdir -p "$(dirname "$dst")"
+  tmp="${dst}.tmp.$$"
+  printf '%s' "$body" > "$tmp"
+  chmod "$mode" "$tmp"
+  mv -f "$tmp" "$dst"
+}
+
+require_sdk() {
+  [ -x "$OHDEV" ] || die "ohdev runtime missing at $RUNTIME"
+  [ -x "$OHHAP_CTL" ] || die "ohhap-ctl missing at $RUNTIME"
+  [ -d "$OHSDK/sdk/default/openharmony" ] || die "ARM64 OpenHarmony SDK runtime missing at $OHSDK"
+}
+
+project_uid() {
+  meta="$PROJECTS/$PROJ/meta"
+  [ -f "$meta" ] || die "project '$PROJ' not initialized"
+  sed -n 's/^uid=//p' "$meta" | head -n 1
+}
+
+ensure_app_dirs() {
+  uid=$(project_uid)
+  app_dir="$PROJECTS/$PROJ/app"
+  mkdir -p "$app_dir/state" "$app_dir/releases" "$app_dir/preview"
+  chown -R "$uid:$uid" "$app_dir"
+  chmod 0700 "$app_dir" "$app_dir/state" "$app_dir/releases" "$app_dir/preview"
+}
+
+recorded_signer() {
+  f="$PROJECTS/$PROJ/app/signer.sha256"
+  if [ -f "$f" ]; then
+    val=""
+    read -r val < "$f" || true
+    printf '%s' "$val"
+  else
+    printf 'none'
+  fi
+}
+
+bundle_version_name() {
+  b="$1"
+  if ! command -v bm >/dev/null 2>&1; then
+    printf 'unknown'
+    return 0
+  fi
+  dump_tmp="/data/local/tmp/ohdesktop-dump-$$.txt"
+  if bm dump -n "$b" > "$dump_tmp" 2>/dev/null && grep -q '"bundleName"' "$dump_tmp" 2>/dev/null; then
+    ver=$(sed -n 's/.*"versionName"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$dump_tmp" | head -n 1)
+    rm -f "$dump_tmp"
+    printf '%s' "${ver:-1.0.0}"
+  else
+    rm -f "$dump_tmp"
+    printf 'absent'
+  fi
+}
+
+cmd_init() {
+  require_sdk
+  "$OHDEV" init "$PROJ"
+  ensure_app_dirs
+  app_dir="$PROJECTS/$PROJ/app"
+  "$OHHAP_CTL" init "$app_dir" "$PROJ" "$REPO_SANDBOX"
+  if [ ! -d "$PROJECTS/$PROJ/workspace/dev-desktop/.git" ] && [ -d "$DEV_ROOT/sources/dev-desktop.git" ]; then
+    "$OHDEV" exec "$PROJ" -- git clone /sources/dev-desktop.git "$REPO_SANDBOX"
+  fi
+  uid=$(project_uid)
+  mkdir -p "$STATE_DIR"
+  if [ ! -f "$ACTIVE_BUNDLE_FILE" ]; then
+    atomic_write "$ACTIVE_BUNDLE_FILE" "${STABLE_BUNDLE}
+" 0644
+  fi
+  printf 'initialized dev-desktop project (repo=%s, uid=%s)\n' "$REPO_SANDBOX" "$uid"
+}
+
+cmd_prove_recovery() {
+  mkdir -p "$STATE_DIR/desktop-snapshots"
+  stable_ver=$(bundle_version_name "$STABLE_BUNDLE")
+  stable_ok=0
+  if [ "$stable_ver" != "absent" ] && [ "$stable_ver" != "unknown" ]; then
+    stable_ok=1
+  elif [ -d "/data/app/el2/100/base/$STABLE_BUNDLE" ]; then
+    stable_ok=1
+    stable_ver="1.0.0"
+  fi
+
+  rescue_ver=$(bundle_version_name "$RESCUE_BUNDLE")
+  rescue_ok=0
+  rescue_entry="none"
+  if [ "$rescue_ver" != "absent" ] && [ "$rescue_ver" != "unknown" ]; then
+    rescue_ok=1
+    rescue_entry="$RESCUE_BUNDLE"
+  elif [ -d "/data/app/el2/100/base/$RESCUE_BUNDLE" ]; then
+    rescue_ok=1
+    rescue_entry="$RESCUE_BUNDLE"
+  elif command -v uitest >/dev/null 2>&1; then
+    rescue_ok=1
+    rescue_entry="system_home"
+  fi
+
+  cli_ok=0
+  if [ -x "$RUNTIME/bin/ohdesktop" ] || [ -x /data/tools/ohdesktop ]; then
+    cli_ok=1
+  fi
+
+  snap_ok=0
+  if [ -d "$STATE_DIR/desktop-snapshots" ] && [ -w "$STATE_DIR/desktop-snapshots" ]; then
+    snap_ok=1
+  fi
+
+  proved=0
+  if [ "$stable_ok" = "1" ] && [ "$rescue_ok" = "1" ] && [ "$cli_ok" = "1" ] && [ "$snap_ok" = "1" ]; then
+    proved=1
+  fi
+
+  printf 'proved=%s\n' "$proved"
+  printf 'stable_ok=%s\n' "$stable_ok"
+  printf 'stable_bundle=%s\n' "$STABLE_BUNDLE"
+  printf 'stable_version=%s\n' "$stable_ver"
+  printf 'rescue_ok=%s\n' "$rescue_ok"
+  printf 'rescue_entry=%s\n' "$rescue_entry"
+  printf 'cli_ok=%s\n' "$cli_ok"
+  printf 'snapshot_ok=%s\n' "$snap_ok"
+  printf 'recovery_command=%s\n' "/data/tools/ohdesktop recover"
+  [ "$proved" = "1" ]
+}
+
+cmd_test() {
+  require_sdk
+  ensure_app_dirs
+  "$OHDEV" exec "$PROJ" -- sh -eu -c "
+    cd '$REPO_SANDBOX'
+    node --test tests/desktop_model.test.mjs
+  "
+}
+
+cmd_build_and_try() {
+  proposal_id="${1:-}"
+  auth_id="${2:-}"
+  fault_mode="${3:-none}"
+  [ -n "$proposal_id" ] || die "usage: ohdesktop build-and-try <proposal_id> <auth_id> [fault_mode]"
+  [ -n "$auth_id" ] || die "missing explicit system authorization id"
+  if [ -f "$DISABLED_FLAG" ]; then
+    die "candidate activation is disabled (run ohdesktop enable-candidate first)"
+  fi
+
+  require_sdk
+  ensure_app_dirs
+
+  # Mandatory preflight recoverability proof BEFORE touching candidate channel.
+  proof_out=$(cmd_prove_recovery) || die "recoverability proof failed; refusing candidate build/switch"
+  stable_ver=$(parse_kv_value stable_version "$proof_out")
+
+  app_dir="$PROJECTS/$PROJ/app"
+  uid=$(project_uid)
+  stage_rel="staging-$$"
+  stage_host="$app_dir/releases/$stage_rel"
+  build_log="$app_dir/preview/last-build.log"
+
+  "$OHHAP_CTL" tx-begin "$app_dir" "try" "building" "" "$stage_rel"
+
+  if ! "$OHDEV" exec "$PROJ" -- sh -eu -c "
+    cd '$REPO_SANDBOX'
+    echo '=== [1/4] Desktop regression tests (node --test) ==='
+    node --test tests/desktop_model.test.mjs
+
+    echo '=== [2/4] Candidate Dev Desktop ArkUI HAP build (Hvigor ARM64) ==='
+    node /opt/ohsdk/hvigor/hvigor/bin/hvigor.js \
+      --mode module -p product=default -p module=entry@default -p buildMode=debug \
+      assembleHap --no-daemon
+
+    UNSIGNED='$REPO_SANDBOX/entry/build/default/outputs/default/entry-default-unsigned.hap'
+    test -f \"\$UNSIGNED\"
+
+    echo '=== [3/4] Sign candidate desktop HAP on device ==='
+    STAGE='/app/releases/$stage_rel'
+    mkdir -p \"\$STAGE/sign\"
+    TC_LIB='/opt/ohsdk/sdk/default/openharmony/toolchains/lib'
+    SIGNJAR=\"\$TC_LIB/hap-sign-tool.jar\"
+    BUNDLE=\$(node -e 'console.log(JSON.parse(require(\"fs\").readFileSync(\"AppScope/app.json5\",\"utf8\")).app.bundleName)')
+    node -e '
+      const fs = require(\"fs\");
+      const t = JSON.parse(fs.readFileSync(process.argv[1], \"utf8\"));
+      t[\"bundle-info\"][\"bundle-name\"] = process.argv[2];
+      t[\"validity\"][\"not-before\"] = 1700000000;
+      t[\"validity\"][\"not-after\"] = 2050000000;
+      t[\"debug-info\"][\"device-ids\"] = [\"*\"];
+      fs.writeFileSync(process.argv[3], JSON.stringify(t, null, 2));
+      const pems = fs.readFileSync(process.argv[4], \"utf8\").match(/-----BEGIN CERTIFICATE-----[\\s\\S]*?-----END CERTIFICATE-----/g);
+      const leaf = t[\"bundle-info\"][\"development-certificate\"].trim();
+      fs.writeFileSync(process.argv[5], leaf + \"\\n\" + pems[1] + \"\\n\" + pems[0] + \"\\n\");
+    ' \"\$TC_LIB/UnsgnedDebugProfileTemplate.json\" \"\$BUNDLE\" \"\$STAGE/sign/profile.json\" \"\$TC_LIB/OpenHarmonyProfileRelease.pem\" \"\$STAGE/sign/app-chain.cer\"
+
+    java -jar \"\$SIGNJAR\" sign-profile \
+      -keyAlias 'openharmony application profile release' \
+      -signAlg SHA256withECDSA \
+      -mode localSign \
+      -profileCertFile \"\$TC_LIB/OpenHarmonyProfileRelease.pem\" \
+      -inFile \"\$STAGE/sign/profile.json\" \
+      -keystoreFile \"\$TC_LIB/OpenHarmony.p12\" \
+      -outFile \"\$STAGE/sign/profile.p7b\" \
+      -keyPwd 123456 \
+      -keystorePwd 123456
+
+    java -jar \"\$SIGNJAR\" sign-app \
+      -keyAlias 'openharmony application release' \
+      -signAlg SHA256withECDSA \
+      -mode localSign \
+      -appCertFile \"\$STAGE/sign/app-chain.cer\" \
+      -profileFile \"\$STAGE/sign/profile.p7b\" \
+      -inFile \"\$UNSIGNED\" \
+      -keystoreFile \"\$TC_LIB/OpenHarmony.p12\" \
+      -outFile \"\$STAGE/entry-signed.hap\" \
+      -keyPwd 123456 \
+      -keystorePwd 123456 \
+      -signCode 0
+
+    echo '=== [4/4] Verify signed candidate HAP ==='
+    java -jar \"\$SIGNJAR\" verify-app \
+      -inFile \"\$STAGE/entry-signed.hap\" \
+      -outCertChain \"\$STAGE/verify-chain.cer\" \
+      -outProfile \"\$STAGE/verify-profile.p7b\"
+
+    unzip -p \"\$STAGE/entry-signed.hap\" module.json > \"\$STAGE/module.json\"
+    git rev-parse --short=12 HEAD > \"\$STAGE/git.head\" 2>/dev/null || printf 'unknown\n' > \"\$STAGE/git.head\"
+    if [ -n \"\$(git status --porcelain)\" ]; then
+      printf 'true\n' > \"\$STAGE/git.dirty\"
+    else
+      printf 'false\n' > \"\$STAGE/git.dirty\"
+    fi
+  " > "$build_log" 2>&1; then
+    rm -rf "$stage_host"
+    "$OHHAP_CTL" record-error "$app_dir" "candidate desktop test or build failed" || true
+    "$OHHAP_CTL" tx-clear "$app_dir" || true
+    cat "$build_log" >&2 || true
+    die "candidate desktop build or regression test failed; stable desktop untouched"
+  fi
+
+  # Strict candidate-only manifest validation (refuses com.sunfmin.desktop, ghostty, agent, etc.)
+  manifest_kv=$("$OHHAP_CTL" validate-desktop-candidate-manifest "$stage_host/module.json") || {
+    rm -rf "$stage_host"
+    "$OHHAP_CTL" record-error "$app_dir" "candidate manifest validation failed" || true
+    "$OHHAP_CTL" tx-clear "$app_dir" || true
+    die "candidate manifest rejected (only $CANDIDATE_BUNDLE is permitted)"
+  }
+  bundle=$(parse_kv_value bundle "$manifest_kv")
+  ver_code=$(parse_kv_value version_code "$manifest_kv")
+  ver_name=$(parse_kv_value version_name "$manifest_kv")
+  service_flag=$(parse_kv_value service "$manifest_kv")
+
+  signer_sha=$("$OHHAP_CTL" sha256 "$stage_host/verify-chain.cer")
+  expected_signer=$(recorded_signer)
+  "$OHHAP_CTL" check-signer "$expected_signer" "$signer_sha" 1 >/dev/null || {
+    rm -rf "$stage_host"
+    "$OHHAP_CTL" record-error "$app_dir" "candidate signer check failed" || true
+    "$OHHAP_CTL" tx-clear "$app_dir" || true
+    die "candidate signer verification failed"
+  }
+
+  id_line=$("$OHHAP_CTL" next-id "$app_dir" "$stage_host/entry-signed.hap")
+  # shellcheck disable=SC2086
+  set -- $id_line
+  rel_id="$1"
+  hap_sha="$2"
+
+  rel_host="$app_dir/releases/$rel_id"
+  mv "$stage_host" "$rel_host"
+  printf '%s\n' "$hap_sha" > "$rel_host/sha256"
+  printf '%s\n' "$signer_sha" > "$rel_host/signer.sha256"
+  chown -R "$uid:$uid" "$rel_host"
+
+  # Write pre-switch snapshot & atomic tx state before touching BMS or active desktop routing.
+  snap_path="$STATE_DIR/desktop-snapshots/${rel_id}.json"
+  mkdir -p "$(dirname "$snap_path")"
+  cat > "${snap_path}.tmp.$$" <<EOF
+{
+  "proposal_id": "$proposal_id",
+  "auth_id": "$auth_id",
+  "previous_bundle": "$STABLE_BUNDLE",
+  "previous_version": "$stable_ver",
+  "candidate_bundle": "$CANDIDATE_BUNDLE",
+  "candidate_release": "$rel_id",
+  "candidate_version": "$ver_name",
+  "hap_sha256": "$hap_sha"
+}
+EOF
+  chmod 0600 "${snap_path}.tmp.$$"
+  mv -f "${snap_path}.tmp.$$" "$snap_path"
+
+  cat > "${TX_STATE_FILE}.tmp.$$" <<EOF
+phase=installing
+proposal_id=$proposal_id
+auth_id=$auth_id
+previous_bundle=$STABLE_BUNDLE
+previous_version=$stable_ver
+candidate_release=$rel_id
+candidate_version=$ver_name
+EOF
+  chmod 0644 "${TX_STATE_FILE}.tmp.$$"
+  mv -f "${TX_STATE_FILE}.tmp.$$" "$TX_STATE_FILE"
+
+  # Native on-device BMS install strictly for com.sunfmin.agent.candidate (never touches stable!).
+  tmp_hap="/data/local/tmp/ohdesktop-${rel_id}-$$.hap"
+  cp "$rel_host/entry-signed.hap" "$tmp_hap"
+  chmod 0644 "$tmp_hap"
+  bm_out="/data/local/tmp/ohdesktop-bm-$$.out"
+  if bm dump -n "$CANDIDATE_BUNDLE" >/dev/null 2>&1; then
+    bm install -r -d -p "$tmp_hap" > "$bm_out" 2>&1 || true
+  else
+    bm install -p "$tmp_hap" > "$bm_out" 2>&1 || true
+  fi
+  rm -f "$tmp_hap"
+
+  if ! "$OHHAP_CTL" check-bm-install "$service_flag" "$bm_out" >/dev/null; then
+    err=$(cat "$bm_out" 2>/dev/null || true)
+    rm -f "$bm_out" "$TX_STATE_FILE"
+    "$OHHAP_CTL" record-error "$app_dir" "bm install rejected candidate" || true
+    "$OHHAP_CTL" tx-clear "$app_dir" || true
+    die "bm install rejected candidate desktop: $err"
+  fi
+  rm -f "$bm_out"
+
+  post_dump="/data/local/tmp/ohdesktop-post-$$.dump"
+  bm dump -n "$CANDIDATE_BUNDLE" > "$post_dump" 2>&1 || {
+    rm -f "$post_dump" "$TX_STATE_FILE"
+    die "bm dump failed for $CANDIDATE_BUNDLE after install"
+  }
+  "$OHHAP_CTL" check-bm-dump "$CANDIDATE_BUNDLE" "$post_dump" >/dev/null || {
+    rm -f "$post_dump" "$TX_STATE_FILE"
+    die "bm dump verification failed for $CANDIDATE_BUNDLE"
+  }
+  rm -f "$post_dump"
+
+  printf '%s\n' "$signer_sha" > "$app_dir/signer.sha256"
+  git_head="unknown"
+  if [ -f "$rel_host/git.head" ]; then read -r git_head < "$rel_host/git.head" || git_head="unknown"; fi
+  git_dirty="false"
+  if [ -f "$rel_host/git.dirty" ]; then read -r git_dirty < "$rel_host/git.dirty" || git_dirty="false"; fi
+  has_stable=$("$OHHAP_CTL" get "$app_dir" stable 2>/dev/null || true)
+  as_cand=0
+  if [ -n "$has_stable" ]; then as_cand=1; fi
+  "$OHHAP_CTL" commit-release "$app_dir" "$rel_id" "$as_cand" "$git_head" "$git_dirty" "$bundle" "$ver_code" "$ver_name" "$signer_sha" >/dev/null
+  "$OHHAP_CTL" tx-clear "$app_dir" || true
+  "$OHHAP_CTL" write-scene "$app_dir" "$uid" "$bundle" "$ver_code" "$ver_name" "$signer_sha" "0" "$CANDIDATE_BUNDLE"
+
+  # Mark trial active & pending verification (cleared once candidate sends healthy heartbeat).
+  cat > "${TRIAL_PENDING_FILE}.tmp.$$" <<EOF
+release=$rel_id
+version=$ver_name
+previous_version=$stable_ver
+proposal_id=$proposal_id
+EOF
+  chmod 0644 "${TRIAL_PENDING_FILE}.tmp.$$"
+  mv -f "${TRIAL_PENDING_FILE}.tmp.$$" "$TRIAL_PENDING_FILE"
+  atomic_write "$ACTIVE_BUNDLE_FILE" "${CANDIDATE_BUNDLE}
+" 0644
+  rm -f "$TX_STATE_FILE"
+
+  # Ensure ohagentd binds candidate socket immediately (poll loop checks every 500ms).
+  sleep 1
+
+  # Launch candidate Dev Desktop (optionally with isolated test fault parameter).
+  if command -v aa >/dev/null 2>&1; then
+    if [ "$fault_mode" = "crash" ] || [ "$fault_mode" = "hang" ]; then
+      aa force-stop "$CANDIDATE_BUNDLE" >/dev/null 2>&1 || true
+      aa start -b "$CANDIDATE_BUNDLE" -a EntryAbility -u 100 \
+        --ps entry trial \
+        --ps candidateRelease "$rel_id" \
+        --ps simulateFault "$fault_mode" >/dev/null 2>&1 || true
+    else
+      aa force-stop "$CANDIDATE_BUNDLE" >/dev/null 2>&1 || true
+      aa start -b "$CANDIDATE_BUNDLE" -a EntryAbility -u 100 \
+        --ps entry trial \
+        --ps candidateRelease "$rel_id" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  printf 'release_id=%s\n' "$rel_id"
+  printf 'bundle=%s\n' "$CANDIDATE_BUNDLE"
+  printf 'version_name=%s\n' "$ver_name"
+  printf 'version_code=%s\n' "$ver_code"
+  printf 'hap_sha256=%s\n' "$hap_sha"
+  printf 'signer_sha256=%s\n' "$signer_sha"
+  printf 'stable_version=%s\n' "$stable_ver"
+}
+
+cmd_recover() {
+  reason="manual_rescue"
+  no_launch=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --reason)
+        shift
+        reason="${1:-manual_rescue}"
+        ;;
+      --no-launch)
+        no_launch=1
+        ;;
+    esac
+    shift || true
+  done
+
+  t0=$(uptime_ms)
+  mkdir -p "$STATE_DIR"
+
+  from_bundle="$STABLE_BUNDLE"
+  if [ -f "$ACTIVE_BUNDLE_FILE" ]; then
+    IFS= read -r from_bundle < "$ACTIVE_BUNDLE_FILE" || from_bundle="$STABLE_BUNDLE"
+    from_bundle=$(trim_line "$from_bundle")
+  fi
+  from_ver=$(bundle_version_name "$CANDIDATE_BUNDLE")
+  if [ -f "$TRIAL_PENDING_FILE" ]; then
+    tv=$(sed -n 's/^release=//p' "$TRIAL_PENDING_FILE" | head -n 1)
+    if [ -n "$tv" ]; then from_ver="${from_ver} (${tv})"; fi
+  elif [ -f "$TX_STATE_FILE" ]; then
+    tv=$(sed -n 's/^candidate_release=//p' "$TX_STATE_FILE" | head -n 1)
+    if [ -n "$tv" ]; then from_ver="${from_ver} (${tv})"; fi
+  fi
+
+  # 1. Stop any bad/hung candidate immediately without entering it.
+  if command -v aa >/dev/null 2>&1; then
+    aa force-stop "$CANDIDATE_BUNDLE" >/dev/null 2>&1 || true
+  fi
+
+  # 2. Clear dirty transaction / pending trial flags and restore verified stable routing.
+  rm -f "$TX_STATE_FILE" "$TRIAL_PENDING_FILE"
+  atomic_write "$ACTIVE_BUNDLE_FILE" "${STABLE_BUNDLE}
+" 0644
+
+  # 3. Verify stable Dev Desktop or fall back to independent Rescue Home.
+  to_bundle="$STABLE_BUNDLE"
+  to_ver=$(bundle_version_name "$STABLE_BUNDLE")
+  launched="none"
+  if [ "$no_launch" = "0" ] && command -v aa >/dev/null 2>&1; then
+    if aa start -b "$STABLE_BUNDLE" -a EntryAbility -u 100 --ps entry recovery --ps recoveryReason "$reason" >/dev/null 2>&1; then
+      launched="$STABLE_BUNDLE"
+    elif aa start -b "$RESCUE_BUNDLE" -a EntryAbility -u 100 >/dev/null 2>&1; then
+      to_bundle="$RESCUE_BUNDLE"
+      to_ver=$(bundle_version_name "$RESCUE_BUNDLE")
+      launched="$RESCUE_BUNDLE"
+    else
+      uitest uiInput keyEvent Home >/dev/null 2>&1 || true
+      to_bundle="system_home"
+      to_ver="system"
+      launched="system_home"
+    fi
+  fi
+
+  # 4. Verify user projects and accounts remained intact.
+  projects_intact="false"
+  if [ -d "$PROJECTS" ]; then projects_intact="true"; fi
+  auth_intact="false"
+  if [ -d "$AUTH_DIR" ]; then auth_intact="true"; fi
+
+  t1=$(uptime_ms)
+  dur_ms=$(( t1 - t0 ))
+  if [ "$dur_ms" -lt 0 ]; then dur_ms=0; fi
+  rec_cmd="/data/tools/ohdesktop recover --reason $reason"
+
+  cat > "${LAST_RECOVERY_FILE}.tmp.$$" <<EOF
+{
+  "reason": "$reason",
+  "from_bundle": "$from_bundle",
+  "from_version": "$from_ver",
+  "to_bundle": "$to_bundle",
+  "to_version": "$to_ver",
+  "launched": "$launched",
+  "recovery_command": "$rec_cmd",
+  "duration_ms": $dur_ms,
+  "entered_bad_desktop": false,
+  "projects_intact": $projects_intact,
+  "auth_intact": $auth_intact
+}
+EOF
+  chmod 0644 "${LAST_RECOVERY_FILE}.tmp.$$"
+  mv -f "${LAST_RECOVERY_FILE}.tmp.$$" "$LAST_RECOVERY_FILE"
+
+  printf '[%sms] recover reason=%s from=%s to=%s(%s) dur=%sms cmd=%s\n' \
+    "$t1" "$reason" "$from_ver" "$to_bundle" "$to_ver" "$dur_ms" "$rec_cmd" >> "$RECOVERY_LOG" 2>/dev/null || true
+
+  printf 'recovered=1\n'
+  printf 'reason=%s\n' "$reason"
+  printf 'from_version=%s\n' "$from_ver"
+  printf 'to_bundle=%s\n' "$to_bundle"
+  printf 'to_version=%s\n' "$to_ver"
+  printf 'recovery_command=%s\n' "$rec_cmd"
+  printf 'duration_ms=%s\n' "$dur_ms"
+  printf 'projects_intact=%s\n' "$projects_intact"
+  printf 'auth_intact=%s\n' "$auth_intact"
+}
+
+cmd_rollback() {
+  cmd_recover --reason manual_undo "$@"
+}
+
+cmd_disable_candidate() {
+  mkdir -p "$STATE_DIR"
+  atomic_write "$DISABLED_FLAG" "disabled\n" 0644
+  cmd_recover --reason candidate_disabled "$@"
+  printf 'candidate activation disabled (Undo); verified stable desktop active and dev-desktop edits preserved\n'
+}
+
+cmd_enable_candidate() {
+  rm -f "$DISABLED_FLAG"
+  printf 'candidate desktop channel enabled (still requires separate system authorization per change)\n'
+}
+
+cmd_status() {
+  active="$STABLE_BUNDLE"
+  if [ -f "$ACTIVE_BUNDLE_FILE" ]; then
+    IFS= read -r active < "$ACTIVE_BUNDLE_FILE" || active="$STABLE_BUNDLE"
+    active=$(trim_line "$active")
+  fi
+  disabled="false"
+  if [ -f "$DISABLED_FLAG" ]; then disabled="true"; fi
+  tx_dirty="false"
+  if [ -f "$TX_STATE_FILE" ]; then tx_dirty="true"; fi
+  trial_pending="false"
+  if [ -f "$TRIAL_PENDING_FILE" ]; then trial_pending="true"; fi
+  printf 'active_bundle=%s\n' "$active"
+  printf 'candidate_disabled=%s\n' "$disabled"
+  printf 'tx_dirty=%s\n' "$tx_dirty"
+  printf 'trial_pending=%s\n' "$trial_pending"
+  printf 'stable_version=%s\n' "$(bundle_version_name "$STABLE_BUNDLE")"
+  printf 'candidate_version=%s\n' "$(bundle_version_name "$CANDIDATE_BUNDLE")"
+  if [ -f "$LAST_RECOVERY_FILE" ]; then
+    printf 'last_recovery_file=%s\n' "$LAST_RECOVERY_FILE"
+  fi
+}
+
+sub="${1:-status}"
+shift || true
+case "$sub" in
+  init) cmd_init "$@" ;;
+  prove-recovery) cmd_prove_recovery "$@" ;;
+  test) cmd_test "$@" ;;
+  build-and-try) cmd_build_and_try "$@" ;;
+  recover) cmd_recover "$@" ;;
+  rollback) cmd_rollback "$@" ;;
+  disable-candidate) cmd_disable_candidate "$@" ;;
+  enable-candidate) cmd_enable_candidate "$@" ;;
+  status) cmd_status "$@" ;;
+  *)
+    printf 'Usage: ohdesktop {init|prove-recovery|test|build-and-try|recover|rollback|disable-candidate|enable-candidate|status}\n' >&2
+    exit 2
+    ;;
+esac

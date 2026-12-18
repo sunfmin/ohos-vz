@@ -18,6 +18,7 @@ static void test_bundle_validation_and_protection(void) {
     assert(ohhap_is_protected_bundle("com.sunfmin.ghostty"));
     assert(ohhap_is_protected_bundle("com.sunfmin.preview"));
     assert(ohhap_is_protected_bundle("com.sunfmin.agent"));
+    assert(ohhap_is_protected_bundle("com.sunfmin.agent.candidate"));
     assert(!ohhap_is_protected_bundle("com.sunfmin.ohoslab"));
 }
 
@@ -58,6 +59,20 @@ static void test_manifest_validation(void) {
         "{\"app\":{\"bundleName\":\"com.test.svc\"},\"module\":{\"type\":\"entry\",\"extensionAbilities\":[{\"type\":\"service\"}]}}";
     assert(ohhap_parse_module_json(with_service, &m, reason));
     assert(m.has_service_extension);
+
+    // Ordinary HAP workflow must also reject candidate desktop bundle.
+    const char *ordinary_cand =
+        "{\"app\":{\"bundleName\":\"com.sunfmin.agent.candidate\",\"versionCode\":2000001},\"module\":{\"type\":\"entry\",\"mainElement\":\"EntryAbility\"}}";
+    assert(!ohhap_parse_module_json(ordinary_cand, &m, reason));
+
+    // Separate desktop candidate validator ONLY permits com.sunfmin.agent.candidate.
+    assert(ohhap_parse_desktop_candidate_manifest(ordinary_cand, &m, reason));
+    assert(strcmp(m.bundle, "com.sunfmin.agent.candidate") == 0);
+    assert(!ohhap_parse_desktop_candidate_manifest(protected_desktop, &m, reason));
+    assert(!ohhap_parse_desktop_candidate_manifest(protected_ghostty, &m, reason));
+    const char *stable_agent =
+        "{\"app\":{\"bundleName\":\"com.sunfmin.agent\",\"versionCode\":1},\"module\":{\"type\":\"entry\",\"mainElement\":\"EntryAbility\"}}";
+    assert(!ohhap_parse_desktop_candidate_manifest(stable_agent, &m, reason));
 }
 
 static void test_signature_and_bm_policies(void) {

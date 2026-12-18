@@ -13,6 +13,8 @@ PID_FILE="$STATE_DIR/ohagentd.pid"
 LOG_FILE="$STATE_DIR/ohagentd.log"
 APP_SOCK="${OHAGENT_APP_SOCK:-/data/app/el2/100/base/com.sunfmin.agent/haps/entry/files/agent.sock}"
 APP_PREVIEW_SOCK="${OHAGENT_APP_PREVIEW_SOCK:-/data/app/el2/100/base/com.sunfmin.agent/haps/entry/files/preview.sock}"
+CAND_APP_SOCK="${OHAGENT_CAND_APP_SOCK:-/data/app/el2/100/base/com.sunfmin.agent.candidate/haps/entry/files/agent.sock}"
+CAND_PREVIEW_SOCK="${OHAGENT_CAND_PREVIEW_SOCK:-/data/app/el2/100/base/com.sunfmin.agent.candidate/haps/entry/files/preview.sock}"
 PREVIEW_SOCK="${OHAGENT_PREVIEW_SOCK:-/data/app/el2/100/base/com.sunfmin.preview/haps/entry/files/agent.sock}"
 CAPTURE_SOCK="${OHAGENT_CAPTURE_SOCK:-/data/app/el2/100/base/com.sunfmin.capture/haps/entry/files/agent.sock}"
 SPEECH_RT="$RUNTIME/speech"
@@ -43,6 +45,8 @@ cmd_start() {
     --socket "$STATE_DIR/control.sock" \
     --app-socket "$APP_SOCK" \
     --agent-preview-socket "$APP_PREVIEW_SOCK" \
+    --candidate-app-socket "$CAND_APP_SOCK" \
+    --candidate-preview-socket "$CAND_PREVIEW_SOCK" \
     --preview-socket "$PREVIEW_SOCK" \
     --capture-socket "$CAPTURE_SOCK" \
     --whisper-bin "$SPEECH_RT/bin/whisper-cli" \
@@ -52,6 +56,7 @@ cmd_start() {
     --auth-dir "$AUTH_DIR" \
     --ohdev-enter "$RUNTIME/bin/ohdev-enter" \
     --ohapp-bin "$RUNTIME/bin/ohapp" \
+    --ohdesktop-bin "$RUNTIME/bin/ohdesktop" \
     --codex-bin /opt/codex/bin/codex \
     >"$LOG_FILE" 2>&1 &
   echo $! > "$PID_FILE"
@@ -79,7 +84,7 @@ cmd_stop() {
     fi
     rm -f "$PID_FILE"
   fi
-  rm -f "$STATE_DIR/control.sock" "$APP_SOCK" "$APP_PREVIEW_SOCK" "$PREVIEW_SOCK" "$CAPTURE_SOCK"
+  rm -f "$STATE_DIR/control.sock" "$APP_SOCK" "$APP_PREVIEW_SOCK" "$CAND_APP_SOCK" "$CAND_PREVIEW_SOCK" "$PREVIEW_SOCK" "$CAPTURE_SOCK"
   printf 'ohagentd stopped\n'
 }
 

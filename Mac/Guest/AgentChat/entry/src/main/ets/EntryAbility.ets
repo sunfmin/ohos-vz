@@ -3,7 +3,16 @@ import { BusinessError } from '@kit.BasicServicesKit'
 import { window } from '@kit.ArkUI'
 
 export default class EntryAbility extends UIAbility {
+  private shouldSimulateCrash: boolean = false
+
+  private currentBundle(): string {
+    return this.context.abilityInfo?.bundleName ?? this.context.applicationInfo?.name ?? 'com.sunfmin.agent'
+  }
+
   private applyWant(want: Want): void {
+    const bundle = this.currentBundle()
+    AppStorage.setOrCreate('currentBundleName', bundle)
+
     const theme = want.parameters?.['theme']
     if (theme === 'dark' || theme === 'light') {
       AppStorage.setOrCreate('forcedTheme', theme)
@@ -46,6 +55,41 @@ export default class EntryAbility extends UIAbility {
     if (openApps === 'yes' || openApps === 'no') {
       AppStorage.setOrCreate('requestedApps', openApps)
     }
+    const openSelfMod = want.parameters?.['openSelfMod']
+    if (openSelfMod === 'yes' || openSelfMod === 'no') {
+      AppStorage.setOrCreate('requestedSelfMod', openSelfMod)
+    }
+    const selfModSelect = want.parameters?.['selfModSelect']
+    if (selfModSelect === 'yes' || selfModSelect === 'no') {
+      AppStorage.setOrCreate('requestedSelfModSelect', selfModSelect)
+    }
+    const candRel = want.parameters?.['candidateRelease']
+    if (typeof candRel === 'string' && candRel.length > 0) {
+      AppStorage.setOrCreate('requestedCandidateRelease', candRel)
+    }
+    const recReason = want.parameters?.['recoveryReason']
+    if (typeof recReason === 'string' && recReason.length > 0) {
+      AppStorage.setOrCreate('requestedRecoveryReason', recReason)
+    }
+
+    // Isolated fault injection strictly limited to candidate channel testing (never stable).
+    const fault = want.parameters?.['simulateFault']
+    if (bundle === 'com.sunfmin.agent.candidate') {
+      if (fault === 'crash') {
+        this.shouldSimulateCrash = true
+        AppStorage.setOrCreate('simulateCandidateHang', false)
+      } else if (fault === 'hang') {
+        this.shouldSimulateCrash = false
+        AppStorage.setOrCreate('simulateCandidateHang', true)
+      } else if (fault === 'none') {
+        this.shouldSimulateCrash = false
+        AppStorage.setOrCreate('simulateCandidateHang', false)
+      }
+    } else {
+      this.shouldSimulateCrash = false
+      AppStorage.setOrCreate('simulateCandidateHang', false)
+    }
+
     AppStorage.setOrCreate('wantRevision', Date.now())
   }
 
@@ -57,6 +101,9 @@ export default class EntryAbility extends UIAbility {
 
   onNewWant(want: Want): void {
     this.applyWant(want)
+    if (this.shouldSimulateCrash) {
+      this.context.terminateSelf().catch(() => {})
+    }
   }
 
   onConfigurationUpdate(newConfig: Configuration): void {
@@ -65,6 +112,11 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageCreate(stage: window.WindowStage): void {
+    if (this.shouldSimulateCrash) {
+      // Simulate candidate startup crash before UI mounts or sends startup heartbeat.
+      this.context.terminateSelf().catch(() => {})
+      return
+    }
     stage.loadContent('Home').catch((error: BusinessError) => {
       console.error('Cannot load Dev Desktop Home: ' + error.code)
     })

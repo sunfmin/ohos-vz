@@ -272,9 +272,44 @@ ensure_ghostty() {
   sh "$GHOSTTY_DIR/start" >>"$BOOT_LOG" 2>&1 || log_line "ghostty start failed"
 }
 
+ensure_desktop_recovery() {
+  is_boot="${1:-0}"
+  if [ "$is_boot" != "1" ]; then return 0; fi
+  if [ ! -x "$RUNTIME/bin/ohdesktop" ]; then return 0; fi
+  if [ -f "$STATE_DIR/desktop-tx.state" ] || [ -f "$STATE_DIR/desktop-trial.pending" ]; then
+    log_line "recovering interrupted/unverified desktop candidate update on cold boot"
+    "$RUNTIME/bin/ohdesktop" recover --reason update_interrupted >>"$BOOT_LOG" 2>&1 || true
+  fi
+}
+
 launch_home_if_autonomous() {
   if [ ! -f "$AUTONOMOUS_FLAG" ]; then return 0; fi
   if ! command -v aa >/dev/null 2>&1; then return 0; fi
+  if [ ! -f "$STATE_DIR/dev-desktop.disabled" ] && [ -f "$STATE_DIR/dev-desktop.mode" ]; then
+    dmode=""
+    IFS= read -r dmode < "$STATE_DIR/dev-desktop.mode" || dmode=""
+    dmode=$(trim_line "$dmode")
+    if [ "$dmode" = "dev" ]; then
+      target_bundle="com.sunfmin.agent"
+      if [ ! -f "$STATE_DIR/desktop-candidate.disabled" ] && [ ! -f "$STATE_DIR/desktop-tx.state" ] && [ -f "$STATE_DIR/desktop-active.bundle" ]; then
+        cand_b=""
+        IFS= read -r cand_b < "$STATE_DIR/desktop-active.bundle" || cand_b=""
+        cand_b=$(trim_line "$cand_b")
+        if [ "$cand_b" = "com.sunfmin.agent.candidate" ]; then
+          target_bundle="com.sunfmin.agent.candidate"
+        fi
+      fi
+      if [ -d "/data/app/el2/100/base/$target_bundle" ]; then
+        if aa start -a EntryAbility -b "$target_bundle" -u 100 >>"$BOOT_LOG" 2>&1; then
+          return 0
+        fi
+        if [ "$target_bundle" = "com.sunfmin.agent.candidate" ] && [ -x "$RUNTIME/bin/ohdesktop" ]; then
+          "$RUNTIME/bin/ohdesktop" recover --reason boot_launch_failed >>"$BOOT_LOG" 2>&1 || true
+          return 0
+        fi
+      fi
+    fi
+  fi
   if [ -d /data/app/el2/100/base/com.sunfmin.desktop ]; then
     aa start -a EntryAbility -b com.sunfmin.desktop -u 100 >>"$BOOT_LOG" 2>&1 || true
   elif [ -d /data/app/el2/100/base/com.sunfmin.agent ]; then
@@ -389,6 +424,7 @@ cmd_boot() {
   enforce_autonomous_isolation
   cmd_sync_dns
   cleanup_stale_staging
+  ensure_desktop_recovery 1
   ensure_agentd
   ensure_active_preview 1
   ensure_ghostty

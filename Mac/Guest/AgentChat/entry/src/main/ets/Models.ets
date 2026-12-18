@@ -1,3 +1,5 @@
+import { SortableTaskItem } from './DesktopTaskSort'
+
 export interface AuthInfo {
   configured: boolean
   method: string
@@ -290,7 +292,7 @@ export interface CoordinatorCounts {
   pending_handoffs: number
 }
 
-export interface CoordinatorTaskCard {
+export interface CoordinatorTaskCard extends SortableTaskItem {
   task_id: string
   title: string
   goal: string
@@ -710,6 +712,8 @@ export interface DesktopStateResponse {
   network_offline?: boolean
   active_pty?: ActivePtyInfo
   preview?: PreviewInfoItem
+  desktop_self_update?: DesktopSelfUpdateStateItem
+  desktop_controls?: DesktopControlTargetItem[]
 }
 
 export interface WorkspaceFileItem {
@@ -787,4 +791,117 @@ export interface ShortcutHintItem {
   title: string
   desc: string
   action: string
+}
+
+export interface DesktopNormRect {
+  nx: number
+  ny: number
+  nw: number
+  nh: number
+}
+
+export interface DesktopControlTargetItem {
+  id: string
+  label: string
+  description: string
+  source_file: string
+  source_line: number
+  norm_rect: DesktopNormRect
+}
+
+export interface DesktopRecoverabilityProofItem {
+  proved: boolean
+  stable_ok: boolean
+  stable_bundle: string
+  stable_version: string
+  rescue_ok: boolean
+  rescue_entry: string
+  cli_ok: boolean
+  snapshot_ok: boolean
+  recovery_command: string
+  checked_at: number
+}
+
+export interface DesktopRecoveryEventItem {
+  event_id: string
+  reason: string
+  from_bundle: string
+  from_version: string
+  to_bundle: string
+  to_version: string
+  recovery_command: string
+  duration_ms: number
+  entered_bad_desktop: boolean
+  projects_intact: boolean
+  auth_intact: boolean
+  timestamp_ms: number
+}
+
+export interface DesktopUpdateProposalItem {
+  proposal_id: string
+  status: string
+  trigger_source: string
+  prompt: string
+  control_id: string
+  control_label: string
+  source_file: string
+  source_line: number
+  selection_summary: string
+  diff_text: string
+  diff_sha256: string
+  changed_files: string[]
+  risks: string[]
+  test_passed: boolean
+  test_exit_code: number
+  test_summary: string
+  proof: DesktopRecoverabilityProofItem
+  auth_request_id: string
+  auth_status: string
+  auth_expires_at: number
+  auth_reason: string
+  candidate_release: string
+  candidate_version: string
+  candidate_sha256: string
+  trial_nonce: string
+  model_summary: string
+  created_at: number
+  updated_at: number
+}
+
+export interface DesktopSelfUpdateStateItem {
+  active_channel: string
+  active_bundle: string
+  stable_bundle: string
+  stable_version: string
+  candidate_bundle: string
+  candidate_release: string
+  candidate_version: string
+  kept_release: string
+  candidate_disabled: boolean
+  trial_pending: boolean
+  first_frame_ok: boolean
+  last_error: string
+  last_proof: DesktopRecoverabilityProofItem
+  proposal: DesktopUpdateProposalItem
+  last_recovery: DesktopRecoveryEventItem
+  recovery_history: DesktopRecoveryEventItem[]
+  updated_at: number
+}
+
+export interface DesktopSelfUpdateResponse {
+  ok: boolean
+  error?: string
+  error_code?: string
+  desktop_self_update?: DesktopSelfUpdateStateItem
+  controls?: DesktopControlTargetItem[]
+  proposal?: DesktopUpdateProposalItem
+  proof?: DesktopRecoverabilityProofItem
+  recovery?: DesktopRecoveryEventItem
+  projects_intact?: boolean
+  auth_intact?: boolean
+  release_id?: string
+  version_name?: string
+  accepted?: boolean
+  triggered?: boolean
+  trigger_reason?: string
 }

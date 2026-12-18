@@ -27,6 +27,7 @@ HERE = Path(__file__).resolve().parent
 MAC_DIR = HERE.parents[1]
 REPO_ROOT = MAC_DIR.parent
 NATIVE_ARKUI_SRC = HERE / "native-arkui"
+AGENT_CHAT_SRC = HERE.parent / "AgentChat"
 
 OPENHARMONY_TAG = "OpenHarmony-v7.0-Release"
 ALPINE_ROOTS = ("nodejs", "openjdk17-jre-headless", "zip", "unzip")
@@ -119,6 +120,160 @@ def build_native_arkui_bare_repo(dest_bare: Path) -> None:
         subprocess.run(["git", "-C", str(work), "add", "."], check=True, env=env)
         subprocess.run(
             ["git", "-C", str(work), "commit", "-m", "Initial native-arkui OpenHarmony application"],
+            check=True,
+            env=env,
+            stdout=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["git", "clone", "--bare", str(work), str(dest_bare)],
+            check=True,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def build_dev_desktop_bare_repo(dest_bare: Path, agentclient_so: Path | None = None) -> None:
+    """Package owned Dev Desktop source as a standalone OpenHarmony candidate repo."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp) / "dev-desktop"
+        shutil.copytree(
+            AGENT_CHAT_SRC,
+            work,
+            ignore=shutil.ignore_patterns(".hvigor", "build", "oh_modules", ".DS_Store", ".cxx"),
+        )
+        # Remove CMakeLists/cpp source so on-device ARM64 Hvigor builds pure ArkTS with
+        # prebuilt arm64-v8a libagentclient.so without needing x86_64 NDK clang, while
+        # keeping entry/src/main/cpp/types/libagentclient and oh-package-lock.json5 so
+        # Hvigor marks libagentclient.so as isSO=true in pkgContextInfo.json.
+        cpp_types = work / "entry/src/main/cpp/types/libagentclient"
+        oh_mod_dst = work / "entry/oh_modules/libagentclient.so"
+        oh_mod_dst.mkdir(parents=True, exist_ok=True)
+        if cpp_types.is_dir():
+            for f in cpp_types.iterdir():
+                if f.is_file():
+                    shutil.copy2(f, oh_mod_dst / f.name)
+        (work / "entry/src/main/cpp/CMakeLists.txt").unlink(missing_ok=True)
+        (work / "entry/src/main/cpp/agentclient.cpp").unlink(missing_ok=True)
+
+        # Stage prebuilt arm64-v8a native libs (libagentclient.so + libc++_shared.so) when provided.
+        if agentclient_so:
+            libs_dir = work / "entry/libs/arm64-v8a"
+            if agentclient_so.is_dir():
+                libs_dir.mkdir(parents=True, exist_ok=True)
+                for so_file in sorted(agentclient_so.glob("*.so")):
+                    shutil.copy2(so_file, libs_dir / so_file.name)
+            elif agentclient_so.is_file():
+                libs_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(agentclient_so, libs_dir / agentclient_so.name)
+
+        # Retarget candidate manifest strictly to com.sunfmin.agent.candidate (never stable).
+        (work / "AppScope/app.json5").write_text(
+            json.dumps({
+                "app": {
+                    "bundleName": "com.sunfmin.agent.candidate",
+                    "vendor": "sunfmin",
+                    "versionCode": 2000001,
+                    "versionName": "1.0.1",
+                    "icon": "$media:agent",
+                    "label": "$string:app_name",
+                }
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (work / "build-profile.json5").write_text(
+            json.dumps({
+                "app": {
+                    "products": [{
+                        "name": "default",
+                        "compileSdkVersion": "26.0.0",
+                        "compatibleSdkVersion": 24,
+                        "targetSdkVersion": "26.0.0",
+                        "runtimeOS": "OpenHarmony",
+                        "buildOption": {
+                            "strictMode": {
+                                "caseSensitiveCheck": True,
+                                "useNormalizedOHMUrl": True,
+                            }
+                        },
+                    }],
+                    "buildModeSet": [{"name": "debug"}],
+                },
+                "modules": [{
+                    "name": "entry",
+                    "srcPath": "./entry",
+                    "targets": [{"name": "default", "applyToProducts": ["default"]}],
+                }],
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (work / "entry/build-profile.json5").write_text(
+            json.dumps({
+                "apiType": "stageMode",
+                "targets": [{"name": "default"}],
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (work / "entry/oh-package.json5").write_text(
+            json.dumps({
+                "name": "entry",
+                "version": "1.0.1",
+                "description": "OpenHarmony Dev Desktop Candidate Channel",
+                "dependencies": {
+                    "libagentclient.so": "file:./src/main/cpp/types/libagentclient",
+                },
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (work / "entry/src/main/module.json5").write_text(
+            json.dumps({
+                "module": {
+                    "name": "entry",
+                    "type": "entry",
+                    "mainElement": "EntryAbility",
+                    "deviceTypes": ["default", "tablet"],
+                    "deliveryWithInstall": True,
+                    "installationFree": False,
+                    "pages": "$profile:main_pages",
+                    "abilities": [{
+                        "name": "EntryAbility",
+                        "srcEntry": "./ets/EntryAbility.ets",
+                        "icon": "$media:agent",
+                        "label": "$string:app_name",
+                        "startWindowIcon": "$media:agent",
+                        "startWindowBackground": "$color:background",
+                        "exported": True,
+                    }],
+                }
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (work / "hvigor/hvigor-config.json5").write_text(
+            json.dumps({"modelVersion": "26.0.0", "dependencies": {}}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (work / "hvigorfile.ts").write_text(
+            "import { appTasks } from '@ohos/hvigor-ohos-plugin';\nexport default { system: appTasks, plugins: [] };\n",
+            encoding="utf-8",
+        )
+        (work / "entry/hvigorfile.ts").write_text(
+            "import { hapTasks } from '@ohos/hvigor-ohos-plugin';\nexport default { system: hapTasks, plugins: [] };\n",
+            encoding="utf-8",
+        )
+
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "OpenHarmony Dev",
+            "GIT_AUTHOR_EMAIL": "dev@openharmony.local",
+            "GIT_COMMITTER_NAME": "OpenHarmony Dev",
+            "GIT_COMMITTER_EMAIL": "dev@openharmony.local",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+        subprocess.run(["git", "-C", str(work), "init", "-b", "main"], check=True, env=env, stdout=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", str(work), "add", "-f", "."], check=True, env=env)
+        subprocess.run(
+            ["git", "-C", str(work), "commit", "-m", "Initial owned dev-desktop candidate source"],
             check=True,
             env=env,
             stdout=subprocess.DEVNULL,
@@ -267,10 +422,18 @@ cp "$SRC_DIR/runtime/bin/ohhap-ctl" "$RUNTIME/bin/ohhap-ctl"
 cp "$SRC_DIR/runtime/bin/ohhap" "$RUNTIME/bin/ohhap"
 chmod 0755 "$RUNTIME/bin/ohhap-ctl" "$RUNTIME/bin/ohhap"
 ln -sf "$RUNTIME/bin/ohhap" /data/tools/ohhap
+if [ -x "$SRC_DIR/runtime/bin/ohdesktop" ]; then
+  cp "$SRC_DIR/runtime/bin/ohdesktop" "$RUNTIME/bin/ohdesktop"
+  chmod 0755 "$RUNTIME/bin/ohdesktop"
+  ln -sf "$RUNTIME/bin/ohdesktop" /data/tools/ohdesktop
+fi
 
 rm -rf "$OHSDK"
 cp -RP "$SRC_DIR/runtime/ohsdk" "$OHSDK"
 chown -R 0:0 "$OHSDK" "$RUNTIME/bin/ohhap" "$RUNTIME/bin/ohhap-ctl"
+if [ -x "$RUNTIME/bin/ohdesktop" ]; then
+  chown 0:0 "$RUNTIME/bin/ohdesktop"
+fi
 chmod -R a+rX,go-w "$OHSDK"
 
 if [ -d "$RUNTIME/base/usr/share" ] && [ -d "$OHSDK/usr/share/icu" ]; then
@@ -283,6 +446,13 @@ if [ -d "$SRC_DIR/sources/native-arkui.git" ]; then
   cp -RP "$SRC_DIR/sources/native-arkui.git" "$SOURCES/native-arkui.git"
   chown -R 0:0 "$SOURCES/native-arkui.git"
   chmod -R a+rX,go-w "$SOURCES/native-arkui.git"
+fi
+
+if [ -d "$SRC_DIR/sources/dev-desktop.git" ]; then
+  rm -rf "$SOURCES/dev-desktop.git"
+  cp -RP "$SRC_DIR/sources/dev-desktop.git" "$SOURCES/dev-desktop.git"
+  chown -R 0:0 "$SOURCES/dev-desktop.git"
+  chmod -R a+rX,go-w "$SOURCES/dev-desktop.git"
 fi
 
 printf 'installed ARM64 OpenHarmony ArkUI SDK runtime at %s\\n' "$OHSDK"
@@ -338,6 +508,8 @@ def cmd_build(args: argparse.Namespace) -> Path:
         build_static_c(HERE / "ohhap-ctl.c", rt_bin / "ohhap-ctl")
         shutil.copy2(HERE / "ohhap", rt_bin / "ohhap")
         (rt_bin / "ohhap").chmod(0o755)
+        shutil.copy2(HERE / "ohdesktop", rt_bin / "ohdesktop")
+        (rt_bin / "ohdesktop").chmod(0o755)
         shutil.copy2(HERE / "ohapp", rt_bin / "ohapp")
         (rt_bin / "ohapp").chmod(0o755)
 
@@ -420,8 +592,10 @@ def cmd_build(args: argparse.Namespace) -> Path:
         os.symlink("../../hvigor/hvigor", nm_ohos / "hvigor")
         os.symlink("../../hvigor/hvigor-ohos-plugin", nm_ohos / "hvigor-ohos-plugin")
 
-        # Build read-only bare git repo for native-arkui sample app
+        # Build read-only bare git repos for native-arkui sample app and owned dev-desktop candidate
         build_native_arkui_bare_repo(stage / "sources/native-arkui.git")
+        agentclient_so = Path(args.agentclient_so).expanduser() if getattr(args, "agentclient_so", None) else None
+        build_dev_desktop_bare_repo(stage / "sources/dev-desktop.git", agentclient_so=agentclient_so)
 
         write_install_script(stage / "install.sh")
         pack_padded_tar(stage, output_tar)
@@ -452,6 +626,10 @@ def main() -> None:
         help="directory holding static aarch64-linux-musl restool, es2abc, and syscap_tool",
     )
     p_build.add_argument("--fetch", action="store_true", help="allow downloading pinned APKs if missing from cache")
+    p_build.add_argument(
+        "--agentclient-so",
+        help="optional prebuilt arm64-v8a libagentclient.so staged into dev-desktop.git",
+    )
     p_build.set_defaults(func=cmd_build)
 
     args = parser.parse_args()

@@ -3,6 +3,7 @@
 
 #include "agent_policy.h"
 #include "codex_adapter.h"
+#include "desktop_self_update.h"
 #include "dev_desktop.h"
 #include "json.h"
 #include "network_probe.h"
@@ -41,6 +42,7 @@ struct ServiceConfig {
     std::string auth_dir = "/data/dev/auth/codex";
     std::string ohdev_enter_bin = "/data/dev/runtime/bin/ohdev-enter";
     std::string ohapp_bin = "/data/dev/runtime/bin/ohapp";
+    std::string ohdesktop_bin = "/data/dev/runtime/bin/ohdesktop";
     std::string ohdev_guard_bin = "/data/dev/runtime/agent/bin/ohdev-guard";
     std::string codex_bin = "/opt/codex/bin/codex";
     std::string sysfs_root = "/sys";
@@ -89,6 +91,7 @@ public:
           power_store_(cfg_.state_dir, cfg_.sysfs_root),
           policy_store_(cfg_.state_dir),
           system_mgr_(cfg_.dev_root, cfg_.state_dir),
+          desktop_update_mgr_(cfg_.dev_root, cfg_.state_dir, cfg_.auth_dir),
           engine_(engine ? std::move(engine)
                          : std::make_unique<CodexAdapter>(cfg_.ohdev_enter_bin, cfg_.codex_bin)) {
         ensure_dir_recursive(cfg_.state_dir, 0755);
@@ -258,7 +261,26 @@ public:
         if (op == "enqueue_round") return op_enqueue_round(req);
         if (op == "pause_task") return op_pause_task(req);
         if (op == "resume_task") return op_resume_task(req);
+        if (op == "desktop_self_update_status") return op_desktop_self_update_status();
+        if (op == "desktop_self_update_prove_recovery") return op_desktop_self_update_prove_recovery();
+        if (op == "desktop_self_update_prepare") return op_desktop_self_update_prepare(req);
+        if (op == "desktop_self_update_cancel") return op_desktop_self_update_cancel(req);
+        if (op == "desktop_self_update_generate") return op_desktop_self_update_generate(req);
+        if (op == "desktop_self_update_authorize") return op_desktop_self_update_authorize(req);
+        if (op == "desktop_self_update_heartbeat") return op_desktop_self_update_heartbeat(req);
+        if (op == "desktop_self_update_keep") return op_desktop_self_update_keep();
+        if (op == "desktop_self_update_rollback") return op_desktop_self_update_rollback();
+        if (op == "desktop_self_update_recover") return op_desktop_self_update_recover(req);
+        if (op == "desktop_self_update_set_candidate_enabled") return op_desktop_self_update_set_candidate_enabled(req);
+        if (op == "desktop_self_update_check_watchdog") return op_desktop_self_update_check_watchdog(req);
         return error_resp("unknown_op", "未知请求操作: " + op);
+    }
+
+    void tick_desktop_watchdog() {
+        if (desktop_update_in_progress_.load()) return;
+        Json req = Json::object();
+        req["op"] = "desktop_self_update_check_watchdog";
+        (void)op_desktop_self_update_check_watchdog(req);
     }
 
     void wait_idle(const std::string& tid = "") {
@@ -290,6 +312,7 @@ private:
     PowerStateStore power_store_;
     ProjectPolicyStore policy_store_;
     SystemChangeManager system_mgr_;
+    DesktopSelfUpdateManager desktop_update_mgr_;
     std::unique_ptr<EngineAdapter> engine_;
     std::mutex mu_;
     std::map<std::string, TaskState> tasks_;
@@ -308,6 +331,7 @@ private:
     int64_t cancelled_selections_ = 0;
     int64_t cancelled_system_captures_ = 0;
     std::atomic<bool> voice_cancel_flag_{false};
+    std::atomic<bool> desktop_update_in_progress_{false};
 
     mutable std::mutex workers_mu_;
     std::map<std::string, std::shared_ptr<TaskWorker>> workers_;
@@ -6279,6 +6303,9 @@ private:
         pty["last_exit_code"] = sess ? sess->last_exit_code : -1;
         r["active_pty"] = std::move(pty);
         r["preview"] = build_preview_info_locked(proj_name);
+        desktop_update_mgr_.sync_flags_from_disk();
+        r["desktop_self_update"] = desktop_update_mgr_.state().to_json();
+        r["desktop_controls"] = DesktopSelfUpdateManager::controls_json();
         return r;
     }
 
@@ -7461,6 +7488,546 @@ private:
     Json op_resume_task(const Json& req) {
         std::string tid = req.get_string("task_id", active_task_id_);
         return resume_task_internal(tid, "manual");
+    }
+
+    // ---- Authorized Dev Desktop Self-Modification & Independent Recovery ----
+
+    int run_ohdesktop(const std::vector<std::string>& args,
+                      std::string& output_out,
+                      int64_t& elapsed_ms_out) const {
+        auto t0 = std::chrono::steady_clock::now();
+        int pipefd[2];
+        if (::pipe(pipefd) != 0) {
+            output_out = "pipe failed";
+            elapsed_ms_out = 0;
+            return -1;
+        }
+        pid_t pid = ::fork();
+        if (pid < 0) {
+            ::close(pipefd[0]);
+            ::close(pipefd[1]);
+            output_out = "fork failed";
+            elapsed_ms_out = 0;
+            return -1;
+        }
+        if (pid == 0) {
+            ::dup2(pipefd[1], STDOUT_FILENO);
+            ::dup2(pipefd[1], STDERR_FILENO);
+            ::close(pipefd[0]);
+            ::close(pipefd[1]);
+            ::setenv("OHDEV_ROOT", cfg_.dev_root.c_str(), 1);
+            ::setenv("OHAGENT_STATE_DIR", cfg_.state_dir.c_str(), 1);
+            ::setenv("OHAGENT_AUTH_DIR", cfg_.auth_dir.c_str(), 1);
+            std::vector<std::string> full;
+            full.push_back(cfg_.ohdesktop_bin);
+            for (const auto& a : args) full.push_back(a);
+            std::vector<char*> cargv;
+            for (auto& s : full) cargv.push_back(const_cast<char*>(s.c_str()));
+            cargv.push_back(nullptr);
+            ::execvp(cargv[0], cargv.data());
+            std::fprintf(stderr, "exec %s failed: %s\n", cargv[0], std::strerror(errno));
+            _exit(127);
+        }
+        ::close(pipefd[1]);
+        output_out.clear();
+        char buf[4096];
+        for (;;) {
+            ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            if (output_out.size() < 65536) output_out.append(buf, static_cast<size_t>(n));
+        }
+        ::close(pipefd[0]);
+        int st = 0;
+        while (::waitpid(pid, &st, 0) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        elapsed_ms_out = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+        if (WIFEXITED(st)) return WEXITSTATUS(st);
+        if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
+        return -1;
+    }
+
+    static std::string parse_kv_line(const std::string& text, const std::string& key) {
+        std::istringstream iss(text);
+        std::string line;
+        std::string prefix = key + "=";
+        while (std::getline(iss, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind(prefix, 0) == 0) {
+                return line.substr(prefix.size());
+            }
+        }
+        return "";
+    }
+
+    bool candidate_process_is_alive() const {
+        if (cfg_.direct_exec) return true;
+        // Inspect /proc/<pid>/cmdline for com.sunfmin.agent.candidate (zero external shell overhead).
+        DIR* dir = ::opendir("/proc");
+        if (!dir) return true;
+        bool alive = false;
+        while (dirent* ent = ::readdir(dir)) {
+            if (!ent->d_name[0] || !std::isdigit(static_cast<unsigned char>(ent->d_name[0]))) continue;
+            std::string cmd_path = std::string("/proc/") + ent->d_name + "/cmdline";
+            std::ifstream in(cmd_path, std::ios::binary);
+            if (!in) continue;
+            std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (raw.find("com.sunfmin.agent.candidate") != std::string::npos) {
+                alive = true;
+                break;
+            }
+        }
+        ::closedir(dir);
+        return alive;
+    }
+
+    DesktopRecoverabilityProof run_recoverability_proof_locked() {
+        DesktopRecoverabilityProof proof;
+        proof.checked_at = epoch_ms();
+        std::string out;
+        int64_t ms = 0;
+        int rc = -1;
+        if (::access(cfg_.ohdesktop_bin.c_str(), X_OK) == 0) {
+            rc = run_ohdesktop({"prove-recovery"}, out, ms);
+        }
+        if (rc == 0 || !out.empty()) {
+            proof.proved = (parse_kv_line(out, "proved") == "1");
+            proof.stable_ok = (parse_kv_line(out, "stable_ok") == "1");
+            std::string sb = parse_kv_line(out, "stable_bundle");
+            if (!sb.empty()) proof.stable_bundle = sb;
+            std::string sv = parse_kv_line(out, "stable_version");
+            if (!sv.empty()) proof.stable_version = sv;
+            proof.rescue_ok = (parse_kv_line(out, "rescue_ok") == "1");
+            std::string re = parse_kv_line(out, "rescue_entry");
+            if (!re.empty()) proof.rescue_entry = re;
+            proof.cli_ok = (parse_kv_line(out, "cli_ok") == "1");
+            proof.snapshot_ok = (parse_kv_line(out, "snapshot_ok") == "1");
+            std::string cmd = parse_kv_line(out, "recovery_command");
+            if (!cmd.empty()) proof.recovery_command = cmd;
+        }
+        if (proof.stable_ok && !proof.stable_version.empty() && proof.stable_version != "absent") {
+            desktop_update_mgr_.mutable_state().stable_version = proof.stable_version;
+        }
+        desktop_update_mgr_.mutable_state().last_proof = proof;
+        desktop_update_mgr_.save();
+        return proof;
+    }
+
+    void record_desktop_system_audit_locked(const std::string& action_type,
+                                            const std::string& effect,
+                                            const std::string& scope,
+                                            const std::string& reason,
+                                            const std::string& command) {
+        TaskState* task_ptr = (!active_task_id_.empty() && tasks_.count(active_task_id_))
+                                  ? &tasks_[active_task_id_]
+                                  : nullptr;
+        Json a = Json::object();
+        a["timestamp_ms"] = epoch_ms();
+        a["project"] = "dev-desktop";
+        a["project_identity"] = "desktop_candidate_channel";
+        a["task_id"] = task_ptr ? task_ptr->task_id : "";
+        a["action_type"] = action_type;
+        a["category"] = "system_modify";
+        a["category_zh"] = category_label_zh(ActionCategory::SystemModify);
+        a["effect"] = effect;
+        a["rule_source"] = "desktop_candidate_separate";
+        a["scope"] = scope;
+        a["reason"] = reason;
+        a["command"] = Redactor::redact(command);
+        if (task_ptr) {
+            record_audit_locked(task_ptr, task_ptr->policy.project_identity, a);
+            store_.save(*task_ptr);
+        }
+    }
+
+    Json desktop_self_update_envelope_locked() {
+        desktop_update_mgr_.sync_flags_from_disk();
+        Json r = Json::object();
+        r["ok"] = true;
+        r["desktop_self_update"] = desktop_update_mgr_.state().to_json();
+        r["controls"] = DesktopSelfUpdateManager::controls_json();
+        r["projects_intact"] = is_dir(cfg_.dev_root + "/projects");
+        r["auth_intact"] = is_dir(cfg_.auth_dir);
+        return r;
+    }
+
+    Json op_desktop_self_update_status() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return desktop_self_update_envelope_locked();
+    }
+
+    Json op_desktop_self_update_prove_recovery() {
+        std::lock_guard<std::mutex> lk(mu_);
+        DesktopRecoverabilityProof proof = run_recoverability_proof_locked();
+        Json r = desktop_self_update_envelope_locked();
+        r["proof"] = proof.to_json();
+        return r;
+    }
+
+    Json op_desktop_self_update_prepare(const Json& req) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string prompt = trim(req.get_string("prompt"));
+        bool has_sel = req.get_bool("has_selection", false);
+        double x = static_cast<double>(req.get_int("x", 0));
+        double y = static_cast<double>(req.get_int("y", 0));
+        double w = static_cast<double>(req.get_int("w", 0));
+        double h = static_cast<double>(req.get_int("h", 0));
+        double vw = static_cast<double>(req.get_int("viewport_width", 1280));
+        double vh = static_cast<double>(req.get_int("viewport_height", 800));
+        std::string ctrl_id = req.get_string("control_id");
+        if (w > 0.0 && h > 0.0) has_sel = true;
+
+        DesktopRecoverabilityProof proof = run_recoverability_proof_locked();
+        DesktopUpdateProposal prop = desktop_update_mgr_.prepare_proposal(
+            prompt, has_sel, x, y, w, h, vw, vh, ctrl_id, proof);
+
+        Json r = desktop_self_update_envelope_locked();
+        r["proposal"] = prop.to_json();
+        return r;
+    }
+
+    Json op_desktop_self_update_cancel(const Json& req) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string pid = req.get_string("proposal_id");
+        desktop_update_mgr_.cancel_proposal(pid);
+        return desktop_self_update_envelope_locked();
+    }
+
+    Json op_desktop_self_update_generate(const Json& req) {
+        std::string proposal_id;
+        std::string prompt;
+        std::string control_label;
+        std::string source_file;
+        int source_line = 1;
+        std::string model = req.get_string("model");
+        bool skip_model = req.get_bool("skip_model", false);
+        int64_t auth_timeout_ms = req.get_int("auth_timeout_ms", 120000);
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            proposal_id = req.get_string("proposal_id", desktop_update_mgr_.state().proposal.proposal_id);
+            if (proposal_id.empty()) {
+                DesktopRecoverabilityProof pr = run_recoverability_proof_locked();
+                auto created = desktop_update_mgr_.prepare_proposal(
+                    req.get_string("prompt", "给我一个按需确认排序的任务入口"),
+                    false, 0, 0, 0, 0, 1280, 800,
+                    req.get_string("control_id", "coord_task_header"), pr);
+                proposal_id = created.proposal_id;
+            }
+            const auto& cur = desktop_update_mgr_.state().proposal;
+            prompt = trim(req.get_string("prompt", cur.prompt));
+            if (prompt.empty()) prompt = "给我一个按需确认排序的任务入口";
+            control_label = cur.control_label;
+            source_file = cur.source_file;
+            source_line = cur.source_line;
+            desktop_update_mgr_.mutable_state().proposal.status = "generating";
+            desktop_update_mgr_.mutable_state().proposal.prompt = prompt;
+            desktop_update_mgr_.save();
+        }
+
+        // Ensure isolated dev-desktop project exists.
+        std::string proj_name = "dev-desktop";
+        std::string host_ws = cfg_.dev_root + "/projects/" + proj_name + "/workspace";
+        std::string repo_subdir = "dev-desktop";
+        std::string repo_host = host_ws + "/" + repo_subdir;
+        if (!is_dir(repo_host) && ::access(cfg_.ohdesktop_bin.c_str(), X_OK) == 0) {
+            std::string init_out;
+            int64_t init_ms = 0;
+            (void)run_ohdesktop({"init"}, init_out, init_ms);
+        }
+        if (!is_dir(repo_host)) {
+            std::lock_guard<std::mutex> lk(mu_);
+            desktop_update_mgr_.mutable_state().proposal.status = "test_failed";
+            desktop_update_mgr_.mutable_state().last_error = "未找到隔离的自有桌面源码仓库 /workspace/dev-desktop";
+            desktop_update_mgr_.save();
+            return error_resp("desktop_repo_missing", "未找到隔离的自有桌面源码仓库 /workspace/dev-desktop");
+        }
+
+        // Prepare locked-down policy file for the sandboxed AI turn (system_modify strictly deny).
+        std::string pol_dir = cfg_.state_dir + "/desktop-self-update-policy";
+        ensure_dir_recursive(pol_dir, 0755);
+        PolicyConfig dpol = PolicyConfig::default_for(proj_name, "dev-desktop-isolated", repo_host, "main");
+        dpol.rules["system_modify"] = PolicyEffect::Deny;
+        dpol.rules["sensitive_resource"] = PolicyEffect::Deny;
+        dpol.rules["external_write"] = PolicyEffect::Deny;
+        std::string pol_file = pol_dir + "/policy.json";
+        atomic_write_file(pol_file, dpol.to_json().dump() + "\n", 0644);
+        std::string audit_file = cfg_.state_dir + "/desktop-self-update-audit.jsonl";
+
+        std::string model_summary;
+        if (!skip_model) {
+            std::ostringstream fp;
+            fp << "你在隔离的 OpenHarmony 自有开发桌面候选源码仓库（/workspace/dev-desktop，包名 com.sunfmin.agent.candidate）中工作。\n"
+               << "严禁修改 AppScope/app.json5 中的 bundleName，严禁触碰受保护系统组件或执行 bm/aa/ohdesktop。\n"
+               << "用户选中控件：" << control_label << "（" << source_file << ":" << source_line << "）。\n"
+               << "用户需求：" << prompt << "\n"
+               << "请直接修改仓库内自有桌面源码（重点检查 entry/src/main/ets/DesktopTaskSort.ets、entry/src/main/ets/Home.ets 与 tests/desktop_model.test.mjs），"
+               << "实现按需确认排序任务入口：开启时将待确认（waiting_human）任务置顶，关闭时保持默认顺序；并在修改后运行 `node --test tests/desktop_model.test.mjs` 确保全部回归测试通过。";
+
+            EngineTurnRequest er;
+            er.project = proj_name;
+            er.task_id = proposal_id;
+            er.workspace_host_path = host_ws;
+            er.repo_subdir = repo_subdir;
+            er.policy_file = pol_file;
+            er.policy_dir = pol_dir;
+            er.audit_file = audit_file;
+            er.auth_dir = cfg_.auth_dir;
+            er.prompt = fp.str();
+            er.model = model;
+            er.direct_exec = cfg_.direct_exec;
+
+            std::atomic<pid_t> pgid{-1};
+            std::atomic<bool> cancel{false};
+            auto res = engine_->run_turn(er, pgid, cancel, [&](const EngineEvent& ev) {
+                if (ev.type == "message" && !ev.text.empty()) {
+                    model_summary = ev.text;
+                }
+            });
+            if (model_summary.empty()) {
+                model_summary = !res.assistant_text.empty() ? res.assistant_text : res.raw_error;
+            }
+        } else {
+            model_summary = "已读取隔离桌面工作区源码变更并执行设备端回归验证";
+        }
+
+        // Run regression tests inside non-privileged ohdev sandbox.
+        std::string test_out;
+        int64_t test_ms = 0;
+        int test_rc = run_in_project(
+            proj_name, host_ws, repo_subdir, pol_dir, audit_file, proposal_id,
+            {"node", "--test", "tests/desktop_model.test.mjs"},
+            test_out, test_ms, /*guarded=*/false);
+
+        // Collect real git diff and changed files from the isolated repo.
+        std::string diff_out, status_out;
+        int64_t git_ms = 0;
+        (void)run_in_project(proj_name, host_ws, repo_subdir, pol_dir, "", proposal_id,
+                             {"git", "diff", "--no-color"}, diff_out, git_ms, false);
+        (void)run_in_project(proj_name, host_ws, repo_subdir, pol_dir, "", proposal_id,
+                             {"git", "status", "--porcelain"}, status_out, git_ms, false);
+        auto changed_files = parse_git_status_files(status_out);
+
+        std::lock_guard<std::mutex> lk(mu_);
+        DesktopRecoverabilityProof proof = run_recoverability_proof_locked();
+        desktop_update_mgr_.record_generation_result(
+            proposal_id,
+            test_rc == 0,
+            test_rc,
+            Redactor::redact(test_out),
+            Redactor::redact(diff_out),
+            changed_files,
+            Redactor::redact(model_summary),
+            proof,
+            auth_timeout_ms);
+        record_desktop_system_audit_locked(
+            "desktop_proposal_ready",
+            test_rc == 0 ? "ask" : "deny",
+            "com.sunfmin.agent.candidate (独立候选桌面通道)",
+            desktop_update_mgr_.state().proposal.auth_reason,
+            "node --test tests/desktop_model.test.mjs");
+
+        Json r = desktop_self_update_envelope_locked();
+        r["proposal"] = desktop_update_mgr_.state().proposal.to_json();
+        r["test_exit_code"] = test_rc;
+        r["test_elapsed_ms"] = test_ms;
+        return r;
+    }
+
+    Json op_desktop_self_update_authorize(const Json& req) {
+        std::string proposal_id = req.get_string("proposal_id");
+        std::string auth_id = req.get_string("auth_request_id");
+        std::string action = req.get_string("action", "reject");
+        bool explicit_confirm = req.get_bool("explicit_system_confirm", false);
+        bool via_project_policy = req.get_bool("via_project_policy", false);
+        bool via_global_recommended = req.get_bool("via_global_recommended", false);
+        std::string expected_diff_sha = req.get_string("diff_sha256");
+        std::string fault_mode = req.get_string("fault_mode", "none");
+        int64_t startup_timeout_ms = req.get_int("startup_timeout_ms", 15000);
+        int64_t hang_timeout_ms = req.get_int("hang_timeout_ms", 15000);
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (proposal_id.empty()) proposal_id = desktop_update_mgr_.state().proposal.proposal_id;
+            std::string err;
+            if (!desktop_update_mgr_.validate_separate_authorization(
+                    proposal_id, auth_id, action, explicit_confirm,
+                    via_project_policy, via_global_recommended,
+                    expected_diff_sha, epoch_ms(), err)) {
+                record_desktop_system_audit_locked(
+                    "desktop_auth_blocked", "deny",
+                    "com.sunfmin.agent.candidate (独立候选桌面通道)", err,
+                    "authorize:" + action);
+                Json r = error_resp("desktop_auth_denied", err);
+                r["desktop_self_update"] = desktop_update_mgr_.state().to_json();
+                return r;
+            }
+            if (action == "reject" || action == "cancel") {
+                record_desktop_system_audit_locked(
+                    action == "reject" ? "desktop_auth_reject" : "desktop_auth_cancel",
+                    action == "reject" ? "deny" : "cancelled",
+                    "com.sunfmin.agent.candidate (独立候选桌面通道)",
+                    desktop_update_mgr_.state().proposal.auth_reason,
+                    "authorize:" + action);
+                return desktop_self_update_envelope_locked();
+            }
+            record_desktop_system_audit_locked(
+                "desktop_auth_granted", "allow",
+                "com.sunfmin.agent.candidate (独立候选桌面通道)",
+                "用户已单独确认系统级桌面候选授权，开始设备端构建、签名校验与候选通道激活",
+                "ohdesktop build-and-try " + proposal_id + " " + auth_id);
+        }
+
+        // Execute compliant candidate build, sign, manifest/signer check, install, and trial launch.
+        // Hold desktop_update_in_progress_ so background watchdog never treats an active install tx as interrupted.
+        desktop_update_in_progress_.store(true);
+        std::string out;
+        int64_t build_ms = 0;
+        std::vector<std::string> args = {"build-and-try", proposal_id, auth_id};
+        if (fault_mode == "crash" || fault_mode == "hang") args.push_back(fault_mode);
+        int rc = run_ohdesktop(args, out, build_ms);
+        desktop_update_in_progress_.store(false);
+
+        std::lock_guard<std::mutex> lk(mu_);
+        if (rc != 0) {
+            desktop_update_mgr_.mark_build_failed(Redactor::redact(out));
+            record_desktop_system_audit_locked(
+                "desktop_candidate_build_failed", "deny",
+                "com.sunfmin.agent.candidate",
+                "候选桌面构建或校验失败，已拦截切换并保持稳定桌面运行",
+                "ohdesktop build-and-try");
+            Json r = error_resp("desktop_build_failed", "候选桌面构建或校验失败，已保持稳定桌面：" + Redactor::redact(out));
+            r["build_elapsed_ms"] = build_ms;
+            r["desktop_self_update"] = desktop_update_mgr_.state().to_json();
+            return r;
+        }
+
+        std::string rel_id = parse_kv_line(out, "release_id");
+        std::string ver_name = parse_kv_line(out, "version_name");
+        std::string hap_sha = parse_kv_line(out, "hap_sha256");
+        if (rel_id.empty()) rel_id = "rel-cand-0001";
+        if (ver_name.empty()) ver_name = "1.0.1";
+        desktop_update_mgr_.mark_trial_started(
+            rel_id, ver_name, hap_sha, boot_id_, startup_timeout_ms, hang_timeout_ms);
+
+        Json r = desktop_self_update_envelope_locked();
+        r["build_elapsed_ms"] = build_ms;
+        r["release_id"] = rel_id;
+        r["version_name"] = ver_name;
+        return r;
+    }
+
+    Json op_desktop_self_update_heartbeat(const Json& req) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string bundle = req.get_string("bundle", "com.sunfmin.agent.candidate");
+        std::string rel = req.get_string("release_id");
+        bool accepted = desktop_update_mgr_.record_heartbeat(bundle, rel, epoch_ms());
+        Json r = desktop_self_update_envelope_locked();
+        r["accepted"] = accepted;
+        return r;
+    }
+
+    Json op_desktop_self_update_keep() {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string err;
+        if (!desktop_update_mgr_.keep_candidate(err)) {
+            Json r = error_resp("desktop_keep_failed", err);
+            r["desktop_self_update"] = desktop_update_mgr_.state().to_json();
+            return r;
+        }
+        record_desktop_system_audit_locked(
+            "desktop_candidate_kept", "allow",
+            "com.sunfmin.agent.candidate",
+            "用户确认保留候选桌面版本；稳定版 com.sunfmin.agent 仍独立保留可回退",
+            "desktop_self_update_keep");
+        return desktop_self_update_envelope_locked();
+    }
+
+    Json op_desktop_self_update_rollback() {
+        std::string out;
+        int64_t ms = 0;
+        if (::access(cfg_.ohdesktop_bin.c_str(), X_OK) == 0) {
+            (void)run_ohdesktop({"rollback"}, out, ms);
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        DesktopRecoveryEvent ev = desktop_update_mgr_.record_recovery(
+            "manual_undo", "/data/tools/ohdesktop rollback", ms, false);
+        record_desktop_system_audit_locked(
+            "desktop_manual_undo", "revoked",
+            "com.sunfmin.agent (稳定版)",
+            "用户手动撤销候选桌面并恢复到稳定版，项目源码改动保留可查",
+            ev.recovery_command);
+        Json r = desktop_self_update_envelope_locked();
+        r["recovery"] = ev.to_json();
+        return r;
+    }
+
+    Json op_desktop_self_update_recover(const Json& req) {
+        std::string reason = req.get_string("reason", "manual_rescue");
+        bool no_launch = req.get_bool("no_launch", false);
+        std::string out;
+        int64_t ms = 0;
+        if (::access(cfg_.ohdesktop_bin.c_str(), X_OK) == 0) {
+            std::vector<std::string> args = {"recover", "--reason", reason};
+            if (no_launch) args.push_back("--no-launch");
+            (void)run_ohdesktop(args, out, ms);
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string to_bundle = parse_kv_line(out, "to_bundle");
+        DesktopRecoveryEvent ev = desktop_update_mgr_.record_recovery(
+            reason, "/data/tools/ohdesktop recover --reason " + reason, ms, false, to_bundle);
+        record_desktop_system_audit_locked(
+            "desktop_auto_recovery", "revoked",
+            ev.to_bundle,
+            "无需进入坏桌面即完成自动恢复（原因：" + reason + "）",
+            ev.recovery_command);
+        Json r = desktop_self_update_envelope_locked();
+        r["recovery"] = ev.to_json();
+        return r;
+    }
+
+    Json op_desktop_self_update_set_candidate_enabled(const Json& req) {
+        bool enabled = req.get_bool("enabled", true);
+        if (!enabled && ::access(cfg_.ohdesktop_bin.c_str(), X_OK) == 0) {
+            std::string out;
+            int64_t ms = 0;
+            (void)run_ohdesktop({"disable-candidate"}, out, ms);
+        } else if (enabled && ::access(cfg_.ohdesktop_bin.c_str(), X_OK) == 0) {
+            std::string out;
+            int64_t ms = 0;
+            (void)run_ohdesktop({"enable-candidate"}, out, ms);
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        desktop_update_mgr_.set_candidate_disabled(!enabled);
+        return desktop_self_update_envelope_locked();
+    }
+
+    Json op_desktop_self_update_check_watchdog(const Json& req) {
+        std::string trigger_reason;
+        bool should_recover = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            int64_t now = req.get_int("now_ms", epoch_ms());
+            std::string bid = req.get_string("boot_id", boot_id_);
+            bool alive = req.get_bool("candidate_alive", candidate_process_is_alive());
+            should_recover = desktop_update_mgr_.evaluate_watchdog(now, bid, alive, trigger_reason);
+        }
+        if (should_recover) {
+            Json rec_req = Json::object();
+            rec_req["reason"] = trigger_reason;
+            rec_req["no_launch"] = req.get_bool("no_launch", false);
+            Json r = op_desktop_self_update_recover(rec_req);
+            r["triggered"] = true;
+            r["trigger_reason"] = trigger_reason;
+            return r;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        Json r = desktop_self_update_envelope_locked();
+        r["triggered"] = false;
+        return r;
     }
 };
 

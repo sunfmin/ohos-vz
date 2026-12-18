@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Keep ordinary HAP protection intact: `HAP.swift` and `ohhap-ctl validate-manifest` still block `com.sunfmin.desktop`, `com.sunfmin.ghostty`, `com.sunfmin.preview`, `com.sunfmin.agent`, and `com.sunfmin.agent.candidate`; `ohhap-ctl validate-desktop-candidate-manifest` accepts only `com.sunfmin.agent.candidate`, and `ohdev-guard` blocks `ohdesktop` and self-update state inside the sandbox.",
+  "source": "docs/adr/0016-authorized-desktop-self-modification-and-recovery.md:8",
+  "why": "Guest C/C++ HAP protection and sandbox boundary tested in Mac/Tests/Guest/hap_policy_test.c, Mac/Tests/Guest/run.sh, and HAPTests.swift"
+}

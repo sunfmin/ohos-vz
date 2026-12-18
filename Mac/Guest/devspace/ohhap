@@ -79,7 +79,7 @@ publish_single_tile() {
   [ -d "$DESKTOP_FILES" ] || return 0
   # Never write a tile for protected or preinstalled desktop/terminal bundles.
   case "$bundle" in
-    com.sunfmin.desktop|com.sunfmin.ghostty|com.sunfmin.preview|com.sunfmin.agent)
+    com.sunfmin.desktop|com.sunfmin.ghostty|com.sunfmin.preview|com.sunfmin.agent|com.sunfmin.agent.candidate)
       die "refusing to publish tile for protected bundle $bundle"
       ;;
   esac
