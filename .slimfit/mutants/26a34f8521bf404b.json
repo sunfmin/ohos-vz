@@ -1,0 +1,7 @@
+{
+  "tree": "ebd43a5e3ec9c76e01ddd6eba3fc520fce08f1da+d1fba762150c532c",
+  "picker": "agy:c470049c-a501-45c3-b9f0-65d0981ad093:default",
+  "author": "agy:c3c75478-e5d6-5584-bd2b-64c861aeecf1:default",
+  "none": "All six mutants in Desktop.key are directly killed by PointerTests.swift assertions covering control-only, option-only, multi-byte rejection, non-zero letter ('t') and digit ('1') offsets.",
+  "added_lines": 14
+}
