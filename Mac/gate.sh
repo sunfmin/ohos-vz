@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# agent-xcode skeleton 38, f882230bc2626b85: agent-xcode upgrade rewrites this file while the hash matches the rest of it; delete this line to keep your edits.
+# agent-xcode skeleton 40, 9951d9e4a1e767c3: agent-xcode upgrade rewrites this file while the hash matches the rest of it; delete this line to keep your edits.
 # The definition of "may land" for OpenHarmony: the same for a person and for
 # factorium (`agent-xcode help hand-in`). It signs nothing and needs no
 # account (`agent-xcode help build-and-test`).
@@ -54,11 +54,32 @@ build=.build/gate
 limits="-test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 300"
 # A run that fails prints what each failing test recorded, from its result
 # bundle: `-quiet` names the tests alone, and the bundle may be gone by the
-# time anyone reads the log.
+# time anyone reads the log. A run that failed with no failed test (a build
+# error, a test host that never launched) prints what else the bundle holds,
+# or why it could not be read.
 failed() { # <result bundle>
-	xcrun xcresulttool get test-results tests --path "$1" 2>/dev/null |
+	local tests part held
+	tests=$(xcrun xcresulttool get test-results tests --path "$1" 2>/dev/null |
 		jq -r '.. | objects | select(.nodeType? == "Test Case" and .result? == "Failed") | .name as $test |
-			.. | objects | select(.nodeType? == "Failure Message") | "gate: \($test) failed: \(.name)"' >&2 || true
+			.. | objects | select(.nodeType? == "Failure Message") | "gate: \($test) failed: \(.name)"') || true
+	if [ -n "$tests" ]; then
+		printf '%s\n' "$tests" >&2
+		exit 1
+	fi
+	echo "gate: xcodebuild failed, and no failed test was read from $1; what else it holds:" >&2
+	for part in "test-results summary" build-results; do
+		# $part unquoted: a subcommand of one word or two.
+		if held=$(xcrun xcresulttool get $part --path "$1" 2>&1); then
+			held=$(printf '%s' "$held" | jq -r '
+				(if .result? then "tests: \(.result), \(.totalTestCount) run" else "build: \(.status)" end),
+				(.testFailures[]? | "\(.testName) failed: \(.failureText)"),
+				(.topInsights[]? | .text),
+				(.errors[]? | "\(.issueType): \(.message)\(if .sourceURL then " (\(.sourceURL))" else "" end)")' 2>&1) || true
+		else
+			held="could not be read: $held"
+		fi
+		printf '%s\n' "$held" | sed "s/^/gate: $part: /" >&2
+	done
 	exit 1
 }
 

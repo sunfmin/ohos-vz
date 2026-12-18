@@ -21,7 +21,7 @@ packages:
   # The render harness, pinned to a commit of agent-xcode (`agent-xcode help render`).
   AgentXcodeRuntime:
     url: https://github.com/sunfmin/agent-xcode
-    revision: 7535b934cdd1bc79334acc3abf0275c152567bc5
+    revision: 8c4bd97b1495be12b9bd7834b6f38cee645aaf9b
 targets:
 # Each app target's icon is Apps/Icon/AppIcon.icon, an Icon Composer file
 # Xcode compiles into the icons and CFBundleIconName App Store Connect asks for.

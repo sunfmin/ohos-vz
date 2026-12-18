@@ -2,20 +2,30 @@
   "suites": {
     "openharmony-kit": {
       "prod_lines": 438,
-      "test_lines": 276,
-      "tests": 23,
+      "test_lines": 338,
+      "tests": 27,
       "failures": 0,
-      "test_seconds": 0.016,
-      "covered_lines": 349,
-      "uncovered_lines": 14
+      "test_seconds": 0.013,
+      "covered_lines": 362,
+      "uncovered_lines": 1
     }
   },
   "loosened": [],
   "kept": [],
+  "kept_files": [
+    {
+      "suite": "openharmony-kit",
+      "file": "Mac/Packages/OpenHarmonyKit/Sources/OpenHarmonyKit/Desktop.swift",
+      "prod_lines": 112,
+      "commits_90d": 9,
+      "commits_total": 9,
+      "reason": "Cohesive 112-line guest console protocol (boot/bootstrap/key/timezone framing and line-buffered Readiness parser) with a narrow public surface that hides uinput codes, FIFO rotation, and shell escaping from Machine and DesktopController; churn reflects 9 initial feature milestones rather than shallow abstractions."
+    }
+  ],
   "measured": {
     "openharmony-kit": {
-      "uncovered_lines": 14,
-      "test_seconds": 0.016
+      "uncovered_lines": 1,
+      "test_seconds": 0.021
     }
   }
 }
