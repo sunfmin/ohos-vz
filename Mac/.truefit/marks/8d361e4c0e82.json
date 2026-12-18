@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Validate permission, source trusted identity/path safety, and selected scope before delivering screenshots, repro steps, and version metadata (`handoff_evidence`, `resolve_handoff`); cross-project handoffs always require explicit human approval.",
+  "source": "docs/adr/0009-coordinator-parallel-agents-and-handoff.md:11",
+  "why": "Guest-side C++ coordinator/handoff invariant verified by Mac/Tests/Guest/coordinator_test.cpp and scripts/verify-coordinator-handoff.py (not a Swift OpenHarmonyKit test)"
+}

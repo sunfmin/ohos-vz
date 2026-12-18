@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "**Coordinator-only chat**: hides per-task terminals, diffs, and direct intervention.",
+  "source": "docs/adr/0009-coordinator-parallel-agents-and-handoff.md:17",
+  "why": "Guest-side C++ coordinator/handoff invariant verified by Mac/Tests/Guest/coordinator_test.cpp and scripts/verify-coordinator-handoff.py (not a Swift OpenHarmonyKit test)"
+}

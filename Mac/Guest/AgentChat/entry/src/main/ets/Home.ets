@@ -4,18 +4,34 @@ import {
   AuditEntry,
   AuthInfo,
   ChatMessageItem,
+  CoordinatorCounts,
+  CoordinatorMessageItem,
+  CoordinatorResponse,
+  CoordinatorTaskCard,
   DiffLineItem,
+  EvidenceHandoffItem,
+  FileConflictItem,
   OverviewResponse,
   PendingConfirmationItem,
   PolicyRuleDisplay,
   ProjectSummary,
   RememberedRuleItem,
+  ScreenshotRefItem,
   SystemChangeItem,
   TaskDetail,
   TaskResponse,
   TaskSummary,
+  TerminalEntryItem,
 } from './Models'
 import { DARK_PALETTE, LIGHT_PALETTE, Palette } from './Theme'
+
+interface DispatchTaskSpec {
+  project: string
+  title: string
+  goal: string
+  prompt: string
+  auto_start: boolean
+}
 
 @Entry
 @Component
@@ -26,8 +42,31 @@ struct Home {
   @StorageLink('forcedTheme') private forcedTheme: string = ''
   @StorageLink('requestedTaskId') private requestedTaskId: string = ''
   @StorageLink('requestedPanel') private requestedPanel: string = ''
+  @StorageLink('requestedMode') private requestedMode: string = ''
   @StorageLink('requestedAuthOpen') @Watch('onAuthWant') private requestedAuthOpen: number = 0
   @StorageLink('wantRevision') @Watch('onWantChanged') private wantRevision: number = 0
+
+  @State private viewMode: string = 'coordinator'  // coordinator | task
+  @State private coordinatorEnabled: boolean = true
+  @State private coordCounts: CoordinatorCounts = {
+    total: 0,
+    running: 0,
+    waiting_human: 0,
+    completed: 0,
+    failed: 0,
+    cancelled: 0,
+    unresolved_conflicts: 0,
+    pending_handoffs: 0,
+  }
+  @State private coordTasks: CoordinatorTaskCard[] = []
+  @State private needsHumanTasks: CoordinatorTaskCard[] = []
+  @State private coordMessages: CoordinatorMessageItem[] = []
+  @State private coordConflicts: FileConflictItem[] = []
+  @State private coordHandoffs: EvidenceHandoffItem[] = []
+  @State private coordRightTab: string = 'conflicts'  // conflicts | log
+  @State private coordPortraitTab: string = 'board'   // board | conflicts | log
+  @State private coordPromptInput: string = ''
+  @State private coordNotice: string = ''
 
   @State private auth: AuthInfo = {
     configured: false,
@@ -44,8 +83,10 @@ struct Home {
   @State private running: boolean = false
   @State private daemonError: string = ''
   @State private promptText: string = ''
-  @State private activeTab: string = 'chat'      // portrait: chat | evidence | policy
-  @State private rightTab: string = 'evidence'   // landscape right pane: evidence | policy | projects
+  @State private terminalInput: string = ''
+  @State private terminalNotice: string = ''
+  @State private activeTab: string = 'chat'      // portrait task: chat | terminal | evidence | policy
+  @State private rightTab: string = 'evidence'   // landscape task right pane: evidence | terminal | policy
   @State private showAuthSheet: boolean = false
   @State private apiKeyInput: string = ''
   @State private authNotice: string = ''
@@ -82,28 +123,47 @@ struct Home {
     return agentclient.request(this.ensureSocketPath(), payload)
   }
 
+  private applyRequestedNavigation(): void {
+    this.showAuthSheet = this.requestedAuthOpen > 0
+    if (this.requestedMode === 'coordinator' && this.coordinatorEnabled) {
+      this.viewMode = 'coordinator'
+    } else if (this.requestedMode === 'task') {
+      this.viewMode = 'task'
+    }
+    if (this.requestedPanel === 'conflicts') {
+      this.coordRightTab = 'conflicts'
+      this.coordPortraitTab = 'conflicts'
+    } else if (this.requestedPanel === 'log' || this.requestedPanel === 'dispatch') {
+      this.coordRightTab = 'log'
+      this.coordPortraitTab = 'log'
+    } else if (this.requestedPanel === 'board') {
+      this.coordPortraitTab = 'board'
+    } else if (this.requestedPanel === 'terminal') {
+      this.activeTab = 'terminal'
+      this.rightTab = 'terminal'
+    } else if (this.requestedPanel === 'evidence') {
+      this.activeTab = 'evidence'
+      this.rightTab = 'evidence'
+    } else if (this.requestedPanel === 'policy') {
+      this.activeTab = 'policy'
+      this.rightTab = 'policy'
+    } else if (this.requestedPanel === 'chat') {
+      this.activeTab = 'chat'
+    }
+  }
+
   private onAuthWant(): void {
     this.showAuthSheet = this.requestedAuthOpen > 0
   }
 
   private onWantChanged(): void {
-    this.showAuthSheet = this.requestedAuthOpen > 0
-    if (this.requestedPanel === 'evidence' || this.requestedPanel === 'policy' || this.requestedPanel === 'chat') {
-      this.activeTab = this.requestedPanel
-      if (this.requestedPanel === 'policy') this.rightTab = 'policy'
-      if (this.requestedPanel === 'evidence') this.rightTab = 'evidence'
-    }
+    this.applyRequestedNavigation()
     this.refreshAll()
   }
 
   onPageShow(): void {
     this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE)
-    if (this.requestedAuthOpen > 0) this.showAuthSheet = true
-    if (this.requestedPanel === 'evidence' || this.requestedPanel === 'policy' || this.requestedPanel === 'chat') {
-      this.activeTab = this.requestedPanel
-      if (this.requestedPanel === 'policy') this.rightTab = 'policy'
-      if (this.requestedPanel === 'evidence') this.rightTab = 'evidence'
-    }
+    this.applyRequestedNavigation()
     this.refreshAll()
     this.startPolling()
   }
@@ -115,7 +175,9 @@ struct Home {
   private startPolling(): void {
     if (this.pollTimer >= 0) return
     this.pollTimer = setInterval(() => {
-      if (this.task) {
+      if (this.viewMode === 'coordinator') {
+        this.refreshCoordinator()
+      } else if (this.task) {
         this.refreshTask(this.task.task_id)
       } else {
         this.refreshAll()
@@ -130,7 +192,39 @@ struct Home {
     }
   }
 
+  private refreshCoordinator(): void {
+    try {
+      const raw = this.callDaemon('{"op":"get_coordinator"}')
+      const resp = JSON.parse(raw) as CoordinatorResponse
+      if (!resp.ok) {
+        this.daemonError = resp.error ?? '无法连接设备侧总管服务'
+        return
+      }
+      this.daemonError = ''
+      this.coordinatorEnabled = resp.coordinator_enabled !== false
+      if (!this.coordinatorEnabled && this.viewMode === 'coordinator') {
+        this.viewMode = 'task'
+      }
+      if (resp.auth) {
+        if (!this.wasAuthConfigured && resp.auth.configured) this.showAuthSheet = false
+        this.wasAuthConfigured = resp.auth.configured
+        this.auth = resp.auth
+      }
+      if (resp.counts) this.coordCounts = resp.counts
+      this.coordTasks = resp.tasks ?? []
+      this.needsHumanTasks = resp.needs_human_tasks ?? []
+      this.coordMessages = resp.messages ?? []
+      this.coordConflicts = resp.conflicts ?? []
+      this.coordHandoffs = resp.handoffs ?? []
+      this.projects = resp.projects ?? []
+      if (resp.system_changes) this.systemChanges = resp.system_changes
+    } catch {
+      this.daemonError = '解析总管状态失败'
+    }
+  }
+
   private refreshAll(): void {
+    this.refreshCoordinator()
     try {
       const raw = this.callDaemon('{"op":"get_overview"}')
       const resp = JSON.parse(raw) as OverviewResponse
@@ -139,17 +233,26 @@ struct Home {
         return
       }
       this.daemonError = ''
+      this.coordinatorEnabled = resp.coordinator_enabled !== false
       if (resp.auth) this.auth = resp.auth
       this.projects = resp.projects ?? []
       this.tasks = resp.tasks ?? []
       if (resp.system_changes) this.systemChanges = resp.system_changes
+
+      if (!this.coordinatorEnabled) {
+        this.viewMode = 'task'
+      } else if (this.requestedMode === 'coordinator') {
+        this.viewMode = 'coordinator'
+      } else if (this.requestedTaskId.length > 0 || this.requestedMode === 'task') {
+        this.viewMode = 'task'
+      }
 
       const targetId = this.requestedTaskId.length > 0
         ? this.requestedTaskId
         : (this.task ? this.task.task_id : (resp.active_task_id ?? (this.tasks.length > 0 ? this.tasks[0].task_id : '')))
       if (targetId.length > 0) {
         this.refreshTask(targetId)
-      } else if (this.projects.length > 0) {
+      } else if (this.viewMode === 'task' && this.projects.length > 0) {
         this.createTaskForProject(this.projects[0].name)
       }
     } catch {
@@ -166,6 +269,9 @@ struct Home {
         return
       }
       this.daemonError = ''
+      if (resp.coordinator_enabled !== undefined) {
+        this.coordinatorEnabled = resp.coordinator_enabled
+      }
       if (resp.auth) {
         if (!this.wasAuthConfigured && resp.auth.configured) {
           this.showAuthSheet = false
@@ -185,6 +291,190 @@ struct Home {
       this.running = resp.running === true
     } catch {
       this.daemonError = '读取任务失败'
+    }
+  }
+
+  private openTask(taskId: string, preferredPanel?: string): void {
+    this.viewMode = 'task'
+    if (preferredPanel === 'terminal') {
+      this.activeTab = 'terminal'
+      this.rightTab = 'terminal'
+    } else if (preferredPanel === 'evidence') {
+      this.activeTab = 'evidence'
+      this.rightTab = 'evidence'
+    } else if (preferredPanel === 'policy') {
+      this.activeTab = 'policy'
+      this.rightTab = 'policy'
+    } else if (preferredPanel === 'chat') {
+      this.activeTab = 'chat'
+    }
+    this.refreshTask(taskId)
+  }
+
+  private returnToCoordinator(): void {
+    if (!this.coordinatorEnabled) return
+    this.viewMode = 'coordinator'
+    this.refreshCoordinator()
+  }
+
+  private dispatchDefaultParallelSet(): void {
+    if (this.projects.length === 0) {
+      this.coordNotice = '未找到可分派的项目工作区'
+      return
+    }
+    const primaryProj = this.projects[0].name
+    const secondProj = this.projects.length > 1 ? this.projects[1].name : primaryProj
+    const customNote = this.coordPromptInput.trim()
+    const specs: DispatchTaskSpec[] = [
+      {
+        project: primaryProj,
+        title: `${primaryProj} · 同仓任务 A`,
+        goal: '在独立工作副本中分析并修复主功能缺陷',
+        prompt: customNote.length > 0 ? `${customNote}（同仓任务 A）` : '检查当前项目副本并修复失败测试。',
+        auto_start: true,
+      },
+      {
+        project: primaryProj,
+        title: `${primaryProj} · 同仓任务 B`,
+        goal: '在独立工作副本中核验边界条件与回归测试',
+        prompt: '在当前独立副本核验边界条件并运行测试。',
+        auto_start: true,
+      },
+      {
+        project: secondProj,
+        title: `${secondProj} · 跨仓任务 C`,
+        goal: '在另一仓库独立副本核对联动接口与界面状态',
+        prompt: '检查跨仓联动状态并确认测试结果。',
+        auto_start: true,
+      },
+    ]
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'coordinator_dispatch',
+        prompt: customNote.length > 0 ? customNote : '派发两项同仓并行任务与一项跨仓任务',
+        tasks: specs,
+      }))) as CoordinatorResponse
+      if (resp.ok) {
+        this.coordPromptInput = ''
+        this.coordNotice = `已派发 ${(resp.dispatched_task_ids ?? []).length} 项独立副本任务`
+        this.refreshCoordinator()
+      } else {
+        this.coordNotice = resp.error ?? '派发并行任务失败'
+      }
+    } catch {
+      this.coordNotice = '派发请求解析失败'
+    }
+  }
+
+  private stopSpecificTask(taskId: string): void {
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'stop_turn',
+        task_id: taskId,
+      }))) as TaskResponse
+      this.coordNotice = resp.ok ? `已单独停止任务 ${taskId}（其他任务未受影响）` : (resp.error ?? '停止失败')
+      if (this.task && this.task.task_id === taskId && resp.task) {
+        this.task = resp.task
+        this.running = false
+      }
+      this.refreshCoordinator()
+    } catch {
+      this.coordNotice = '停止任务异常'
+    }
+  }
+
+  private checkOrIntegrateTask(taskId: string): void {
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'integrate_task',
+        task_id: taskId,
+      }))) as TaskResponse
+      if (resp.ok) {
+        this.coordNotice = `任务 ${taskId} 无冲突改动已安全合并（原始未提交修改已保留）`
+      } else if (resp.error_code === 'file_conflict') {
+        this.coordNotice = '检测到同文件冲突，已阻止静默覆盖，请在「冲突与转交」中查看差异并选择保留方案'
+        this.coordRightTab = 'conflicts'
+        this.coordPortraitTab = 'conflicts'
+      } else {
+        this.coordNotice = resp.error ?? '合并检查失败'
+      }
+      this.refreshCoordinator()
+      if (this.task && this.task.task_id === taskId) this.refreshTask(taskId)
+    } catch {
+      this.coordNotice = '合并检查异常'
+    }
+  }
+
+  private resolveConflict(conflictId: string, choice: string): void {
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'resolve_conflict',
+        conflict_id: conflictId,
+        choice: choice,
+      }))) as TaskResponse
+      this.coordNotice = resp.ok
+        ? (resp.conflict?.resolution_note ?? '冲突已按人工选择解决')
+        : (resp.error ?? '冲突解决失败')
+      this.refreshCoordinator()
+      if (this.task) this.refreshTask(this.task.task_id)
+    } catch {
+      this.coordNotice = '提交冲突选择异常'
+    }
+  }
+
+  private resolveHandoff(handoffId: string, action: string): void {
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'resolve_handoff',
+        handoff_id: handoffId,
+        action: action,
+      }))) as TaskResponse
+      this.coordNotice = resp.ok
+        ? (action === 'approve' ? '跨项目证据转交已批准并投递至目标任务' : '已拒绝跨项目证据转交')
+        : (resp.error ?? '处理证据转交失败')
+      this.refreshCoordinator()
+      if (this.task) this.refreshTask(this.task.task_id)
+    } catch {
+      this.coordNotice = '处理证据转交异常'
+    }
+  }
+
+  private runTaskTerminal(cmdOverride?: string): void {
+    if (!this.task) return
+    const cmd = (cmdOverride ?? this.terminalInput).trim()
+    if (!cmd) return
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'task_terminal_exec',
+        task_id: this.task.task_id,
+        command: cmd,
+      }))) as TaskResponse
+      if (resp.task) this.task = resp.task
+      if (resp.ok) {
+        if (!cmdOverride) this.terminalInput = ''
+        this.terminalNotice = `命令退出码 ${resp.exit_code ?? 0}`
+      } else {
+        this.terminalNotice = resp.error ?? '执行命令失败'
+      }
+      this.refreshCoordinator()
+    } catch {
+      this.terminalNotice = '终端执行请求失败'
+    }
+  }
+
+  private recoverCurrentTask(): void {
+    if (!this.task) return
+    try {
+      const resp = JSON.parse(this.callDaemon(JSON.stringify({
+        op: 'recover_task',
+        task_id: this.task.task_id,
+      }))) as TaskResponse
+      if (resp.task) this.task = resp.task
+      this.policyNotice = resp.ok
+        ? `原工作区重连=${resp.workspace_reconnected ? '成功' : '未找到'} · 旧命令重发=${resp.replayed_commands ?? 0} · 授权状态已保留`
+        : (resp.error ?? '恢复核验失败')
+    } catch {
+      this.policyNotice = '恢复核验异常'
     }
   }
 
@@ -248,16 +538,7 @@ struct Home {
 
   private stopTurn(): void {
     if (!this.task) return
-    try {
-      const resp = JSON.parse(this.callDaemon(JSON.stringify({
-        op: 'stop_turn',
-        task_id: this.task.task_id,
-      }))) as TaskResponse
-      if (resp.task) this.task = resp.task
-      this.running = false
-    } catch {
-      // ignore
-    }
+    this.stopSpecificTask(this.task.task_id)
   }
 
   private retryTurn(): void {
@@ -340,6 +621,7 @@ struct Home {
         this.policyNotice = '已取消待确认操作，不会在稍后自动执行'
       }
       this.refreshOverviewList()
+      this.refreshCoordinator()
     } catch {
       // ignore
     }
@@ -450,6 +732,7 @@ struct Home {
         this.authNotice = '已保存本机授权（敏感内容已隐藏）'
         this.showAuthSheet = false
         if (this.task) this.refreshTask(this.task.task_id)
+        this.refreshCoordinator()
       } else {
         this.authNotice = resp.error ?? '保存授权失败'
       }
@@ -485,9 +768,11 @@ struct Home {
       case 'completed': return '已完成'
       case 'failed': return '失败'
       case 'cancelled': return '已停止'
-      case 'disconnected': return '连接中断'
+      case 'disconnected': return '中断待恢复'
       case 'auth_required': return '缺少授权'
-      case 'waiting_confirm': return '等待确认'
+      case 'waiting_confirm': return '等待授权'
+      case 'waiting_conflict': return '冲突待决'
+      case 'waiting_handoff': return '转交待审'
       default: return '就绪'
     }
   }
@@ -497,7 +782,9 @@ struct Home {
     switch (status) {
       case 'completed': return p.ok
       case 'running': return p.accent
-      case 'waiting_confirm': return p.warn
+      case 'waiting_confirm':
+      case 'waiting_conflict':
+      case 'waiting_handoff': return p.warn
       case 'auth_required':
       case 'failed':
       case 'disconnected': return p.danger
@@ -510,7 +797,9 @@ struct Home {
     switch (status) {
       case 'completed': return p.okBg
       case 'running': return p.accentBg
-      case 'waiting_confirm': return p.warnBg
+      case 'waiting_confirm':
+      case 'waiting_conflict':
+      case 'waiting_handoff': return p.warnBg
       case 'auth_required':
       case 'failed':
       case 'disconnected': return p.dangerBg
@@ -562,6 +851,9 @@ struct Home {
       case 'scope_mismatch': return '作用域变更'
       case 'system_separate': return '独立系统授权'
       case 'hard_boundary': return '硬边界拦截'
+      case 'cross_project_check': return '跨项目校验'
+      case 'cross_project_decision': return '跨项目审批'
+      case 'same_project_check': return '同项目交接'
       case 'revoked': return '已撤销'
       case 'timeout': return '超时失效'
       case 'cancelled': return '用户取消'
@@ -583,11 +875,48 @@ struct Home {
     }
   }
 
+  private conflictStatusLabel(status: string): string {
+    switch (status) {
+      case 'unresolved': return '冲突待裁决'
+      case 'resolved_a': return '已采用 A'
+      case 'resolved_b': return '已采用 B / 保留原改动'
+      case 'kept_separate': return '已各自保留副本'
+      default: return status
+    }
+  }
+
+  private handoffApprovalLabel(status: string): string {
+    switch (status) {
+      case 'pending_approval': return '待人工批准'
+      case 'approved': return '已投递'
+      case 'rejected': return '已拒绝'
+      case 'denied': return '校验拦截'
+      default: return status
+    }
+  }
+
   private reversedAuditLog(): AuditEntry[] {
     if (!this.task) return []
     const out: AuditEntry[] = []
     for (let i = this.task.audit_log.length - 1; i >= 0; i--) {
       out.push(this.task.audit_log[i])
+    }
+    return out
+  }
+
+  private reversedCoordMessages(): CoordinatorMessageItem[] {
+    const out: CoordinatorMessageItem[] = []
+    for (let i = this.coordMessages.length - 1; i >= 0; i--) {
+      out.push(this.coordMessages[i])
+    }
+    return out
+  }
+
+  private reversedTerminalHistory(): TerminalEntryItem[] {
+    const list = this.task?.terminal_history ?? []
+    const out: TerminalEntryItem[] = []
+    for (let i = list.length - 1; i >= 0; i--) {
+      out.push(list[i])
     }
     return out
   }
@@ -598,12 +927,11 @@ struct Home {
     return lines.slice(0, maxLines).join('\n') + `\n… (共 ${lines.length} 行)`
   }
 
-  private diffLines(): DiffLineItem[] {
-    const diff = this.task?.evidence.git_diff ?? ''
+  private parseDiffLines(diff: string, maxLines: number): DiffLineItem[] {
     if (!diff) return []
     const raw = diff.split('\n')
     const out: DiffLineItem[] = []
-    for (let i = 0; i < raw.length && i < 120; i++) {
+    for (let i = 0; i < raw.length && i < maxLines; i++) {
       const line = raw[i]
       let kind = 'ctx'
       if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ')) kind = 'meta'
@@ -615,41 +943,84 @@ struct Home {
     return out
   }
 
+  private diffLines(): DiffLineItem[] {
+    return this.parseDiffLines(this.task?.evidence.git_diff ?? '', 120)
+  }
+
+  // ---- Shared Header ----
+
   @Builder
   headerBar() {
     Column({ space: 8 }) {
       Row({ space: 8 }) {
+        if (this.viewMode === 'task' && this.coordinatorEnabled) {
+          Button('← 总管')
+            .id('btn_back_coordinator')
+            .height(34)
+            .fontSize(12)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.palette().accentText)
+            .backgroundColor(this.palette().accentBg)
+            .borderRadius(17)
+            .onClick(() => this.returnToCoordinator())
+        }
+
         Column({ space: 2 }) {
-          Row({ space: 8 }) {
-            Text('项目对话')
-              .fontSize(18)
+          Row({ space: 6 }) {
+            Text(this.viewMode === 'coordinator' ? '总管工作台' : (this.task?.title || '项目对话'))
+              .fontSize(17)
               .fontWeight(FontWeight.Bold)
               .fontColor(this.palette().text)
+              .maxLines(1)
             Text(this.auth.version || 'Codex')
               .fontSize(11)
               .fontColor(this.palette().accentText)
               .backgroundColor(this.palette().accentBg)
-              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-              .borderRadius(10)
-            if (this.task) {
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .borderRadius(9)
+            if (this.viewMode === 'coordinator') {
+              Text(`并行 ${this.coordCounts.running} · 待拍板 ${this.coordCounts.waiting_human}`)
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.coordCounts.waiting_human > 0 ? this.palette().warn : this.palette().ok)
+                .backgroundColor(this.coordCounts.waiting_human > 0 ? this.palette().warnBg : this.palette().okBg)
+                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                .borderRadius(9)
+            } else if (this.task) {
               Text(this.statusLabel(this.task.status))
                 .fontSize(11)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.statusColor(this.task.status))
                 .backgroundColor(this.statusBg(this.task.status))
-                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                .borderRadius(10)
+                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                .borderRadius(9)
             }
           }
-          if (this.task) {
-            Text(`项目 ${this.task.project} (${this.shortId(this.task.policy.project_identity)}) · 仓库 ${this.task.repo_name} · 分支 ${this.task.branch}${this.task.base_commit ? ' (' + this.task.base_commit + ')' : ''} · uid=${this.task.evidence.device_uid}`)
-              .fontSize(12)
+          if (this.viewMode === 'coordinator') {
+            Text(`总管协调 ${this.coordCounts.total} 项独立副本任务 · 冲突 ${this.coordCounts.unresolved_conflicts} · 转交待审 ${this.coordCounts.pending_handoffs} · 设备端执行`)
+              .fontSize(11)
+              .fontColor(this.palette().textMuted)
+              .maxLines(1)
+          } else if (this.task) {
+            Text(`${this.task.isolated_workspace ? '独立副本 ' : ''}项目 ${this.task.project} (${this.shortId(this.task.policy.project_identity)}) · 分支 ${this.task.task_branch ?? this.task.branch} · 终端 ${this.task.terminal_id ?? 'default'} · uid=${this.task.evidence.device_uid}`)
+              .fontSize(11)
               .fontColor(this.palette().textMuted)
               .maxLines(1)
           }
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
+
+        if (this.viewMode === 'coordinator' && this.task) {
+          Button('当前任务')
+            .id('btn_mode_task')
+            .height(34)
+            .fontSize(12)
+            .fontColor(this.palette().text)
+            .backgroundColor(this.palette().surfaceAlt)
+            .borderRadius(17)
+            .onClick(() => this.openTask(this.task!.task_id))
+        }
 
         Button(this.auth.configured ? '已授权' : '配置授权')
           .height(34)
@@ -660,6 +1031,7 @@ struct Home {
           .onClick(() => { this.showAuthSheet = !this.showAuthSheet })
 
         Button(this.isDark() ? '浅色' : '深色')
+          .id('btn_toggle_theme')
           .height(34)
           .fontSize(12)
           .fontColor(this.palette().text)
@@ -671,26 +1043,42 @@ struct Home {
       }
       .width('100%')
 
-      // Authorization boundary strip visible at all times.
-      Row({ space: 6 }) {
-        Text('授权边界')
-          .fontSize(11)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(this.palette().accentText)
-        Text(this.task?.policy.summary_zh ?? '默认仅允许当前项目副本内读写、构建与测试 · 阻止越权路径、敏感凭据与对外写入')
-          .fontSize(11)
-          .fontColor(this.palette().textMuted)
-          .layoutWeight(1)
-          .maxLines(2)
+      if (!this.coordinatorEnabled) {
+        Row({ space: 6 }) {
+          Text('单会话模式')
+            .fontSize(11)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.palette().warn)
+          Text('总管分派已关闭（Undo），所有已建任务工作副本、终端与单会话恢复入口保持可用。')
+            .fontSize(11)
+            .fontColor(this.palette().text)
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+        .backgroundColor(this.palette().warnBg)
+        .borderRadius(10)
+      } else if (this.viewMode === 'task') {
+        Row({ space: 6 }) {
+          Text('授权边界')
+            .fontSize(11)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.palette().accentText)
+          Text(this.task?.policy.summary_zh ?? '默认仅允许当前项目副本内读写、构建与测试 · 阻止越权路径、敏感凭据与对外写入')
+            .fontSize(11)
+            .fontColor(this.palette().textMuted)
+            .layoutWeight(1)
+            .maxLines(2)
+        }
+        .width('100%')
+        .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+        .backgroundColor(this.palette().surfaceAlt)
+        .borderRadius(10)
+        .onClick(() => {
+          if (this.isLandscape()) this.rightTab = 'policy'
+          else this.activeTab = 'policy'
+        })
       }
-      .width('100%')
-      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-      .backgroundColor(this.palette().surfaceAlt)
-      .borderRadius(10)
-      .onClick(() => {
-        if (this.isLandscape()) this.rightTab = 'policy'
-        else this.activeTab = 'policy'
-      })
     }
     .width('100%')
     .padding({ left: 14, right: 14, top: 10, bottom: 10 })
@@ -698,9 +1086,552 @@ struct Home {
     .border({ width: { bottom: 1 }, color: this.palette().border })
   }
 
+  // ---- Coordinator Mode Views ----
+
+  @Builder
+  coordinatorTaskCardView(card: CoordinatorTaskCard) {
+    Column({ space: 6 }) {
+      Row({ space: 6 }) {
+        Text(card.dispatch_kind === 'same_repo' ? '同仓并行' : '跨仓任务')
+          .fontSize(10)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(card.dispatch_kind === 'same_repo' ? this.palette().accentText : this.palette().ok)
+          .backgroundColor(card.dispatch_kind === 'same_repo' ? this.palette().accentBg : this.palette().okBg)
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .borderRadius(6)
+        Text(card.title)
+          .fontSize(14)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.palette().text)
+          .layoutWeight(1)
+          .maxLines(1)
+        Text(this.statusLabel(card.status))
+          .fontSize(11)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.statusColor(card.status))
+          .backgroundColor(this.statusBg(card.status))
+          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+          .borderRadius(8)
+      }
+      .width('100%')
+
+      Text(`项目 ${card.project} · 分支 ${card.task_branch} · 终端 ${card.terminal_id} · 独立副本 ${card.isolated_workspace ? '已隔离' : '共享'}`)
+        .fontSize(11)
+        .fontColor(this.palette().textMuted)
+        .maxLines(1)
+
+      Text(card.real_progress_summary)
+        .fontSize(12)
+        .fontColor(this.palette().text)
+        .maxLines(2)
+
+      if (card.waiting_reason.length > 0) {
+        Text(`等待人工原因：${card.waiting_reason}`)
+          .fontSize(11)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.palette().warn)
+          .width('100%')
+          .padding(7)
+          .backgroundColor(this.palette().warnBg)
+          .borderRadius(8)
+      }
+
+      Row({ space: 6 }) {
+        Button('进入接手')
+          .id(`btn_open_task_${card.task_id}`)
+          .height(32)
+          .fontSize(12)
+          .fontColor('#FFFFFF')
+          .backgroundColor(this.palette().accent)
+          .borderRadius(8)
+          .onClick(() => this.openTask(card.task_id))
+
+        Button('终端')
+          .height(32)
+          .fontSize(12)
+          .fontColor(this.palette().text)
+          .backgroundColor(this.palette().surfaceAlt)
+          .borderRadius(8)
+          .onClick(() => this.openTask(card.task_id, 'terminal'))
+
+        if (card.running) {
+          Button('单独停止')
+            .id(`btn_stop_task_${card.task_id}`)
+            .height(32)
+            .fontSize(12)
+            .fontColor('#FFFFFF')
+            .backgroundColor(this.palette().danger)
+            .borderRadius(8)
+            .onClick(() => this.stopSpecificTask(card.task_id))
+        } else if (card.isolated_workspace) {
+          Button('合并检查')
+            .id(`btn_integrate_task_${card.task_id}`)
+            .height(32)
+            .fontSize(12)
+            .fontColor(this.palette().accentText)
+            .backgroundColor(this.palette().accentBg)
+            .borderRadius(8)
+            .onClick(() => this.checkOrIntegrateTask(card.task_id))
+        }
+
+        if (card.baseline_exit_code >= 0 || card.final_exit_code >= 0) {
+          Text(`exit ${card.baseline_exit_code}->${card.final_exit_code}`)
+            .fontSize(11)
+            .fontFamily('monospace')
+            .fontColor(card.final_exit_code === 0 ? this.palette().ok : this.palette().danger)
+            .margin({ left: 4 })
+        }
+      }
+      .width('100%')
+    }
+    .alignItems(HorizontalAlign.Start)
+    .width('100%')
+    .padding(12)
+    .backgroundColor(this.palette().surface)
+    .border({ width: 1, color: card.needs_human ? this.palette().warn : this.palette().border })
+    .borderRadius(12)
+  }
+
+  @Builder
+  coordinatorBoardPane() {
+    Column({ space: 10 }) {
+      if (this.daemonError.length > 0) {
+        Text(this.daemonError)
+          .fontSize(12)
+          .fontColor(this.palette().danger)
+          .padding(10)
+          .width('100%')
+          .backgroundColor(this.palette().dangerBg)
+          .borderRadius(10)
+      }
+      if (this.coordNotice.length > 0) {
+        Text(this.coordNotice)
+          .fontSize(12)
+          .fontColor(this.palette().accentText)
+          .padding(9)
+          .width('100%')
+          .backgroundColor(this.palette().accentBg)
+          .borderRadius(10)
+      }
+
+      this.authBannerOrSheet()
+
+      Scroll() {
+        Column({ space: 10 }) {
+          // Top priority: tasks waiting on human decision so user finds & opens them in 1 tap.
+          if (this.needsHumanTasks.length > 0) {
+            Column({ space: 6 }) {
+              Text(`需拍板任务 (${this.needsHumanTasks.length}) · 点击直接接手`)
+                .fontSize(13)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.palette().warn)
+              ForEach(this.needsHumanTasks, (wt: CoordinatorTaskCard) => {
+                Row({ space: 8 }) {
+                  Column({ space: 2 }) {
+                    Text(`${wt.title} · ${this.statusLabel(wt.status)}`)
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(this.palette().text)
+                    Text(wt.waiting_reason)
+                      .fontSize(11)
+                      .fontColor(this.palette().warn)
+                      .maxLines(2)
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+
+                  Button('立即接手')
+                    .id(`btn_open_waiting_${wt.task_id}`)
+                    .height(34)
+                    .fontSize(12)
+                    .fontColor('#FFFFFF')
+                    .backgroundColor(this.palette().warn)
+                    .borderRadius(8)
+                    .onClick(() => this.openTask(wt.task_id))
+                }
+                .width('100%')
+                .padding(9)
+                .backgroundColor(this.palette().surface)
+                .borderRadius(10)
+              }, (wt: CoordinatorTaskCard) => `wait-${wt.task_id}-${wt.status}-${wt.waiting_reason}`)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+            .padding(10)
+            .backgroundColor(this.palette().warnBg)
+            .border({ width: 1, color: this.palette().warn })
+            .borderRadius(12)
+          }
+
+          if (this.coordTasks.length === 0) {
+            Column({ space: 6 }) {
+              Text('暂无并行任务')
+                .fontSize(14)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.palette().text)
+              Text('在下方输入总管任务或点击「一键派发 2同仓+1跨仓」，为每个 Agent 自动创建独立代码副本、终端与会话。')
+                .fontSize(12)
+                .fontColor(this.palette().textMuted)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+            .padding(14)
+            .backgroundColor(this.palette().surface)
+            .border({ width: 1, color: this.palette().border })
+            .borderRadius(12)
+          } else {
+            ForEach(this.coordTasks, (card: CoordinatorTaskCard) => {
+              this.coordinatorTaskCardView(card)
+            }, (card: CoordinatorTaskCard) => `${card.task_id}-${card.status}-${card.running}-${card.updated_at}-${card.unresolved_conflicts_count}`)
+          }
+        }
+        .width('100%')
+        .padding({ bottom: 8 })
+      }
+      .layoutWeight(1)
+      .width('100%')
+      .scrollBar(BarState.Auto)
+
+      // Coordinator dispatch bar
+      Column({ space: 8 }) {
+        Row({ space: 6 }) {
+          Button('一键派发 2同仓+1跨仓')
+            .id('btn_dispatch_demo')
+            .height(30)
+            .fontSize(11)
+            .fontColor(this.palette().accentText)
+            .backgroundColor(this.palette().accentBg)
+            .borderRadius(15)
+            .onClick(() => this.dispatchDefaultParallelSet())
+          Button('扫描冲突')
+            .height(30)
+            .fontSize(11)
+            .fontColor(this.palette().text)
+            .backgroundColor(this.palette().surfaceAlt)
+            .borderRadius(15)
+            .onClick(() => {
+              this.callDaemon('{"op":"check_conflicts"}')
+              this.refreshCoordinator()
+            })
+        }
+        .width('100%')
+
+        Row({ space: 8 }) {
+          TextInput({ text: this.coordPromptInput, placeholder: '在总管对话里输入并行目标，将派发独立副本任务…' })
+            .layoutWeight(1)
+            .height(42)
+            .fontSize(13)
+            .fontColor(this.palette().text)
+            .placeholderColor(this.palette().textMuted)
+            .backgroundColor(this.palette().surfaceAlt)
+            .borderRadius(12)
+            .onChange((v: string) => { this.coordPromptInput = v })
+            .onSubmit(() => this.dispatchDefaultParallelSet())
+
+          Button('派发')
+            .id('btn_coord_send')
+            .height(42)
+            .fontSize(13)
+            .fontColor('#FFFFFF')
+            .backgroundColor(this.palette().accent)
+            .borderRadius(12)
+            .onClick(() => this.dispatchDefaultParallelSet())
+        }
+        .width('100%')
+      }
+      .width('100%')
+      .padding(10)
+      .backgroundColor(this.palette().surface)
+      .border({ width: 1, color: this.palette().border })
+      .borderRadius(14)
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  conflictsAndHandoffsPane() {
+    Scroll() {
+      Column({ space: 10 }) {
+        // Section 1: Same-file conflicts with unified diff & explicit resolution choices
+        Column({ space: 8 }) {
+          Text(`同文件冲突裁决 (${this.coordConflicts.length}) · 禁止静默覆盖`)
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.palette().text)
+          if (this.coordConflicts.length === 0) {
+            Text('当前无同文件改动冲突；原始工作区未提交修改受保护。')
+              .fontSize(12)
+              .fontColor(this.palette().textMuted)
+          } else {
+            ForEach(this.coordConflicts, (cfl: FileConflictItem) => {
+              Column({ space: 6 }) {
+                Row({ space: 6 }) {
+                  Text(cfl.file_path)
+                    .fontSize(13)
+                    .fontFamily('monospace')
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.palette().text)
+                    .layoutWeight(1)
+                  Text(this.conflictStatusLabel(cfl.status))
+                    .fontSize(11)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(cfl.status === 'unresolved' ? this.palette().danger : this.palette().ok)
+                    .backgroundColor(cfl.status === 'unresolved' ? this.palette().dangerBg : this.palette().okBg)
+                    .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                    .borderRadius(6)
+                }
+                .width('100%')
+
+                Text(`对比：A=${cfl.task_a_title} (${cfl.task_a_branch})  ↔  B=${cfl.task_b_title} (${cfl.task_b_branch})`)
+                  .fontSize(11)
+                  .fontColor(this.palette().textMuted)
+
+                Column({ space: 1 }) {
+                  ForEach(this.parseDiffLines(cfl.compare_diff, 40), (line: DiffLineItem) => {
+                    Text(line.text.length > 0 ? line.text : ' ')
+                      .fontSize(11)
+                      .fontFamily('monospace')
+                      .fontColor(line.kind === 'add' ? this.palette().ok
+                        : line.kind === 'del' ? this.palette().danger
+                        : line.kind === 'hunk' ? this.palette().accentText
+                        : this.palette().text)
+                      .width('100%')
+                      .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                      .backgroundColor(line.kind === 'add' ? this.palette().diffAddBg
+                        : line.kind === 'del' ? this.palette().diffDelBg
+                        : line.kind === 'hunk' ? this.palette().diffHunkBg
+                        : Color.Transparent)
+                  }, (line: DiffLineItem) => `${cfl.conflict_id}-d-${line.index}`)
+                }
+                .width('100%')
+                .backgroundColor(this.palette().codeBg)
+                .borderRadius(8)
+                .clip(true)
+
+                if (cfl.status === 'unresolved') {
+                  Row({ space: 6 }) {
+                    Button('采用 A')
+                      .id(`btn_conflict_a_${cfl.conflict_id}`)
+                      .height(32)
+                      .fontSize(11)
+                      .fontColor('#FFFFFF')
+                      .backgroundColor(this.palette().accent)
+                      .borderRadius(8)
+                      .onClick(() => this.resolveConflict(cfl.conflict_id, 'choose_task_a'))
+                    Button(cfl.task_b_id === 'primary_workspace' ? '保留原改动' : '采用 B')
+                      .id(`btn_conflict_b_${cfl.conflict_id}`)
+                      .height(32)
+                      .fontSize(11)
+                      .fontColor(this.palette().ok)
+                      .backgroundColor(this.palette().okBg)
+                      .borderRadius(8)
+                      .onClick(() => this.resolveConflict(
+                        cfl.conflict_id,
+                        cfl.task_b_id === 'primary_workspace' ? 'keep_primary' : 'choose_task_b'
+                      ))
+                    Button('各自保留副本')
+                      .id(`btn_conflict_sep_${cfl.conflict_id}`)
+                      .height(32)
+                      .fontSize(11)
+                      .fontColor(this.palette().text)
+                      .backgroundColor(this.palette().surfaceAlt)
+                      .borderRadius(8)
+                      .onClick(() => this.resolveConflict(cfl.conflict_id, 'keep_separate'))
+                  }
+                  .width('100%')
+                } else if (cfl.resolution_note.length > 0) {
+                  Text(cfl.resolution_note)
+                    .fontSize(11)
+                    .fontColor(this.palette().ok)
+                }
+              }
+              .alignItems(HorizontalAlign.Start)
+              .width('100%')
+              .padding(10)
+              .backgroundColor(cfl.status === 'unresolved' ? this.palette().warnBg : this.palette().surfaceAlt)
+              .border({ width: 1, color: cfl.status === 'unresolved' ? this.palette().warn : this.palette().border })
+              .borderRadius(10)
+            }, (cfl: FileConflictItem) => `${cfl.conflict_id}-${cfl.status}`)
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .padding(12)
+        .backgroundColor(this.palette().surface)
+        .border({ width: 1, color: this.palette().border })
+        .borderRadius(12)
+
+        // Section 2: Task-scoped & Cross-project Evidence Handoffs
+        Column({ space: 8 }) {
+          Text(`按任务 / 跨项目证据转交 (${this.coordHandoffs.length})`)
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.palette().text)
+          if (this.coordHandoffs.length === 0) {
+            Text('暂无证据转交记录；转交仅传递选中的截图、复现步骤与版本，跨项目先校验权限、来源和范围。')
+              .fontSize(12)
+              .fontColor(this.palette().textMuted)
+          } else {
+            ForEach(this.coordHandoffs, (hf: EvidenceHandoffItem) => {
+              Column({ space: 5 }) {
+                Row({ space: 6 }) {
+                  Text(hf.cross_project ? '跨项目转交' : '同项目交接')
+                    .fontSize(10)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(hf.cross_project ? this.palette().warn : this.palette().accentText)
+                    .backgroundColor(hf.cross_project ? this.palette().warnBg : this.palette().accentBg)
+                    .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                    .borderRadius(6)
+                  Text(`${hf.source_project} → ${hf.target_project} (${hf.target_task_id})`)
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.palette().text)
+                    .layoutWeight(1)
+                    .maxLines(1)
+                  Text(this.handoffApprovalLabel(hf.status))
+                    .fontSize(10)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(hf.status === 'approved' ? this.palette().ok
+                      : hf.status === 'pending_approval' ? this.palette().warn : this.palette().danger)
+                }
+                .width('100%')
+
+                Row({ space: 6 }) {
+                  Text(`来源:${hf.checks.source_ok ? '通过' : '拦截'}`)
+                    .fontSize(10)
+                    .fontColor(hf.checks.source_ok ? this.palette().ok : this.palette().danger)
+                    .backgroundColor(hf.checks.source_ok ? this.palette().okBg : this.palette().dangerBg)
+                    .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                    .borderRadius(5)
+                  Text(`范围:${hf.checks.scope_ok ? '通过' : '拦截'}`)
+                    .fontSize(10)
+                    .fontColor(hf.checks.scope_ok ? this.palette().ok : this.palette().danger)
+                    .backgroundColor(hf.checks.scope_ok ? this.palette().okBg : this.palette().dangerBg)
+                    .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                    .borderRadius(5)
+                  Text(`权限:${hf.checks.permission_ok ? '已允许' : (hf.status === 'pending_approval' ? '待批准' : '拦截')}`)
+                    .fontSize(10)
+                    .fontColor(hf.checks.permission_ok ? this.palette().ok
+                      : hf.status === 'pending_approval' ? this.palette().warn : this.palette().danger)
+                    .backgroundColor(hf.checks.permission_ok ? this.palette().okBg
+                      : hf.status === 'pending_approval' ? this.palette().warnBg : this.palette().dangerBg)
+                    .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                    .borderRadius(5)
+                }
+
+                Text(`选中截图 ${hf.screenshots.length} 张 · 复现步骤 ${hf.repro_steps.length} 条 · 版本 ${hf.version.release || (hf.version.branch + '@' + hf.version.commit)}`)
+                  .fontSize(11)
+                  .fontColor(this.palette().text)
+                if (hf.reason.length > 0) {
+                  Text(hf.reason)
+                    .fontSize(11)
+                    .fontColor(this.palette().textMuted)
+                }
+                if (hf.status === 'pending_approval') {
+                  Row({ space: 8 }) {
+                    Button('批准转交')
+                      .id(`btn_handoff_approve_${hf.handoff_id}`)
+                      .height(30)
+                      .fontSize(11)
+                      .fontColor('#FFFFFF')
+                      .backgroundColor(this.palette().accent)
+                      .borderRadius(8)
+                      .onClick(() => this.resolveHandoff(hf.handoff_id, 'approve'))
+                    Button('拒绝')
+                      .id(`btn_handoff_reject_${hf.handoff_id}`)
+                      .height(30)
+                      .fontSize(11)
+                      .fontColor(this.palette().danger)
+                      .backgroundColor(this.palette().dangerBg)
+                      .borderRadius(8)
+                      .onClick(() => this.resolveHandoff(hf.handoff_id, 'reject'))
+                  }
+                }
+              }
+              .alignItems(HorizontalAlign.Start)
+              .width('100%')
+              .padding(9)
+              .backgroundColor(this.palette().surfaceAlt)
+              .border({ width: 1, color: hf.status === 'pending_approval' ? this.palette().warn : this.palette().border })
+              .borderRadius(10)
+            }, (hf: EvidenceHandoffItem) => `${hf.handoff_id}-${hf.status}`)
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .padding(12)
+        .backgroundColor(this.palette().surface)
+        .border({ width: 1, color: this.palette().border })
+        .borderRadius(12)
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .height('100%')
+    .scrollBar(BarState.Auto)
+  }
+
+  @Builder
+  coordinatorLogPane() {
+    Scroll() {
+      Column({ space: 8 }) {
+        Text(`总管真实进展汇总 (${this.coordMessages.length})`)
+          .fontSize(14)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.palette().text)
+        if (this.coordMessages.length === 0) {
+          Text('暂无总管汇总消息。')
+            .fontSize(12)
+            .fontColor(this.palette().textMuted)
+        } else {
+          ForEach(this.reversedCoordMessages(), (m: CoordinatorMessageItem) => {
+            Column({ space: 4 }) {
+              Row({ space: 6 }) {
+                Text(m.title)
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(m.role === 'conflict' ? this.palette().danger
+                    : m.role === 'handoff' ? this.palette().warn
+                    : this.palette().text)
+                  .layoutWeight(1)
+                if (m.related_task_id.length > 0) {
+                  Button('查看')
+                    .height(24)
+                    .fontSize(10)
+                    .fontColor(this.palette().accentText)
+                    .backgroundColor(this.palette().accentBg)
+                    .borderRadius(6)
+                    .onClick(() => this.openTask(m.related_task_id))
+                }
+              }
+              .width('100%')
+              Text(m.text)
+                .fontSize(12)
+                .fontColor(this.palette().text)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+            .padding(10)
+            .backgroundColor(this.palette().surface)
+            .border({ width: 1, color: this.palette().border })
+            .borderRadius(10)
+          }, (m: CoordinatorMessageItem) => `cm-${m.seq}-${m.role}`)
+        }
+      }
+      .alignItems(HorizontalAlign.Start)
+      .width('100%')
+    }
+    .width('100%')
+    .height('100%')
+    .scrollBar(BarState.Auto)
+  }
+
+  // ---- Auth, Confirmations, Recovery Brief & Chat Views ----
+
   @Builder
   authBannerOrSheet() {
-    if (this.showAuthSheet || !this.auth.configured || this.task?.status === 'auth_required') {
+    if (this.showAuthSheet || !this.auth.configured || (this.viewMode === 'task' && this.task?.status === 'auth_required')) {
       Column({ space: 8 }) {
         Row() {
           Text(this.auth.configured ? 'Codex 本机授权管理' : '未检测到可用 Codex 授权')
@@ -788,6 +1719,59 @@ struct Home {
       .padding(12)
       .backgroundColor(this.auth.configured ? this.palette().surfaceAlt : this.palette().dangerBg)
       .border({ width: 1, color: this.auth.configured ? this.palette().border : this.palette().danger })
+      .borderRadius(12)
+    }
+  }
+
+  @Builder
+  recoveryBriefCard() {
+    if (this.task && this.task.recovery_brief) {
+      Column({ space: 5 }) {
+        Row({ space: 6 }) {
+          Text('工作恢复摘要（目标 · 决定 · 剩余 · 证据）')
+            .fontSize(12)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.palette().accentText)
+            .layoutWeight(1)
+          Text(this.task.recovery_brief.workspace_reconnected ? '原工作区已重连' : '待重连')
+            .fontSize(10)
+            .fontColor(this.task.recovery_brief.workspace_reconnected ? this.palette().ok : this.palette().warn)
+            .backgroundColor(this.task.recovery_brief.workspace_reconnected ? this.palette().okBg : this.palette().warnBg)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(6)
+          Text(`旧命令重发 ${this.task.recovery_brief.replayed_commands_on_recovery}`)
+            .fontSize(10)
+            .fontColor(this.palette().ok)
+            .backgroundColor(this.palette().okBg)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(6)
+        }
+        .width('100%')
+
+        Text(`目标：${this.task.recovery_brief.goal}`)
+          .fontSize(11)
+          .fontColor(this.palette().text)
+        if (this.task.recovery_brief.decisions.length > 0) {
+          Text(`已做决定 (${this.task.recovery_brief.decisions.length})：${this.task.recovery_brief.decisions[this.task.recovery_brief.decisions.length - 1]}`)
+            .fontSize(11)
+            .fontColor(this.palette().textMuted)
+            .maxLines(2)
+        }
+        if (this.task.recovery_brief.remaining_items.length > 0) {
+          Text(`剩余事项 (${this.task.recovery_brief.remaining_items.length})：${this.task.recovery_brief.remaining_items[0]}`)
+            .fontSize(11)
+            .fontColor(this.palette().warn)
+            .maxLines(2)
+        }
+        Text(`证据：${this.task.recovery_brief.evidence_summary} · 授权规则保留 ${this.task.recovery_brief.remembered_rules_count} 条`)
+          .fontSize(11)
+          .fontColor(this.palette().textMuted)
+      }
+      .alignItems(HorizontalAlign.Start)
+      .width('100%')
+      .padding(10)
+      .backgroundColor(this.palette().surface)
+      .border({ width: 1, color: this.palette().border })
       .borderRadius(12)
     }
   }
@@ -942,7 +1926,7 @@ struct Home {
 
   @Builder
   chatPane() {
-    Column({ space: 10 }) {
+    Column({ space: 8 }) {
       if (this.daemonError.length > 0) {
         Text(this.daemonError)
           .fontSize(12)
@@ -954,14 +1938,19 @@ struct Home {
       }
 
       this.authBannerOrSheet()
+      this.recoveryBriefCard()
       this.pendingConfirmationsView()
 
-      if (this.task && (this.task.status === 'failed' || this.task.status === 'disconnected' || this.task.status === 'cancelled')) {
+      if (this.task && (this.task.waiting_reason ?? '').length > 0 &&
+          (this.task.status === 'failed' || this.task.status === 'disconnected' ||
+           this.task.status === 'cancelled' || this.task.status === 'waiting_conflict' ||
+           this.task.status === 'waiting_handoff')) {
         Column({ space: 6 }) {
-          Text(`${this.statusLabel(this.task.status)} · 已保留 ${this.task.completed_steps_count} 步已完成记录与 ${this.task.pending_confirmations_count} 项待确认`)
+          Text(`${this.statusLabel(this.task.status)} · ${this.task.waiting_reason}`)
             .fontSize(12)
             .fontWeight(FontWeight.Bold)
-            .fontColor(this.palette().danger)
+            .fontColor(this.task.status === 'waiting_conflict' || this.task.status === 'waiting_handoff'
+              ? this.palette().warn : this.palette().danger)
           if (this.task.last_error.length > 0) {
             Text(this.task.last_error)
               .fontSize(11)
@@ -970,14 +1959,22 @@ struct Home {
           }
           Row({ space: 8 }) {
             Button('继续恢复 / 重试')
-              .height(34)
+              .height(32)
               .fontSize(12)
               .fontColor('#FFFFFF')
               .backgroundColor(this.palette().accent)
               .borderRadius(8)
               .onClick(() => this.retryTurn())
+            Button('核验工作区重连')
+              .id('btn_recover_task')
+              .height(32)
+              .fontSize(12)
+              .fontColor(this.palette().text)
+              .backgroundColor(this.palette().surface)
+              .borderRadius(8)
+              .onClick(() => this.recoverCurrentTask())
             Button('压缩上下文')
-              .height(34)
+              .height(32)
               .fontSize(12)
               .fontColor(this.palette().text)
               .backgroundColor(this.palette().surface)
@@ -988,8 +1985,13 @@ struct Home {
         .alignItems(HorizontalAlign.Start)
         .width('100%')
         .padding(10)
-        .backgroundColor(this.palette().dangerBg)
-        .border({ width: 1, color: this.palette().danger })
+        .backgroundColor(this.task.status === 'waiting_conflict' || this.task.status === 'waiting_handoff'
+          ? this.palette().warnBg : this.palette().dangerBg)
+        .border({
+          width: 1,
+          color: this.task.status === 'waiting_conflict' || this.task.status === 'waiting_handoff'
+            ? this.palette().warn : this.palette().danger,
+        })
         .borderRadius(12)
       }
 
@@ -997,7 +1999,7 @@ struct Home {
         Column({ space: 8 }) {
           if (this.task && this.task.compacted_summary.length > 0) {
             Column({ space: 4 }) {
-              Text(`上下文压缩摘要（已压缩 ${this.task.compaction_count} 次）`)
+              Text(`上下文压缩摘要（已压缩 ${this.task.compaction_count} 次 · 授权状态已保留）`)
                 .fontSize(11)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(this.palette().accentText)
@@ -1025,7 +2027,6 @@ struct Home {
       .width('100%')
       .scrollBar(BarState.Auto)
 
-      // Quick prompts + Composer
       Column({ space: 8 }) {
         Row({ space: 6 }) {
           Button('修复失败测试')
@@ -1036,6 +2037,7 @@ struct Home {
             .borderRadius(15)
             .onClick(() => this.sendPrompt('请修复这个项目的失败测试，只修改必要代码并重新运行原测试命令验证。'))
           Button('压缩上下文')
+            .id('btn_compact_ctx')
             .height(30)
             .fontSize(11)
             .fontColor(this.palette().text)
@@ -1055,9 +2057,9 @@ struct Home {
         .width('100%')
 
         Row({ space: 8 }) {
-          TextInput({ text: this.promptText, placeholder: '用中文告诉 Codex 要修复什么…' })
+          TextInput({ text: this.promptText, placeholder: '直接向当前 Agent 发送中文干预指令…' })
             .layoutWeight(1)
-            .height(44)
+            .height(42)
             .fontSize(14)
             .fontColor(this.palette().text)
             .placeholderColor(this.palette().textMuted)
@@ -1068,7 +2070,7 @@ struct Home {
 
           if (this.running) {
             Button('停止')
-              .height(44)
+              .height(42)
               .fontSize(14)
               .fontColor('#FFFFFF')
               .backgroundColor(this.palette().danger)
@@ -1076,7 +2078,7 @@ struct Home {
               .onClick(() => this.stopTurn())
           } else {
             Button('发送')
-              .height(44)
+              .height(42)
               .fontSize(14)
               .fontColor('#FFFFFF')
               .backgroundColor(this.palette().accent)
@@ -1096,11 +2098,195 @@ struct Home {
     .height('100%')
   }
 
+  // ---- Task Independent Terminal Pane ----
+
+  @Builder
+  terminalPane() {
+    Column({ space: 8 }) {
+      Column({ space: 4 }) {
+        Row({ space: 6 }) {
+          Text(`独立终端 · ${this.task?.terminal_id ?? 'term'}`)
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.palette().text)
+            .layoutWeight(1)
+          Text(this.task?.task_branch ?? this.task?.branch ?? 'main')
+            .fontSize(11)
+            .fontFamily('monospace')
+            .fontColor(this.palette().accentText)
+            .backgroundColor(this.palette().accentBg)
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+            .borderRadius(6)
+        }
+        .width('100%')
+        Text(`工作目录：${this.task?.terminal_cwd ?? this.task?.evidence.workspace_path ?? '/workspace'}（独立副本，不干扰其他任务）`)
+          .fontSize(11)
+          .fontFamily('monospace')
+          .fontColor(this.palette().textMuted)
+          .maxLines(2)
+        if (this.terminalNotice.length > 0) {
+          Text(this.terminalNotice)
+            .fontSize(11)
+            .fontColor(this.palette().accentText)
+        }
+      }
+      .alignItems(HorizontalAlign.Start)
+      .width('100%')
+      .padding(10)
+      .backgroundColor(this.palette().surface)
+      .border({ width: 1, color: this.palette().border })
+      .borderRadius(12)
+
+      Row({ space: 6 }) {
+        Button('git status')
+          .id('btn_term_status')
+          .height(30)
+          .fontSize(11)
+          .fontColor(this.palette().accentText)
+          .backgroundColor(this.palette().accentBg)
+          .borderRadius(8)
+          .onClick(() => this.runTaskTerminal('git status --short'))
+        Button('git diff')
+          .id('btn_term_diff')
+          .height(30)
+          .fontSize(11)
+          .fontColor(this.palette().text)
+          .backgroundColor(this.palette().surface)
+          .borderRadius(8)
+          .onClick(() => this.runTaskTerminal('git diff --stat'))
+        Button('运行测试')
+          .id('btn_term_test')
+          .height(30)
+          .fontSize(11)
+          .fontColor(this.palette().ok)
+          .backgroundColor(this.palette().okBg)
+          .borderRadius(8)
+          .onClick(() => this.runTaskTerminal(this.task?.evidence.test_command || 'zig build test'))
+      }
+      .width('100%')
+
+      Row({ space: 6 }) {
+        TextInput({ text: this.terminalInput, placeholder: '在当前任务独立副本执行命令…' })
+          .layoutWeight(1)
+          .height(38)
+          .fontSize(13)
+          .fontFamily('monospace')
+          .fontColor(this.palette().text)
+          .placeholderColor(this.palette().textMuted)
+          .backgroundColor(this.palette().surface)
+          .borderRadius(10)
+          .onChange((v: string) => { this.terminalInput = v })
+          .onSubmit(() => this.runTaskTerminal())
+        Button('执行')
+          .id('btn_term_run')
+          .height(38)
+          .fontSize(12)
+          .fontColor('#FFFFFF')
+          .backgroundColor(this.palette().accent)
+          .borderRadius(10)
+          .onClick(() => this.runTaskTerminal())
+      }
+      .width('100%')
+
+      Scroll() {
+        Column({ space: 8 }) {
+          if (this.reversedTerminalHistory().length === 0) {
+            Text('暂无终端命令输出；点击上方按钮或输入命令直接在该 Agent 的独立代码副本中运行。')
+              .fontSize(12)
+              .fontColor(this.palette().textMuted)
+              .padding(10)
+          } else {
+            ForEach(this.reversedTerminalHistory(), (entry: TerminalEntryItem) => {
+              Column({ space: 4 }) {
+                Row({ space: 6 }) {
+                  Text(`$ ${entry.command}`)
+                    .fontSize(12)
+                    .fontFamily('monospace')
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.palette().text)
+                    .layoutWeight(1)
+                  Text(`exit ${entry.exit_code}`)
+                    .fontSize(10)
+                    .fontColor(entry.exit_code === 0 ? this.palette().ok : this.palette().danger)
+                    .backgroundColor(entry.exit_code === 0 ? this.palette().okBg : this.palette().dangerBg)
+                    .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                    .borderRadius(5)
+                }
+                .width('100%')
+                Text(entry.output.length > 0 ? this.compactText(entry.output, 16) : '(无输出)')
+                  .fontSize(11)
+                  .fontFamily('monospace')
+                  .fontColor(entry.policy_blocked ? this.palette().danger : this.palette().textMuted)
+                  .width('100%')
+              }
+              .alignItems(HorizontalAlign.Start)
+              .width('100%')
+              .padding(10)
+              .backgroundColor(this.palette().codeBg)
+              .border({ width: 1, color: entry.policy_blocked ? this.palette().danger : this.palette().border })
+              .borderRadius(10)
+            }, (entry: TerminalEntryItem) => `${this.task?.task_id ?? ''}-term-${entry.seq}`)
+          }
+        }
+        .width('100%')
+      }
+      .layoutWeight(1)
+      .width('100%')
+      .scrollBar(BarState.Auto)
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  // ---- Task Evidence & Diff Pane ----
+
   @Builder
   evidencePane() {
     Scroll() {
       Column({ space: 10 }) {
         if (this.task) {
+          // Attached handed-off screenshots, repro steps, and version info
+          if (this.task.attached_evidence && this.task.attached_evidence.length > 0) {
+            Column({ space: 6 }) {
+              Text(`已按任务交接的选中证据 (${this.task.attached_evidence.length})`)
+                .fontSize(14)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.palette().text)
+              ForEach(this.task.attached_evidence, (ev: EvidenceHandoffItem) => {
+                Column({ space: 4 }) {
+                  Text(`来源 ${ev.source_project} (${this.shortId(ev.source_project_identity)}) · 版本 ${ev.version.release || (ev.version.branch + '@' + ev.version.commit)}`)
+                    .fontSize(11)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.palette().accentText)
+                  if (ev.screenshots.length > 0) {
+                    ForEach(ev.screenshots, (s: ScreenshotRefItem, si: number) => {
+                      Text(`截图 #${si + 1}：${s.caption || s.path} (${s.path})`)
+                        .fontSize(11)
+                        .fontFamily('monospace')
+                        .fontColor(this.palette().text)
+                    }, (s: ScreenshotRefItem, si: number) => `${ev.handoff_id}-s-${si}`)
+                  }
+                  if (ev.repro_steps.length > 0) {
+                    Text(`复现步骤：${ev.repro_steps.join(' -> ')}`)
+                      .fontSize(11)
+                      .fontColor(this.palette().textMuted)
+                  }
+                }
+                .alignItems(HorizontalAlign.Start)
+                .width('100%')
+                .padding(8)
+                .backgroundColor(this.palette().surfaceAlt)
+                .borderRadius(8)
+              }, (ev: EvidenceHandoffItem) => `${ev.handoff_id}-${ev.status}`)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+            .padding(12)
+            .backgroundColor(this.palette().surface)
+            .border({ width: 1, color: this.palette().accent })
+            .borderRadius(12)
+          }
+
           if (this.task.active_handoff && this.task.active_handoff.turn_id.length > 0) {
             Column({ space: 6 }) {
               Row({ space: 8 }) {
@@ -1126,7 +2312,7 @@ struct Home {
               Text(`选区控件：${this.task.active_handoff.control_id || '局部区域'} (${this.task.active_handoff.control_label}) · ${this.task.active_handoff.source_file}:${this.task.active_handoff.source_line}`)
                 .fontSize(12)
                 .fontColor(this.palette().text)
-              Text(`基准版本：${this.task.active_handoff.base_release} · 候选版本：${this.task.active_handoff.candidate_release || '未生成'} · 方向：${this.task.active_handoff.orientation} (${this.task.active_handoff.sel_x},${this.task.active_handoff.sel_y} ${this.task.active_handoff.sel_w}×${this.task.active_handoff.sel_h})`)
+              Text(`基准版本：${this.task.active_handoff.base_release} · 候选版本：${this.task.active_handoff.candidate_release || '未生成'}`)
                 .fontSize(11)
                 .fontColor(this.palette().textMuted)
               if (this.task.active_handoff.error_message.length > 0) {
@@ -1219,7 +2405,7 @@ struct Home {
           .border({ width: 1, color: this.palette().border })
           .borderRadius(12)
 
-          // Real Git Diff viewer (placed above verbose baseline stacktrace so diff is immediately visible)
+          // Real Git Diff viewer
           Column({ space: 6 }) {
             Text('Git Diff（当前副本本地改动）')
               .fontSize(14)
@@ -1260,26 +2446,6 @@ struct Home {
           .backgroundColor(this.palette().surface)
           .border({ width: 1, color: this.palette().border })
           .borderRadius(12)
-
-          if (this.task.evidence.baseline_exit_code > 0 && this.task.evidence.baseline_output.length > 0) {
-            Column({ space: 4 }) {
-              Text('修复前失败原文')
-                .fontSize(12)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(this.palette().danger)
-              Text(this.compactText(this.task.evidence.baseline_output, 12))
-                .fontSize(11)
-                .fontFamily('monospace')
-                .fontColor(this.palette().text)
-                .width('100%')
-            }
-            .alignItems(HorizontalAlign.Start)
-            .width('100%')
-            .padding(12)
-            .backgroundColor(this.palette().surface)
-            .border({ width: 1, color: this.palette().border })
-            .borderRadius(12)
-          }
         }
       }
       .width('100%')
@@ -1288,6 +2454,8 @@ struct Home {
     .height('100%')
     .scrollBar(BarState.Auto)
   }
+
+  // ---- Task Policy & Audit Pane ----
 
   @Builder
   policyPane() {
@@ -1301,6 +2469,48 @@ struct Home {
             .width('100%')
             .backgroundColor(this.palette().accentBg)
             .borderRadius(10)
+        }
+
+        // Task switcher (works even when Coordinator is disabled — Undo single-session entry!)
+        if (this.tasks.length > 0) {
+          Column({ space: 6 }) {
+            Text(`可恢复任务工作区 (${this.tasks.length})`)
+              .fontSize(14)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.palette().text)
+            ForEach(this.tasks, (ts: TaskSummary) => {
+              Row({ space: 8 }) {
+                Column({ space: 2 }) {
+                  Text(`${ts.title} · ${this.statusLabel(ts.status)}`)
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.palette().text)
+                  Text(`项目 ${ts.project} · 分支 ${ts.task_branch ?? ts.branch}`)
+                    .fontSize(11)
+                    .fontColor(this.palette().textMuted)
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+                Button(this.task?.task_id === ts.task_id ? '当前' : '进入')
+                  .height(30)
+                  .fontSize(11)
+                  .fontColor(this.task?.task_id === ts.task_id ? this.palette().ok : this.palette().accentText)
+                  .backgroundColor(this.task?.task_id === ts.task_id ? this.palette().okBg : this.palette().accentBg)
+                  .borderRadius(8)
+                  .onClick(() => this.openTask(ts.task_id))
+              }
+              .width('100%')
+              .padding(8)
+              .backgroundColor(this.palette().surfaceAlt)
+              .borderRadius(8)
+            }, (ts: TaskSummary) => `ts-${ts.task_id}-${ts.status}`)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+          .padding(12)
+          .backgroundColor(this.palette().surface)
+          .border({ width: 1, color: this.palette().border })
+          .borderRadius(12)
         }
 
         // Section 1: Trusted project identity & 6-category boundary rules
@@ -1325,10 +2535,6 @@ struct Home {
             Text(`项目 ${this.task.project} · 仓库 ${this.task.repo_name} · 可信身份 ${this.shortId(this.task.policy.project_identity)} · 分支 ${this.task.branch}`)
               .fontSize(11)
               .fontColor(this.palette().accentText)
-              .width('100%')
-            Text('同名仓库按可信身份隔离，策略不互通；切分支或改目标后自动重新校验作用域。')
-              .fontSize(11)
-              .fontColor(this.palette().textMuted)
               .width('100%')
           }
 
@@ -1396,7 +2602,7 @@ struct Home {
         .border({ width: 1, color: this.palette().border })
         .borderRadius(12)
 
-        // Section 2: Remembered project rules (inspectable & revocable immediately)
+        // Section 2: Remembered project rules
         Column({ space: 6 }) {
           Text(`本项目已记住规则 (${this.activeRememberedRules().length})`)
             .fontSize(14)
@@ -1443,15 +2649,12 @@ struct Home {
         .border({ width: 1, color: this.palette().border })
         .borderRadius(12)
 
-        // Section 3: Independent system change authorization & rollback
+        // Section 3: Independent system changes
         Column({ space: 6 }) {
           Text(`独立系统变更与回退 (${this.systemChanges.length})`)
             .fontSize(14)
             .fontWeight(FontWeight.Bold)
             .fontColor(this.palette().text)
-          Text('普通项目许可不能修改系统；系统变更独立审批、自动保存快照并支持回退。')
-            .fontSize(11)
-            .fontColor(this.palette().textMuted)
           if (this.systemChanges.length === 0) {
             Text('暂无待审批或已应用的系统变更。')
               .fontSize(12)
@@ -1474,9 +2677,6 @@ struct Home {
                 Text(`影响范围：${sc.scope}`)
                   .fontSize(11)
                   .fontColor(this.palette().textMuted)
-                Text(`回退方案：${sc.rollback_plan}`)
-                  .fontSize(11)
-                  .fontColor(this.palette().textMuted)
                 if (sc.status === 'pending') {
                   Row({ space: 6 }) {
                     Button('独立批准并应用')
@@ -1493,13 +2693,6 @@ struct Home {
                       .backgroundColor(this.palette().dangerBg)
                       .borderRadius(8)
                       .onClick(() => this.resolveSystemChange(sc.change_id, 'reject'))
-                    Button('取消')
-                      .height(30)
-                      .fontSize(11)
-                      .fontColor(this.palette().text)
-                      .backgroundColor(this.palette().surface)
-                      .borderRadius(8)
-                      .onClick(() => this.resolveSystemChange(sc.change_id, 'cancel'))
                   }
                 } else if (sc.status === 'applied' && sc.rollback_available) {
                   Button('一键回退系统快照')
@@ -1561,11 +2754,6 @@ struct Home {
                 Text(entry.reason)
                   .fontSize(11)
                   .fontColor(this.palette().text)
-                if (entry.scope.length > 0) {
-                  Text(`范围：${entry.scope}`)
-                    .fontSize(10)
-                    .fontColor(this.palette().textMuted)
-                }
                 Text(entry.command)
                   .fontSize(11)
                   .fontFamily('monospace')
@@ -1585,46 +2773,6 @@ struct Home {
         .backgroundColor(this.palette().surface)
         .border({ width: 1, color: this.palette().border })
         .borderRadius(12)
-
-        // Section 5: Project selector showing distinct trusted identities
-        Column({ space: 6 }) {
-          Text('项目工作区切换（按可信身份隔离）')
-            .fontSize(14)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(this.palette().text)
-          ForEach(this.projects, (proj: ProjectSummary) => {
-            Row() {
-              Column({ space: 2 }) {
-                Text(`${proj.name} · 仓库 ${proj.repo_name ?? proj.repo_subdir}`)
-                  .fontSize(13)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.palette().text)
-                Text(`身份 ${this.shortId(proj.project_identity)} · 分支 ${proj.branch} · uid=${proj.uid} · 记住 ${proj.remembered_rules_count ?? 0} 条`)
-                  .fontSize(11)
-                  .fontColor(this.palette().textMuted)
-              }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-              Button('新建任务')
-                .height(32)
-                .fontSize(12)
-                .fontColor(this.palette().accentText)
-                .backgroundColor(this.palette().accentBg)
-                .borderRadius(8)
-                .onClick(() => this.createTaskForProject(proj.name))
-            }
-            .width('100%')
-            .padding(8)
-            .backgroundColor(this.palette().surfaceAlt)
-            .borderRadius(8)
-          }, (proj: ProjectSummary) => `${proj.name}-${proj.project_identity ?? ''}-${proj.remembered_rules_count ?? 0}`)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .width('100%')
-        .padding(12)
-        .backgroundColor(this.palette().surface)
-        .border({ width: 1, color: this.palette().border })
-        .borderRadius(12)
       }
       .width('100%')
     }
@@ -1637,37 +2785,210 @@ struct Home {
     Column() {
       this.headerBar()
 
-      if (this.isLandscape()) {
-        Row({ space: 12 }) {
-          Column() {
-            this.chatPane()
-          }
-          .layoutWeight(56)
-          .height('100%')
+      if (this.viewMode === 'coordinator' && this.coordinatorEnabled) {
+        if (this.isLandscape()) {
+          Row({ space: 12 }) {
+            Column() {
+              this.coordinatorBoardPane()
+            }
+            .layoutWeight(54)
+            .height('100%')
 
+            Column({ space: 8 }) {
+              Row({ space: 6 }) {
+                Button(`冲突与转交 (${this.coordCounts.unresolved_conflicts + this.coordCounts.pending_handoffs})`)
+                  .id('btn_coord_tab_conflicts')
+                  .layoutWeight(1)
+                  .height(34)
+                  .fontSize(12)
+                  .fontColor(this.coordRightTab === 'conflicts' ? '#FFFFFF' : this.palette().text)
+                  .backgroundColor(this.coordRightTab === 'conflicts' ? this.palette().accent : this.palette().surface)
+                  .borderRadius(10)
+                  .onClick(() => { this.coordRightTab = 'conflicts' })
+                Button('总管进展日志')
+                  .id('btn_coord_tab_log')
+                  .layoutWeight(1)
+                  .height(34)
+                  .fontSize(12)
+                  .fontColor(this.coordRightTab === 'log' ? '#FFFFFF' : this.palette().text)
+                  .backgroundColor(this.coordRightTab === 'log' ? this.palette().accent : this.palette().surface)
+                  .borderRadius(10)
+                  .onClick(() => { this.coordRightTab = 'log' })
+              }
+              .width('100%')
+
+              Column() {
+                if (this.coordRightTab === 'conflicts') {
+                  this.conflictsAndHandoffsPane()
+                } else {
+                  this.coordinatorLogPane()
+                }
+              }
+              .layoutWeight(1)
+              .width('100%')
+            }
+            .layoutWeight(46)
+            .height('100%')
+          }
+          .layoutWeight(1)
+          .width('100%')
+          .padding(12)
+        } else {
           Column({ space: 8 }) {
             Row({ space: 6 }) {
-              Button('测试与 Diff')
+              Button('并行任务')
+                .id('btn_coord_tab_board')
                 .layoutWeight(1)
                 .height(34)
                 .fontSize(12)
-                .fontColor(this.rightTab === 'evidence' ? '#FFFFFF' : this.palette().text)
-                .backgroundColor(this.rightTab === 'evidence' ? this.palette().accent : this.palette().surface)
+                .fontColor(this.coordPortraitTab === 'board' ? '#FFFFFF' : this.palette().text)
+                .backgroundColor(this.coordPortraitTab === 'board' ? this.palette().accent : this.palette().surface)
                 .borderRadius(10)
-                .onClick(() => { this.rightTab = 'evidence' })
-              Button('授权与审计')
+                .onClick(() => { this.coordPortraitTab = 'board' })
+              Button(`冲突转交 (${this.coordCounts.unresolved_conflicts + this.coordCounts.pending_handoffs})`)
+                .id('btn_coord_tab_conflicts_p')
                 .layoutWeight(1)
                 .height(34)
                 .fontSize(12)
-                .fontColor(this.rightTab === 'policy' ? '#FFFFFF' : this.palette().text)
-                .backgroundColor(this.rightTab === 'policy' ? this.palette().accent : this.palette().surface)
+                .fontColor(this.coordPortraitTab === 'conflicts' ? '#FFFFFF' : this.palette().text)
+                .backgroundColor(this.coordPortraitTab === 'conflicts' ? this.palette().accent : this.palette().surface)
                 .borderRadius(10)
-                .onClick(() => { this.rightTab = 'policy' })
+                .onClick(() => { this.coordPortraitTab = 'conflicts' })
+              Button('进展日志')
+                .id('btn_coord_tab_log_p')
+                .layoutWeight(1)
+                .height(34)
+                .fontSize(12)
+                .fontColor(this.coordPortraitTab === 'log' ? '#FFFFFF' : this.palette().text)
+                .backgroundColor(this.coordPortraitTab === 'log' ? this.palette().accent : this.palette().surface)
+                .borderRadius(10)
+                .onClick(() => { this.coordPortraitTab = 'log' })
             }
             .width('100%')
 
             Column() {
-              if (this.rightTab === 'evidence') {
+              if (this.coordPortraitTab === 'board') {
+                this.coordinatorBoardPane()
+              } else if (this.coordPortraitTab === 'conflicts') {
+                this.conflictsAndHandoffsPane()
+              } else {
+                this.coordinatorLogPane()
+              }
+            }
+            .layoutWeight(1)
+            .width('100%')
+          }
+          .layoutWeight(1)
+          .width('100%')
+          .padding(10)
+        }
+      } else {
+        if (this.isLandscape()) {
+          Row({ space: 12 }) {
+            Column() {
+              this.chatPane()
+            }
+            .layoutWeight(54)
+            .height('100%')
+
+            Column({ space: 8 }) {
+              Row({ space: 6 }) {
+                Button('证据与 Diff')
+                  .id('btn_tab_evidence')
+                  .layoutWeight(1)
+                  .height(34)
+                  .fontSize(12)
+                  .fontColor(this.rightTab === 'evidence' ? '#FFFFFF' : this.palette().text)
+                  .backgroundColor(this.rightTab === 'evidence' ? this.palette().accent : this.palette().surface)
+                  .borderRadius(10)
+                  .onClick(() => { this.rightTab = 'evidence' })
+                Button('独立终端')
+                  .id('btn_tab_terminal')
+                  .layoutWeight(1)
+                  .height(34)
+                  .fontSize(12)
+                  .fontColor(this.rightTab === 'terminal' ? '#FFFFFF' : this.palette().text)
+                  .backgroundColor(this.rightTab === 'terminal' ? this.palette().accent : this.palette().surface)
+                  .borderRadius(10)
+                  .onClick(() => { this.rightTab = 'terminal' })
+                Button('授权与任务')
+                  .id('btn_tab_policy')
+                  .layoutWeight(1)
+                  .height(34)
+                  .fontSize(12)
+                  .fontColor(this.rightTab === 'policy' ? '#FFFFFF' : this.palette().text)
+                  .backgroundColor(this.rightTab === 'policy' ? this.palette().accent : this.palette().surface)
+                  .borderRadius(10)
+                  .onClick(() => { this.rightTab = 'policy' })
+              }
+              .width('100%')
+
+              Column() {
+                if (this.rightTab === 'evidence') {
+                  this.evidencePane()
+                } else if (this.rightTab === 'terminal') {
+                  this.terminalPane()
+                } else {
+                  this.policyPane()
+                }
+              }
+              .layoutWeight(1)
+              .width('100%')
+            }
+            .layoutWeight(46)
+            .height('100%')
+          }
+          .layoutWeight(1)
+          .width('100%')
+          .padding(12)
+        } else {
+          Column({ space: 8 }) {
+            Row({ space: 6 }) {
+              Button('对话')
+                .id('btn_tab_chat')
+                .layoutWeight(1)
+                .height(34)
+                .fontSize(12)
+                .fontColor(this.activeTab === 'chat' ? '#FFFFFF' : this.palette().text)
+                .backgroundColor(this.activeTab === 'chat' ? this.palette().accent : this.palette().surface)
+                .borderRadius(10)
+                .onClick(() => { this.activeTab = 'chat' })
+              Button('终端')
+                .id('btn_tab_terminal_p')
+                .layoutWeight(1)
+                .height(34)
+                .fontSize(12)
+                .fontColor(this.activeTab === 'terminal' ? '#FFFFFF' : this.palette().text)
+                .backgroundColor(this.activeTab === 'terminal' ? this.palette().accent : this.palette().surface)
+                .borderRadius(10)
+                .onClick(() => { this.activeTab = 'terminal' })
+              Button('证据Diff')
+                .id('btn_tab_evidence_p')
+                .layoutWeight(1)
+                .height(34)
+                .fontSize(12)
+                .fontColor(this.activeTab === 'evidence' ? '#FFFFFF' : this.palette().text)
+                .backgroundColor(this.activeTab === 'evidence' ? this.palette().accent : this.palette().surface)
+                .borderRadius(10)
+                .onClick(() => { this.activeTab = 'evidence' })
+              Button('授权')
+                .id('btn_tab_policy_p')
+                .layoutWeight(1)
+                .height(34)
+                .fontSize(12)
+                .fontColor(this.activeTab === 'policy' ? '#FFFFFF' : this.palette().text)
+                .backgroundColor(this.activeTab === 'policy' ? this.palette().accent : this.palette().surface)
+                .borderRadius(10)
+                .onClick(() => { this.activeTab = 'policy' })
+            }
+            .width('100%')
+
+            Column() {
+              if (this.activeTab === 'chat') {
+                this.chatPane()
+              } else if (this.activeTab === 'terminal') {
+                this.terminalPane()
+              } else if (this.activeTab === 'evidence') {
                 this.evidencePane()
               } else {
                 this.policyPane()
@@ -1676,57 +2997,10 @@ struct Home {
             .layoutWeight(1)
             .width('100%')
           }
-          .layoutWeight(44)
-          .height('100%')
-        }
-        .layoutWeight(1)
-        .width('100%')
-        .padding(12)
-      } else {
-        Column({ space: 8 }) {
-          Row({ space: 6 }) {
-            Button('对话')
-              .layoutWeight(1)
-              .height(34)
-              .fontSize(12)
-              .fontColor(this.activeTab === 'chat' ? '#FFFFFF' : this.palette().text)
-              .backgroundColor(this.activeTab === 'chat' ? this.palette().accent : this.palette().surface)
-              .borderRadius(10)
-              .onClick(() => { this.activeTab = 'chat' })
-            Button('测试与 Diff')
-              .layoutWeight(1)
-              .height(34)
-              .fontSize(12)
-              .fontColor(this.activeTab === 'evidence' ? '#FFFFFF' : this.palette().text)
-              .backgroundColor(this.activeTab === 'evidence' ? this.palette().accent : this.palette().surface)
-              .borderRadius(10)
-              .onClick(() => { this.activeTab = 'evidence' })
-            Button('授权边界')
-              .layoutWeight(1)
-              .height(34)
-              .fontSize(12)
-              .fontColor(this.activeTab === 'policy' ? '#FFFFFF' : this.palette().text)
-              .backgroundColor(this.activeTab === 'policy' ? this.palette().accent : this.palette().surface)
-              .borderRadius(10)
-              .onClick(() => { this.activeTab = 'policy' })
-          }
-          .width('100%')
-
-          Column() {
-            if (this.activeTab === 'chat') {
-              this.chatPane()
-            } else if (this.activeTab === 'evidence') {
-              this.evidencePane()
-            } else {
-              this.policyPane()
-            }
-          }
           .layoutWeight(1)
           .width('100%')
+          .padding(10)
         }
-        .layoutWeight(1)
-        .width('100%')
-        .padding(10)
       }
     }
     .width('100%')

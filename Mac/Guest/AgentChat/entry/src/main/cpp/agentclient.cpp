@@ -48,7 +48,7 @@ napi_value request_fn(napi_env env, napi_callback_info info) {
     std::string payload = (argc >= 2) ? get_utf8(env, args[1]) : "";
 
     std::string response;
-    int fd = connect_unix(sock_path, 4);
+    int fd = connect_unix(sock_path, 25);
     if (fd < 0) {
         response = "{\"ok\":false,\"error_code\":\"daemon_unreachable\","
                    "\"error\":\"设备侧代理服务未连接，请确认 ohagentd 已启动\"}";
