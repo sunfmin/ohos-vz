@@ -159,6 +159,21 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (strcmp(cmd, "validate-desktop-candidate-manifest") == 0) {
+        if (argc != 3) die("usage: ohhap-ctl validate-desktop-candidate-manifest <module.json>");
+        char *raw = read_entire_file(argv[2], 1024 * 1024);
+        if (!raw) die("无法读取候选桌面 HAP 的 module.json。");
+        struct ohhap_manifest m;
+        char reason[OHHAP_REASON_MAX];
+        bool ok = ohhap_parse_desktop_candidate_manifest(raw, &m, reason);
+        free(raw);
+        if (!ok) die(reason);
+        printf("bundle=%s\nversion_code=%llu\nversion_name=%s\nmain_ability=%s\nservice=%d\n",
+               m.bundle, (unsigned long long)m.version_code, m.version_name,
+               m.main_ability, m.has_service_extension ? 1 : 0);
+        return 0;
+    }
+
     if (strcmp(cmd, "check-bm-dump") == 0) {
         if (argc != 4) die("usage: ohhap-ctl check-bm-dump <expected-bundle> <dump-file>");
         char *raw = read_entire_file(argv[3], 4 * 1024 * 1024);

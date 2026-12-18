@@ -11,6 +11,15 @@ import {
   parseUnifiedDiff,
 } from './DesktopCatalog'
 import {
+  CONFIRM_SORT_ACTIVE_LABEL,
+  CONFIRM_SORT_BADGE_TEXT,
+  CONFIRM_SORT_BUTTON_LABEL,
+  CONFIRM_SORT_ENTRY_ENABLED,
+  DESKTOP_RELEASE_TAG,
+  isTaskPendingConfirmation,
+  sortTasksForDesktop,
+} from './DesktopTaskSort'
+import {
   AuditEntry,
   AuthInfo,
   ChatMessageItem,
@@ -18,6 +27,9 @@ import {
   CoordinatorMessageItem,
   CoordinatorResponse,
   CoordinatorTaskCard,
+  DesktopControlTargetItem,
+  DesktopSelfUpdateResponse,
+  DesktopSelfUpdateStateItem,
   DesktopStateResponse,
   DiffLineItem,
   EvidenceHandoffItem,
@@ -87,6 +99,12 @@ struct Home {
   @StorageLink('requestedShortcuts') private requestedShortcuts: string = ''
   @StorageLink('requestedApps') private requestedApps: string = ''
   @StorageLink('requestedAuthOpen') @Watch('onAuthWant') private requestedAuthOpen: number = 0
+  @StorageLink('requestedSelfMod') private requestedSelfMod: string = ''
+  @StorageLink('requestedSelfModSelect') private requestedSelfModSelect: string = ''
+  @StorageLink('requestedCandidateRelease') private requestedCandidateRelease: string = ''
+  @StorageLink('requestedRecoveryReason') private requestedRecoveryReason: string = ''
+  @StorageLink('currentBundleName') private currentBundleName: string = 'com.sunfmin.agent'
+  @StorageLink('simulateCandidateHang') private simulateCandidateHang: boolean = false
   @StorageLink('wantRevision') @Watch('onWantChanged') private wantRevision: number = 0
 
   // Core Dev Desktop mode & peripheral state
@@ -114,6 +132,23 @@ struct Home {
   @State private showPowerModal: boolean = false
   @State private showServiceModal: boolean = false
   @State private showAuthSheet: boolean = false
+  @State private showSelfModModal: boolean = false
+  @State private showDesktopSelectOverlay: boolean = false
+
+  // Owned Dev Desktop self-modification, separate system authorization & recovery state
+  @State private desktopSelfUpdate: DesktopSelfUpdateStateItem | null = null
+  @State private desktopControls: DesktopControlTargetItem[] = []
+  @State private selfModPromptInput: string = '给我一个按需确认排序的任务入口'
+  @State private selfModNotice: string = ''
+  @State private selfModBusy: boolean = false
+  @State private taskSortMode: string = 'default'
+  @State private selDragStartX: number = 0
+  @State private selDragStartY: number = 0
+  @State private selDragCurX: number = 0
+  @State private selDragCurY: number = 0
+  @State private selDragging: boolean = false
+
+  // Full-stack Web service state
   @State private webService: WebServiceInfo | null = null
   @State private projectProfile: ProjectProfileInfo | null = null
   @State private serviceLogs: string = ''
@@ -548,9 +583,214 @@ struct Home {
       if (resp.preview) {
         this.previewInfo = resp.preview
       }
+      if (resp.desktop_self_update) {
+        this.desktopSelfUpdate = resp.desktop_self_update
+      }
+      if (resp.desktop_controls) {
+        this.desktopControls = resp.desktop_controls
+      }
     } catch {
       // keep existing state when daemon is temporarily unreachable
     }
+  }
+
+  private isCandidateRuntime(): boolean {
+    if (this.currentBundleName === 'com.sunfmin.agent.candidate') return true
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext
+      if (ctx && ctx.abilityInfo && ctx.abilityInfo.bundleName === 'com.sunfmin.agent.candidate') {
+        this.currentBundleName = 'com.sunfmin.agent.candidate'
+        return true
+      }
+    } catch {
+      // ignore
+    }
+    return false
+  }
+
+  private sendCandidateHeartbeatIfNeeded(): void {
+    if (!this.isCandidateRuntime()) return
+    if (this.simulateCandidateHang) return
+    try {
+      const rel = this.requestedCandidateRelease.length > 0
+        ? this.requestedCandidateRelease
+        : (this.desktopSelfUpdate?.candidate_release ?? '')
+      const raw = this.callDaemon(JSON.stringify({
+        op: 'desktop_self_update_heartbeat',
+        bundle: this.currentBundleName,
+        release_id: rel,
+      }))
+      const resp = JSON.parse(raw) as DesktopSelfUpdateResponse
+      if (resp.ok && resp.desktop_self_update) {
+        this.desktopSelfUpdate = resp.desktop_self_update
+      }
+    } catch {
+      // ignore transient socket bind race during candidate startup
+    }
+  }
+
+  private refreshDesktopSelfUpdate(): void {
+    try {
+      const raw = this.callDaemon('{"op":"desktop_self_update_status"}')
+      const resp = JSON.parse(raw) as DesktopSelfUpdateResponse
+      if (resp.ok) {
+        if (resp.desktop_self_update) this.desktopSelfUpdate = resp.desktop_self_update
+        if (resp.controls) this.desktopControls = resp.controls
+      }
+    } catch {
+      // keep previous state
+    }
+  }
+
+  private openDesktopSelfMod(): void {
+    this.showSelfModModal = true
+    this.showDesktopSelectOverlay = false
+    this.refreshDesktopSelfUpdate()
+    try {
+      const raw = this.callDaemon('{"op":"desktop_self_update_prove_recovery"}')
+      const resp = JSON.parse(raw) as DesktopSelfUpdateResponse
+      if (resp.ok && resp.desktop_self_update) {
+        this.desktopSelfUpdate = resp.desktop_self_update
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private prepareDesktopSelfMod(hasSel: boolean, x: number, y: number, w: number, h: number, controlId: string): void {
+    this.selfModNotice = ''
+    try {
+      const raw = this.callDaemon(JSON.stringify({
+        op: 'desktop_self_update_prepare',
+        prompt: this.selfModPromptInput,
+        has_selection: hasSel,
+        x: Math.round(x),
+        y: Math.round(y),
+        w: Math.round(w),
+        h: Math.round(h),
+        viewport_width: Math.round(this.widthVp),
+        viewport_height: Math.round(this.heightVp),
+        control_id: controlId,
+      }))
+      const resp = JSON.parse(raw) as DesktopSelfUpdateResponse
+      if (resp.ok && resp.desktop_self_update) {
+        this.desktopSelfUpdate = resp.desktop_self_update
+        this.showDesktopSelectOverlay = false
+        this.showSelfModModal = true
+        this.selfModNotice = '已锁定开发桌面控件与源码位置，可发起 AI 修改与回归验证'
+      } else {
+        this.selfModNotice = resp.error ?? '无法准备桌面自修改草稿'
+      }
+    } catch {
+      this.selfModNotice = '连接设备侧守护进程失败'
+    }
+  }
+
+  private generateDesktopSelfMod(): void {
+    if (this.selfModBusy) return
+    this.selfModBusy = true
+    this.selfModNotice = '正在非特权沙箱内调用 AI 修改自有桌面源码并运行回归测试…'
+    setTimeout(() => {
+      try {
+        const pid = this.desktopSelfUpdate?.proposal?.proposal_id ?? ''
+        const raw = this.callDaemon(JSON.stringify({
+          op: 'desktop_self_update_generate',
+          proposal_id: pid,
+          prompt: this.selfModPromptInput,
+        }))
+        const resp = JSON.parse(raw) as DesktopSelfUpdateResponse
+        if (resp.ok && resp.desktop_self_update) {
+          this.desktopSelfUpdate = resp.desktop_self_update
+          const st = resp.desktop_self_update.proposal.status
+          this.selfModNotice = st === 'ready_for_auth'
+            ? '回归测试通过且已证明可恢复，请查看差异与风险后单独确认系统授权'
+            : (resp.desktop_self_update.proposal.auth_reason || '生成未通过回归检查，稳定版未改动')
+        } else {
+          this.selfModNotice = resp.error ?? '桌面源码修改或回归测试失败'
+        }
+      } catch {
+        this.selfModNotice = '生成候选变更时连接守护进程失败'
+      } finally {
+        this.selfModBusy = false
+      }
+    }, 30)
+  }
+
+  private authorizeDesktopSelfMod(action: string): void {
+    const prop = this.desktopSelfUpdate?.proposal
+    if (!prop || !prop.proposal_id || !prop.auth_request_id) {
+      this.selfModNotice = '当前没有待单独授权的桌面候选变更'
+      return
+    }
+    this.selfModBusy = true
+    this.selfModNotice = action === 'approve'
+      ? '已收到独立系统授权，正在设备端构建、签名并切换候选桌面通道…'
+      : '正在处理桌面候选授权决定…'
+    setTimeout(() => {
+      try {
+        const raw = this.callDaemon(JSON.stringify({
+          op: 'desktop_self_update_authorize',
+          proposal_id: prop.proposal_id,
+          auth_request_id: prop.auth_request_id,
+          action: action,
+          explicit_system_confirm: action === 'approve',
+          diff_sha256: prop.diff_sha256,
+        }))
+        const resp = JSON.parse(raw) as DesktopSelfUpdateResponse
+        if (resp.desktop_self_update) {
+          this.desktopSelfUpdate = resp.desktop_self_update
+        }
+        if (resp.ok) {
+          this.selfModNotice = action === 'approve'
+            ? `已激活候选桌面 ${resp.release_id ?? ''}（稳定版仍独立保留）`
+            : '已拒绝或取消本次桌面更新，稳定桌面未受影响'
+        } else {
+          this.selfModNotice = resp.error ?? '桌面候选授权或构建未通过，已保持稳定桌面'
+        }
+      } catch {
+        this.selfModNotice = '授权执行异常，稳定桌面未受影响'
+      } finally {
+        this.selfModBusy = false
+      }
+    }, 30)
+  }
+
+  private keepDesktopCandidate(): void {
+    try {
+      const raw = this.callDaemon('{"op":"desktop_self_update_keep"}')
+      const resp = JSON.parse(raw) as DesktopSelfUpdateResponse
+      if (resp.desktop_self_update) this.desktopSelfUpdate = resp.desktop_self_update
+      this.selfModNotice = resp.ok ? '已保留当前候选桌面，重启后保持生效（稳定版仍独立可回退）' : (resp.error ?? '保留失败')
+    } catch {
+      this.selfModNotice = '保留候选版请求失败'
+    }
+  }
+
+  private undoDesktopCandidate(): void {
+    try {
+      const raw = this.callDaemon('{"op":"desktop_self_update_rollback"}')
+      const resp = JSON.parse(raw) as DesktopSelfUpdateResponse
+      if (resp.desktop_self_update) this.desktopSelfUpdate = resp.desktop_self_update
+      this.selfModNotice = resp.ok ? '已手动撤销并切回稳定版桌面，项目改动仍保留可查' : (resp.error ?? '撤销失败')
+    } catch {
+      this.selfModNotice = '手动撤销请求失败'
+    }
+  }
+
+  private rescueDesktopStable(): void {
+    try {
+      const raw = this.callDaemon('{"op":"desktop_self_update_recover","reason":"manual_rescue"}')
+      const resp = JSON.parse(raw) as DesktopSelfUpdateResponse
+      if (resp.desktop_self_update) this.desktopSelfUpdate = resp.desktop_self_update
+      this.selfModNotice = resp.ok ? '已触发独立救援通道并恢复稳定版桌面' : (resp.error ?? '救援恢复失败')
+    } catch {
+      this.selfModNotice = '触发救援通道失败'
+    }
+  }
+
+  private orderedCoordTasks(): CoordinatorTaskCard[] {
+    if (this.coordTasks.length === 0) return []
+    return sortTasksForDesktop(this.coordTasks, this.taskSortMode)
   }
 
   private applyRequestedNavigation(): void {
@@ -568,6 +808,21 @@ struct Home {
     } else if (this.requestedApps === 'no') {
       this.showAppsDrawer = false
       this.requestedApps = ''
+    }
+    if (this.requestedSelfMod === 'yes') {
+      this.requestedSelfMod = ''
+      this.openDesktopSelfMod()
+    } else if (this.requestedSelfMod === 'no') {
+      this.requestedSelfMod = ''
+      this.showSelfModModal = false
+    }
+    if (this.requestedSelfModSelect === 'yes') {
+      this.requestedSelfModSelect = ''
+      this.showSelfModModal = false
+      this.showDesktopSelectOverlay = true
+    } else if (this.requestedSelfModSelect === 'no') {
+      this.requestedSelfModSelect = ''
+      this.showDesktopSelectOverlay = false
     }
     if (this.requestedEntry === 'cold_boot') {
       this.viewMode = 'coordinator'
@@ -643,6 +898,7 @@ struct Home {
     this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE)
     this.bindInputDeviceListener()
     this.syncDesktopState(!this.bootSynced)
+    this.sendCandidateHeartbeatIfNeeded()
     this.applyRequestedNavigation()
     this.refreshAll()
     this.startPolling()
@@ -661,6 +917,7 @@ struct Home {
   private startPolling(): void {
     if (this.pollTimer >= 0) return
     this.pollTimer = setInterval(() => {
+      this.sendCandidateHeartbeatIfNeeded()
       this.syncDesktopState(false)
       if (this.viewMode === 'coordinator') {
         this.refreshCoordinator()
@@ -1935,6 +2192,17 @@ struct Home {
                 .borderRadius(8)
             }
 
+            if (this.isCandidateRuntime()) {
+              Text(`候选版 · ${DESKTOP_RELEASE_TAG}`)
+                .id('badge_candidate_channel')
+                .fontSize(10)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#FFFFFF')
+                .backgroundColor(this.palette().warn)
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                .borderRadius(8)
+            }
+
             if (this.pendingConfirmCount() > 0 || this.coordCounts.waiting_human > 0) {
               Text(`待确认 ${Math.max(this.pendingConfirmCount(), this.coordCounts.waiting_human)}`)
                 .id('badge_pending_confirm')
@@ -1979,6 +2247,17 @@ struct Home {
           .padding({ left: 10, right: 10 })
           .keyboardShortcut('t', [ModifierKey.CTRL], () => this.executeShortcutAction('toggle_tiling'))
           .onClick(() => this.setTilingExplicit(!this.tiledMode, []))
+
+        Button('改桌面')
+          .id('btn_self_modify_desktop')
+          .height(32)
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.palette().warn)
+          .backgroundColor(this.palette().warnBg)
+          .borderRadius(16)
+          .padding({ left: 9, right: 9 })
+          .onClick(() => this.openDesktopSelfMod())
 
         Button('快捷键')
           .id('btn_shortcuts')
@@ -2403,11 +2682,31 @@ struct Home {
             .borderRadius(12)
           } else {
             Column({ space: 8 }) {
-              Text('活跃任务会话（点击进入同一任务对话与按需平铺）')
-                .fontSize(12)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(this.palette().textMuted)
-              ForEach(this.coordTasks.length > 0 ? this.coordTasks : [], (card: CoordinatorTaskCard) => {
+              Row({ space: 8 }) {
+                Text('活跃任务会话（点击进入同一任务对话与按需平铺）')
+                  .id('coord_task_header')
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.palette().textMuted)
+                  .layoutWeight(1)
+                if (CONFIRM_SORT_ENTRY_ENABLED) {
+                  Button(this.taskSortMode === 'confirm_first' ? CONFIRM_SORT_ACTIVE_LABEL : CONFIRM_SORT_BUTTON_LABEL)
+                    .id('btn_confirm_sort_tasks')
+                    .height(28)
+                    .fontSize(11)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.taskSortMode === 'confirm_first' ? '#FFFFFF' : this.palette().warn)
+                    .backgroundColor(this.taskSortMode === 'confirm_first' ? this.palette().warn : this.palette().warnBg)
+                    .borderRadius(8)
+                    .padding({ left: 9, right: 9 })
+                    .onClick(() => {
+                      this.taskSortMode = this.taskSortMode === 'confirm_first' ? 'default' : 'confirm_first'
+                    })
+                }
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+              ForEach(this.orderedCoordTasks(), (card: CoordinatorTaskCard) => {
                 Column({ space: 6 }) {
                   Row({ space: 8 }) {
                     Column({ space: 3 }) {
@@ -2431,6 +2730,16 @@ struct Home {
                           .backgroundColor(this.statusBg(card.draining_to_pause ? 'draining_to_pause' : card.status))
                           .padding({ left: 6, right: 6, top: 2, bottom: 2 })
                           .borderRadius(6)
+                        if (CONFIRM_SORT_ENTRY_ENABLED && this.taskSortMode === 'confirm_first' && isTaskPendingConfirmation(card)) {
+                          Text(CONFIRM_SORT_BADGE_TEXT)
+                            .id(`badge_confirm_priority_${card.task_id}`)
+                            .fontSize(10)
+                            .fontWeight(FontWeight.Bold)
+                            .fontColor('#FFFFFF')
+                            .backgroundColor(this.palette().warn)
+                            .padding({ left: 5, right: 5, top: 2, bottom: 2 })
+                            .borderRadius(6)
+                        }
                       }
                       .width('100%')
                       Text(`分支 ${card.task_branch} · ${card.real_progress_summary}`)
@@ -4513,6 +4822,522 @@ struct Home {
     .backgroundColor(this.palette().bg)
   }
 
+  @Builder
+  desktopChannelBanner() {
+    if (this.isCandidateRuntime()) {
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text(this.simulateCandidateHang
+            ? '候选桌面故障模拟 · 无响应冻结态（看门狗将自动回退稳定版）'
+            : (this.desktopSelfUpdate?.trial_pending
+              ? `候选桌面试用中 · ${this.desktopSelfUpdate?.candidate_release || DESKTOP_RELEASE_TAG}（稳定版独立保留）`
+              : `候选桌面已保留 · ${this.desktopSelfUpdate?.kept_release || this.desktopSelfUpdate?.candidate_release || DESKTOP_RELEASE_TAG}`))
+            .id('banner_candidate_trial_text')
+            .fontSize(12)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.simulateCandidateHang ? this.palette().danger : this.palette().warn)
+            .maxLines(1)
+          Text(`当前包 ${this.currentBundleName} · 独立稳定版 com.sunfmin.agent 与自适应 Home 均未覆盖`)
+            .fontSize(10)
+            .fontColor(this.palette().textMuted)
+            .maxLines(1)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        if (this.desktopSelfUpdate?.trial_pending) {
+          Button('保留此版')
+            .id('btn_desktop_keep')
+            .height(30)
+            .fontSize(11)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#FFFFFF')
+            .backgroundColor(this.palette().ok)
+            .borderRadius(8)
+            .onClick(() => this.keepDesktopCandidate())
+        }
+        Button('手动撤销')
+          .id('btn_desktop_undo')
+          .height(30)
+          .fontSize(11)
+          .fontColor(this.palette().text)
+          .backgroundColor(this.palette().surface)
+          .borderRadius(8)
+          .onClick(() => this.undoDesktopCandidate())
+        Button('救援')
+          .id('btn_desktop_rescue')
+          .height(30)
+          .fontSize(11)
+          .fontColor('#FFFFFF')
+          .backgroundColor(this.palette().danger)
+          .borderRadius(8)
+          .onClick(() => this.rescueDesktopStable())
+      }
+      .id('banner_candidate_trial')
+      .width('100%')
+      .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+      .backgroundColor(this.simulateCandidateHang ? this.palette().dangerBg : this.palette().warnBg)
+      .border({ width: 1, color: this.simulateCandidateHang ? this.palette().danger : this.palette().warn })
+      .borderRadius(10)
+    } else if (this.desktopSelfUpdate &&
+      ((this.desktopSelfUpdate.last_recovery && this.desktopSelfUpdate.last_recovery.reason.length > 0) ||
+        this.desktopSelfUpdate.last_error.length > 0 ||
+        this.requestedRecoveryReason.length > 0)) {
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text(this.desktopSelfUpdate.last_recovery && this.desktopSelfUpdate.last_recovery.reason.length > 0
+            ? `已恢复稳定桌面（${this.desktopSelfUpdate.last_recovery.reason}）· ${this.desktopSelfUpdate.last_recovery.from_version} → ${this.desktopSelfUpdate.last_recovery.to_version} · 用时 ${this.desktopSelfUpdate.last_recovery.duration_ms}ms`
+            : `候选桌面拦截保护：${this.desktopSelfUpdate.last_error || this.requestedRecoveryReason}`)
+            .id('banner_desktop_recovery_text')
+            .fontSize(11)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.palette().danger)
+            .maxLines(2)
+          if (this.desktopSelfUpdate.last_recovery && this.desktopSelfUpdate.last_recovery.recovery_command.length > 0) {
+            Text(`恢复命令: ${this.desktopSelfUpdate.last_recovery.recovery_command} · 项目与账户均完好`)
+              .fontSize(10)
+              .fontFamily(MONO_FONT)
+              .fontColor(this.palette().textMuted)
+              .maxLines(1)
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Button('自修改详情')
+          .id('btn_open_recovery_detail')
+          .height(28)
+          .fontSize(11)
+          .fontColor(this.palette().text)
+          .backgroundColor(this.palette().surface)
+          .borderRadius(8)
+          .onClick(() => this.openDesktopSelfMod())
+      }
+      .id('banner_desktop_recovery')
+      .width('100%')
+      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+      .backgroundColor(this.palette().dangerBg)
+      .border({ width: 1, color: this.palette().danger })
+      .borderRadius(10)
+    }
+  }
+
+  @Builder
+  desktopSelectOverlay() {
+    if (this.showDesktopSelectOverlay) {
+      Stack() {
+        Column({ space: 10 }) {
+          Row({ space: 8 }) {
+            Text('圈选开发桌面控件（点击控件卡片或在下方区域拖拽框选）')
+              .id('text_desktop_select_hint')
+              .fontSize(13)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#FFFFFF')
+              .layoutWeight(1)
+            Button('取消圈选')
+              .id('btn_cancel_desktop_select')
+              .height(30)
+              .fontSize(11)
+              .fontColor('#FFFFFF')
+              .backgroundColor(this.palette().danger)
+              .borderRadius(8)
+              .onClick(() => { this.showDesktopSelectOverlay = false })
+          }
+          .width('100%')
+          .padding(10)
+          .backgroundColor('#CC111827')
+          .borderRadius(10)
+
+          Column({ space: 8 }) {
+            ForEach(this.desktopControls.length > 0 ? this.desktopControls : [
+              {
+                id: 'coord_task_header',
+                label: '活跃任务会话栏（按需确认排序入口）',
+                description: '活跃任务列表标题栏与按需确认排序切换逻辑',
+                source_file: 'entry/src/main/ets/DesktopTaskSort.ets',
+                source_line: 1,
+                norm_rect: { nx: 0.02, ny: 0.42, nw: 0.96, nh: 0.36 },
+              } as DesktopControlTargetItem,
+              {
+                id: 'desktop_topbar',
+                label: '开发桌面顶栏',
+                description: '顶部模式徽标、主题、应用抽屉、改桌面与授权入口',
+                source_file: 'entry/src/main/ets/Home.ets',
+                source_line: 1785,
+                norm_rect: { nx: 0.0, ny: 0.0, nw: 1.0, nh: 0.12 },
+              } as DesktopControlTargetItem,
+            ], (ctrl: DesktopControlTargetItem) => {
+              Row({ space: 8 }) {
+                Column({ space: 2 }) {
+                  Text(ctrl.label)
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor('#FFFFFF')
+                  Text(`${ctrl.source_file}:${ctrl.source_line} · ${ctrl.description}`)
+                    .fontSize(11)
+                    .fontFamily(MONO_FONT)
+                    .fontColor('#E5E7EB')
+                    .maxLines(1)
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+                Button('选中此控件')
+                  .id(`btn_select_ctrl_${ctrl.id}`)
+                  .height(30)
+                  .fontSize(11)
+                  .fontColor('#FFFFFF')
+                  .backgroundColor(this.palette().accent)
+                  .borderRadius(8)
+                  .onClick(() => {
+                    this.prepareDesktopSelfMod(
+                      true,
+                      ctrl.norm_rect.nx * this.widthVp,
+                      ctrl.norm_rect.ny * this.heightVp,
+                      ctrl.norm_rect.nw * this.widthVp,
+                      ctrl.norm_rect.nh * this.heightVp,
+                      ctrl.id
+                    )
+                  })
+              }
+              .width('100%')
+              .padding(10)
+              .backgroundColor('#B31F2937')
+              .border({ width: 2, color: this.palette().warn })
+              .borderRadius(10)
+            }, (ctrl: DesktopControlTargetItem) => `dctrl-${ctrl.id}`)
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .height('100%')
+        .padding(14)
+        .backgroundColor('#77000000')
+        .gesture(
+          PanGesture()
+            .onActionStart((ev: GestureEvent) => {
+              this.selDragging = true
+              this.selDragStartX = ev.fingerList[0]?.localX ?? 0
+              this.selDragStartY = ev.fingerList[0]?.localY ?? 0
+              this.selDragCurX = this.selDragStartX
+              this.selDragCurY = this.selDragStartY
+            })
+            .onActionUpdate((ev: GestureEvent) => {
+              this.selDragCurX = ev.fingerList[0]?.localX ?? this.selDragCurX
+              this.selDragCurY = ev.fingerList[0]?.localY ?? this.selDragCurY
+            })
+            .onActionEnd(() => {
+              this.selDragging = false
+              const x = Math.min(this.selDragStartX, this.selDragCurX)
+              const y = Math.min(this.selDragStartY, this.selDragCurY)
+              const w = Math.max(24, Math.abs(this.selDragCurX - this.selDragStartX))
+              const h = Math.max(24, Math.abs(this.selDragCurY - this.selDragStartY))
+              this.prepareDesktopSelfMod(true, x, y, w, h, '')
+            })
+        )
+      }
+      .width('100%')
+      .height('100%')
+    }
+  }
+
+  @Builder
+  selfModifyOverlay() {
+    if (this.showSelfModModal) {
+      Column() {
+        Column({ space: 8 }) {
+          Row({ space: 8 }) {
+            Column({ space: 2 }) {
+              Text('开发桌面自修改与候选试用（独立系统授权）')
+                .id('text_self_mod_title')
+                .fontSize(15)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.palette().text)
+              Text(`当前通道：${this.isCandidateRuntime() ? '候选版 com.sunfmin.agent.candidate' : '稳定版 com.sunfmin.agent'} · 版本 ${DESKTOP_RELEASE_TAG}`)
+                .fontSize(11)
+                .fontFamily(MONO_FONT)
+                .fontColor(this.palette().textMuted)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Button('关闭')
+              .id('btn_close_self_mod')
+              .height(30)
+              .fontSize(12)
+              .fontColor(this.palette().text)
+              .backgroundColor(this.palette().surfaceAlt)
+              .borderRadius(8)
+              .onClick(() => { this.showSelfModModal = false })
+          }
+          .width('100%')
+
+          Scroll() {
+            Column({ space: 8 }) {
+              // 1. Recoverability proof card (must pass before switching)
+              Column({ space: 4 }) {
+                Text(this.desktopSelfUpdate?.last_proof?.proved
+                  ? '可恢复性预检已通过（先证明可恢复再允许切换）'
+                  : '可恢复性预检待确认（未证明可恢复前禁止切换）')
+                  .id('text_recoverability_proof')
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.desktopSelfUpdate?.last_proof?.proved ? this.palette().ok : this.palette().danger)
+                Text(`稳定版：${this.desktopSelfUpdate?.last_proof?.stable_bundle ?? 'com.sunfmin.agent'} (${this.desktopSelfUpdate?.last_proof?.stable_version ?? '1.0.0'}) · 救援入口：${this.desktopSelfUpdate?.last_proof?.rescue_entry ?? 'com.sunfmin.desktop'}`)
+                  .fontSize(11)
+                  .fontColor(this.palette().text)
+                Text(`独立恢复命令：${this.desktopSelfUpdate?.last_proof?.recovery_command ?? '/data/tools/ohdesktop recover'}`)
+                  .fontSize(10)
+                  .fontFamily(MONO_FONT)
+                  .fontColor(this.palette().textMuted)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .width('100%')
+              .padding(10)
+              .backgroundColor(this.desktopSelfUpdate?.last_proof?.proved ? this.palette().okBg : this.palette().dangerBg)
+              .border({ width: 1, color: this.desktopSelfUpdate?.last_proof?.proved ? this.palette().ok : this.palette().danger })
+              .borderRadius(10)
+
+              // 2. Circle-select control + natural language prompt
+              Column({ space: 6 }) {
+                if (this.desktopSelfUpdate?.proposal?.selection_summary) {
+                  Text(this.desktopSelfUpdate.proposal.selection_summary)
+                    .id('text_self_mod_selection')
+                    .fontSize(11)
+                    .fontFamily(MONO_FONT)
+                    .fontColor(this.palette().accentText)
+                    .width('100%')
+                }
+                TextInput({ text: this.selfModPromptInput, placeholder: '例如：给我一个按需确认排序的任务入口' })
+                  .id('input_desktop_self_mod_prompt')
+                  .height(38)
+                  .fontSize(12)
+                  .fontColor(this.palette().text)
+                  .backgroundColor(this.palette().surfaceAlt)
+                  .borderRadius(8)
+                  .onChange((val: string) => { this.selfModPromptInput = val })
+                Row({ space: 8 }) {
+                  Button('圈选桌面控件')
+                    .id('btn_desktop_circle_select')
+                    .height(34)
+                    .fontSize(12)
+                    .fontColor(this.palette().accentText)
+                    .backgroundColor(this.palette().accentBg)
+                    .borderRadius(8)
+                    .onClick(() => {
+                      this.showSelfModModal = false
+                      this.showDesktopSelectOverlay = true
+                    })
+                  Button(this.selfModBusy ? '执行中…' : 'AI 修改并运行回归')
+                    .id('btn_desktop_generate')
+                    .layoutWeight(1)
+                    .height(34)
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor('#FFFFFF')
+                    .backgroundColor(this.palette().accent)
+                    .borderRadius(8)
+                    .enabled(!this.selfModBusy)
+                    .onClick(() => this.generateDesktopSelfMod())
+                }
+                .width('100%')
+              }
+              .width('100%')
+              .padding(10)
+              .backgroundColor(this.palette().surfaceAlt)
+              .borderRadius(10)
+
+              if (this.selfModNotice.length > 0) {
+                Text(this.selfModNotice)
+                  .id('text_self_mod_notice')
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.palette().warn)
+                  .width('100%')
+              }
+
+              // 3. Diff, regression result, risk list & explicit separate system authorization
+              if (this.desktopSelfUpdate && this.desktopSelfUpdate.proposal &&
+                this.desktopSelfUpdate.proposal.proposal_id.length > 0) {
+                Column({ space: 6 }) {
+                  Row({ space: 6 }) {
+                    Text(`提案 ${this.desktopSelfUpdate.proposal.proposal_id} · 状态 ${this.desktopSelfUpdate.proposal.status}`)
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(this.palette().text)
+                      .layoutWeight(1)
+                    Text(this.desktopSelfUpdate.proposal.test_passed
+                      ? `回归通过 (exit ${this.desktopSelfUpdate.proposal.test_exit_code})`
+                      : `回归状态 (exit ${this.desktopSelfUpdate.proposal.test_exit_code})`)
+                      .id('badge_desktop_test_status')
+                      .fontSize(10)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(this.desktopSelfUpdate.proposal.test_passed ? this.palette().ok : this.palette().danger)
+                      .backgroundColor(this.desktopSelfUpdate.proposal.test_passed ? this.palette().okBg : this.palette().dangerBg)
+                      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                      .borderRadius(6)
+                  }
+                  .width('100%')
+
+                  if (this.desktopSelfUpdate.proposal.risks.length > 0) {
+                    Column({ space: 3 }) {
+                      Text('风险与隔离声明（普通项目授权与全局推荐设置均不可代替本次系统授权）')
+                        .fontSize(11)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(this.palette().warn)
+                      ForEach(this.desktopSelfUpdate.proposal.risks, (rk: string, idx: number) => {
+                        Text(`• ${rk}`)
+                          .fontSize(11)
+                          .fontColor(this.palette().text)
+                          .width('100%')
+                      }, (rk: string, idx: number) => `rk-${idx}-${rk.length}`)
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .width('100%')
+                    .padding(8)
+                    .backgroundColor(this.palette().warnBg)
+                    .borderRadius(8)
+                  }
+
+                  if (this.desktopSelfUpdate.proposal.diff_text.length > 0) {
+                    Column({ space: 2 }) {
+                      Text(`源码差异预览（${this.desktopSelfUpdate.proposal.changed_files.join(', ')}）`)
+                        .fontSize(11)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(this.palette().textMuted)
+                      ForEach(parseUnifiedDiff(this.desktopSelfUpdate.proposal.diff_text, 24), (dl: DiffLineItem) => {
+                        Text(dl.text)
+                          .fontSize(10)
+                          .fontFamily(MONO_FONT)
+                          .fontColor(dl.kind === 'add' ? this.palette().ok : (dl.kind === 'del' ? this.palette().danger : this.palette().text))
+                          .width('100%')
+                      }, (dl: DiffLineItem) => `dd-${dl.index}-${dl.kind}`)
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .width('100%')
+                    .padding(8)
+                    .backgroundColor(this.palette().codeBg)
+                    .borderRadius(8)
+                  }
+
+                  // Separate system_modify authorization buttons
+                  Row({ space: 8 }) {
+                    Button('单独授权并构建试用候选版')
+                      .id('btn_desktop_authorize')
+                      .layoutWeight(1)
+                      .height(36)
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor('#FFFFFF')
+                      .backgroundColor(this.desktopSelfUpdate.proposal.status === 'ready_for_auth' &&
+                        this.desktopSelfUpdate.proposal.proof.proved
+                        ? this.palette().warn : this.palette().border)
+                      .borderRadius(8)
+                      .enabled(!this.selfModBusy &&
+                        this.desktopSelfUpdate.proposal.status === 'ready_for_auth' &&
+                        this.desktopSelfUpdate.proposal.proof.proved)
+                      .onClick(() => this.authorizeDesktopSelfMod('approve'))
+                    Button('拒绝')
+                      .id('btn_desktop_reject')
+                      .height(36)
+                      .fontSize(12)
+                      .fontColor(this.palette().danger)
+                      .backgroundColor(this.palette().dangerBg)
+                      .borderRadius(8)
+                      .enabled(!this.selfModBusy && this.desktopSelfUpdate.proposal.status === 'ready_for_auth')
+                      .onClick(() => this.authorizeDesktopSelfMod('reject'))
+                    Button('取消')
+                      .id('btn_desktop_cancel')
+                      .height(36)
+                      .fontSize(12)
+                      .fontColor(this.palette().text)
+                      .backgroundColor(this.palette().surfaceAlt)
+                      .borderRadius(8)
+                      .enabled(!this.selfModBusy && this.desktopSelfUpdate.proposal.status === 'ready_for_auth')
+                      .onClick(() => this.authorizeDesktopSelfMod('cancel'))
+                  }
+                  .width('100%')
+                }
+                .alignItems(HorizontalAlign.Start)
+                .width('100%')
+                .padding(10)
+                .backgroundColor(this.palette().surface)
+                .border({ width: 1, color: this.palette().border })
+                .borderRadius(10)
+              }
+
+              // 4. Always-available keep / manual undo / independent rescue & recovery record
+              Row({ space: 8 }) {
+                if (this.desktopSelfUpdate?.active_channel === 'candidate') {
+                  Button('保留候选版')
+                    .id('btn_desktop_keep_modal')
+                    .height(32)
+                    .fontSize(11)
+                    .fontColor('#FFFFFF')
+                    .backgroundColor(this.palette().ok)
+                    .borderRadius(8)
+                    .onClick(() => this.keepDesktopCandidate())
+                }
+                Button('手动撤销回稳定版')
+                  .id('btn_desktop_undo_modal')
+                  .height(32)
+                  .fontSize(11)
+                  .fontColor(this.palette().text)
+                  .backgroundColor(this.palette().surfaceAlt)
+                  .borderRadius(8)
+                  .onClick(() => this.undoDesktopCandidate())
+                Button('独立救援恢复')
+                  .id('btn_desktop_rescue_modal')
+                  .height(32)
+                  .fontSize(11)
+                  .fontColor('#FFFFFF')
+                  .backgroundColor(this.palette().danger)
+                  .borderRadius(8)
+                  .onClick(() => this.rescueDesktopStable())
+              }
+              .width('100%')
+
+              if (this.desktopSelfUpdate?.last_recovery && this.desktopSelfUpdate.last_recovery.reason.length > 0) {
+                Column({ space: 2 }) {
+                  Text(`最近恢复记录：${this.desktopSelfUpdate.last_recovery.reason}（用时 ${this.desktopSelfUpdate.last_recovery.duration_ms}ms）`)
+                    .fontSize(11)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.palette().text)
+                  Text(`版本变化：${this.desktopSelfUpdate.last_recovery.from_version} → ${this.desktopSelfUpdate.last_recovery.to_version}`)
+                    .fontSize(10)
+                    .fontFamily(MONO_FONT)
+                    .fontColor(this.palette().textMuted)
+                  Text(`恢复命令：${this.desktopSelfUpdate.last_recovery.recovery_command}`)
+                    .fontSize(10)
+                    .fontFamily(MONO_FONT)
+                    .fontColor(this.palette().textMuted)
+                }
+                .alignItems(HorizontalAlign.Start)
+                .width('100%')
+                .padding(8)
+                .backgroundColor(this.palette().surfaceAlt)
+                .borderRadius(8)
+              }
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+          }
+          .layoutWeight(1)
+          .width('100%')
+        }
+        .width(Math.min(620, this.widthVp - 24))
+        .height(Math.min(580, this.heightVp - 36))
+        .padding(14)
+        .backgroundColor(this.palette().surface)
+        .border({ width: 1, color: this.palette().border })
+        .borderRadius(14)
+      }
+      .width('100%')
+      .height('100%')
+      .justifyContent(FlexAlign.Center)
+      .backgroundColor('#80000000')
+    }
+  }
+
   // ---- Root Layout: Default = Conversation Only; Explicit Trigger = Tiled Workspace ----
 
   build() {
@@ -4524,6 +5349,7 @@ struct Home {
           this.topBar()
 
         Column({ space: 8 }) {
+          this.desktopChannelBanner()
           this.toolStrip()
 
           if (!this.tiledMode) {
@@ -4614,6 +5440,8 @@ struct Home {
         this.taskSwitcherOverlay()
         this.policyAndAuthOverlays()
         this.powerSchedulingOverlay()
+        this.selfModifyOverlay()
+        this.desktopSelectOverlay()
         this.webServiceOverlay()
       }
     }

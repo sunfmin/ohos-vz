@@ -37,6 +37,8 @@ GUARD_WRAPPERS = (
     "ohdev",
     "ohagent",
     "ohagent-ctl",
+    "ohdesktop",
+    "ohhap",
 )
 
 

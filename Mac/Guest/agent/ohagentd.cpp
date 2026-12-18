@@ -177,6 +177,8 @@ int main(int argc, char** argv) {
     std::string control_sock = "/data/dev/agent/control.sock";
     std::string app_sock = "/data/app/el2/100/base/com.sunfmin.agent/haps/entry/files/agent.sock";
     std::string app_preview_sock = "/data/app/el2/100/base/com.sunfmin.agent/haps/entry/files/preview.sock";
+    std::string cand_app_sock = "/data/app/el2/100/base/com.sunfmin.agent.candidate/haps/entry/files/agent.sock";
+    std::string cand_preview_sock = "/data/app/el2/100/base/com.sunfmin.agent.candidate/haps/entry/files/preview.sock";
     std::string preview_sock = "/data/app/el2/100/base/com.sunfmin.preview/haps/entry/files/agent.sock";
     std::string capture_sock = "/data/app/el2/100/base/com.sunfmin.capture/haps/entry/files/agent.sock";
 
@@ -187,6 +189,10 @@ int main(int argc, char** argv) {
             app_sock = argv[++i];
         } else if (std::strcmp(argv[i], "--agent-preview-socket") == 0 && i + 1 < argc) {
             app_preview_sock = argv[++i];
+        } else if (std::strcmp(argv[i], "--candidate-app-socket") == 0 && i + 1 < argc) {
+            cand_app_sock = argv[++i];
+        } else if (std::strcmp(argv[i], "--candidate-preview-socket") == 0 && i + 1 < argc) {
+            cand_preview_sock = argv[++i];
         } else if (std::strcmp(argv[i], "--preview-socket") == 0 && i + 1 < argc) {
             preview_sock = argv[++i];
         } else if (std::strcmp(argv[i], "--capture-socket") == 0 && i + 1 < argc) {
@@ -205,6 +211,8 @@ int main(int argc, char** argv) {
             cfg.ohdev_enter_bin = argv[++i];
         } else if (std::strcmp(argv[i], "--ohapp-bin") == 0 && i + 1 < argc) {
             cfg.ohapp_bin = argv[++i];
+        } else if (std::strcmp(argv[i], "--ohdesktop-bin") == 0 && i + 1 < argc) {
+            cfg.ohdesktop_bin = argv[++i];
         } else if (std::strcmp(argv[i], "--ohsvc-bin") == 0 && i + 1 < argc) {
             cfg.ohsvc_bin = argv[++i];
         } else if (std::strcmp(argv[i], "--ohdev-guard") == 0 && i + 1 < argc) {
@@ -234,6 +242,8 @@ int main(int argc, char** argv) {
 
     int app_fd = -1;
     int app_preview_fd = -1;
+    int cand_app_fd = -1;
+    int cand_preview_fd = -1;
     int preview_fd = -1;
     int capture_fd = -1;
     auto try_bind_client_sock = [](const std::string& path, int& fd_ref) {
@@ -247,20 +257,44 @@ int main(int argc, char** argv) {
     };
     try_bind_client_sock(app_sock, app_fd);
     try_bind_client_sock(app_preview_sock, app_preview_fd);
+    try_bind_client_sock(cand_app_sock, cand_app_fd);
+    try_bind_client_sock(cand_preview_sock, cand_preview_fd);
     try_bind_client_sock(preview_sock, preview_fd);
     try_bind_client_sock(capture_sock, capture_fd);
 
     ohagent::AgentService service(cfg);
 
+    int64_t last_wd_ms = 0;
+    auto ensure_client_sock = [&try_bind_client_sock](const std::string& path, int& fd_ref) {
+        if (fd_ref >= 0 && !path.empty()) {
+            struct stat st {};
+            if (::stat(path.c_str(), &st) != 0) {
+                ::close(fd_ref);
+                fd_ref = -1;
+            }
+        }
+        if (fd_ref < 0) try_bind_client_sock(path, fd_ref);
+    };
     while (!g_stop.load()) {
-        if (app_fd < 0) try_bind_client_sock(app_sock, app_fd);
-        if (app_preview_fd < 0) try_bind_client_sock(app_preview_sock, app_preview_fd);
-        if (preview_fd < 0) try_bind_client_sock(preview_sock, preview_fd);
-        if (capture_fd < 0) try_bind_client_sock(capture_sock, capture_fd);
+        ensure_client_sock(app_sock, app_fd);
+        ensure_client_sock(app_preview_sock, app_preview_fd);
+        ensure_client_sock(cand_app_sock, cand_app_fd);
+        ensure_client_sock(cand_preview_sock, cand_preview_fd);
+        ensure_client_sock(preview_sock, preview_fd);
+        ensure_client_sock(capture_sock, capture_fd);
+
+        int64_t now_wd = ohagent::epoch_ms();
+        if (now_wd - last_wd_ms >= 1000) {
+            last_wd_ms = now_wd;
+            service.tick_desktop_watchdog();
+        }
+
         std::vector<pollfd> pfds;
         pfds.push_back({ctrl_fd, POLLIN, 0});
         if (app_fd >= 0) pfds.push_back({app_fd, POLLIN, 0});
         if (app_preview_fd >= 0) pfds.push_back({app_preview_fd, POLLIN, 0});
+        if (cand_app_fd >= 0) pfds.push_back({cand_app_fd, POLLIN, 0});
+        if (cand_preview_fd >= 0) pfds.push_back({cand_preview_fd, POLLIN, 0});
         if (preview_fd >= 0) pfds.push_back({preview_fd, POLLIN, 0});
         if (capture_fd >= 0) pfds.push_back({capture_fd, POLLIN, 0});
         int rc = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 500);
@@ -273,7 +307,7 @@ int main(int argc, char** argv) {
             if (p.revents & POLLIN) {
                 int cfd = ::accept(p.fd, nullptr, nullptr);
                 if (cfd >= 0) {
-                    bool is_rfb = (p.fd == app_preview_fd);
+                    bool is_rfb = (p.fd == app_preview_fd || p.fd == cand_preview_fd);
                     g_active_clients.fetch_add(1);
                     std::thread([cfd, is_rfb, &service]() {
                         if (is_rfb) proxy_preview_rfb(cfd, service);
@@ -292,11 +326,15 @@ int main(int argc, char** argv) {
     if (ctrl_fd >= 0) ::close(ctrl_fd);
     if (app_fd >= 0) ::close(app_fd);
     if (app_preview_fd >= 0) ::close(app_preview_fd);
+    if (cand_app_fd >= 0) ::close(cand_app_fd);
+    if (cand_preview_fd >= 0) ::close(cand_preview_fd);
     if (preview_fd >= 0) ::close(preview_fd);
     if (capture_fd >= 0) ::close(capture_fd);
     ::unlink(control_sock.c_str());
     if (!app_sock.empty()) ::unlink(app_sock.c_str());
     if (!app_preview_sock.empty()) ::unlink(app_preview_sock.c_str());
+    if (!cand_app_sock.empty()) ::unlink(cand_app_sock.c_str());
+    if (!cand_preview_sock.empty()) ::unlink(cand_preview_sock.c_str());
     if (!preview_sock.empty()) ::unlink(preview_sock.c_str());
     if (!capture_sock.empty()) ::unlink(capture_sock.c_str());
     return 0;

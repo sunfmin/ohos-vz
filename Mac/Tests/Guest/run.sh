@@ -43,6 +43,14 @@ if "$out/ohdev-guard" --check "echo '{}' > .ohdev/policy.json" >/dev/null 2>&1; 
 	echo "ohdev-guard failed to block policy file tamper" >&2
 	exit 1
 fi
+if "$out/ohdev-guard" --check "ohdesktop build-and-try p1 a1" >/dev/null 2>&1; then
+	echo "ohdev-guard failed to block ohdesktop system command" >&2
+	exit 1
+fi
+if "$out/ohdev-guard" --check "cat /data/dev/agent/desktop_self_update.json" >/dev/null 2>&1; then
+	echo "ohdev-guard failed to block desktop_self_update.json access" >&2
+	exit 1
+fi
 
 clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/agent_test.cpp" -o "$out/agent_test"
 "$out/agent_test" "$mac/Tests/standins/codex-standin" "$out/ohdev-guard"
@@ -65,6 +73,9 @@ clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/coordinator_test.cp
 clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/dev_desktop_test.cpp" -o "$out/dev_desktop_test"
 "$out/dev_desktop_test" "$out/ohdev-guard"
 
+clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/desktop_self_update_test.cpp" -o "$out/desktop_self_update_test"
+"$out/desktop_self_update_test"
+
 clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/power_scheduler_test.cpp" -o "$out/power_scheduler_test"
 "$out/power_scheduler_test"
 
@@ -82,6 +93,7 @@ for script in \
 	"$mac/Guest/devspace/ohsvc" \
 	"$mac/Guest/devspace/ohapp" \
 	"$mac/Guest/devspace/ohhap" \
+	"$mac/Guest/devspace/ohdesktop" \
 	"$mac/Guest/ghostty/enter" \
 	"$mac/Guest/ghostty/launch" \
 	"$mac/Guest/ghostty/session" \
@@ -92,7 +104,7 @@ for script in \
 done
 
 # Check syntax of guest Python preparation scripts without writing __pycache__ into the tree.
-python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" "$mac/Guest/boot/prepare_vendor.py" "$mac/Guest/devspace/prepare.py" "$mac/Guest/devspace/prepare-toolchains.py" "$mac/Guest/devspace/prepare_ohsdk.py" "$mac/Guest/devspace/build_ohsdk_hdc.py" "$mac/Guest/agent/prepare.py" "$mac/Tests/standins/codex-standin" "$mac/Tests/standins/whisper-standin" "$mac/../scripts/verify-circle-to-fix.py" "$mac/../scripts/verify-coordinator-handoff.py" "$mac/../scripts/verify-dev-desktop.py" "$mac/../scripts/verify-system-capture-voice.py" "$mac/../scripts/verify-autonomous-boot.py" "$mac/../scripts/verify-lockscreen-power.py" "$mac/../scripts/verify-native-arkui.py" "$mac/../scripts/verify-fullstack.py" "$mac/../scripts/verify-ohsdk-optional.py" <<'PY'
+python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" "$mac/Guest/boot/prepare_vendor.py" "$mac/Guest/devspace/prepare.py" "$mac/Guest/devspace/prepare-toolchains.py" "$mac/Guest/devspace/prepare_ohsdk.py" "$mac/Guest/devspace/build_ohsdk_hdc.py" "$mac/Guest/agent/prepare.py" "$mac/Tests/standins/codex-standin" "$mac/Tests/standins/whisper-standin" "$mac/../scripts/verify-circle-to-fix.py" "$mac/../scripts/verify-coordinator-handoff.py" "$mac/../scripts/verify-dev-desktop.py" "$mac/../scripts/verify-system-capture-voice.py" "$mac/../scripts/verify-autonomous-boot.py" "$mac/../scripts/verify-lockscreen-power.py" "$mac/../scripts/verify-native-arkui.py" "$mac/../scripts/verify-fullstack.py" "$mac/../scripts/verify-ohsdk-optional.py" "$mac/../scripts/verify-desktop-self-update.py" <<'PY'
 import os
 import py_compile
 import sys
@@ -220,6 +232,24 @@ with tempfile.TemporaryDirectory() as tmp:
         "tests/model.test.mjs",
     ):
         assert needed in files, f"missing {needed} in native-arkui.git"
+    desktop_bare = Path(tmp) / "dev-desktop.git"
+    mod.build_dev_desktop_bare_repo(desktop_bare)
+    assert (desktop_bare / "HEAD").is_file()
+    dfiles = subprocess.check_output(
+        ["git", "--git-dir", str(desktop_bare), "ls-tree", "-r", "--name-only", "main"],
+        text=True,
+    ).splitlines()
+    for needed in (
+        "AppScope/app.json5",
+        "build-profile.json5",
+        "entry/src/main/module.json5",
+        "entry/src/main/ets/EntryAbility.ets",
+        "entry/src/main/ets/DesktopTaskSort.ets",
+        "entry/src/main/ets/Home.ets",
+        "entry/oh_modules/libagentclient.so/index.d.ts",
+        "tests/desktop_model.test.mjs",
+    ):
+        assert needed in dfiles, f"missing {needed} in dev-desktop.git"
     inst = Path(tmp) / "install.sh"
     mod.write_install_script(inst)
     subprocess.run(["sh", "-n", str(inst)], check=True)
@@ -359,5 +389,7 @@ PY
 if command -v node >/dev/null 2>&1; then
 	node --test "$mac/Guest/devspace/native-arkui/tests/model.test.mjs"
 	echo "native-arkui unit tests passed"
+	node --test "$mac/Guest/AgentChat/tests/desktop_model.test.mjs"
+	echo "dev-desktop unit tests passed"
 fi
 echo "guest script syntax checks passed"

@@ -25,7 +25,10 @@ static const char *const OHHAP_PROTECTED_BUNDLES[] = {
     "com.sunfmin.ghostty",
     "com.sunfmin.preview",
     "com.sunfmin.agent",
+    "com.sunfmin.agent.candidate",
 };
+
+#define OHHAP_DESKTOP_CANDIDATE_BUNDLE "com.sunfmin.agent.candidate"
 
 #define OHHAP_PROTECTED_COUNT (sizeof(OHHAP_PROTECTED_BUNDLES) / sizeof(OHHAP_PROTECTED_BUNDLES[0]))
 
@@ -260,6 +263,68 @@ static inline bool ohhap_parse_module_json(const char *json, struct ohhap_manife
     }
     if (!ohhap_json_string(mod_s, mod_e, "mainElement", out->main_ability, sizeof(out->main_ability))) {
         (void)ohhap_json_string(mod_s, mod_e, "mainAbility", out->main_ability, sizeof(out->main_ability));
+    }
+
+    const char *ext_s = NULL, *ext_e = NULL;
+    if (ohhap_json_array_span(mod_s, mod_e, "extensionAbilities", &ext_s, &ext_e)) {
+        char ext_type[32] = {0};
+        if (ohhap_json_string(ext_s, ext_e, "type", ext_type, sizeof(ext_type)) &&
+            strcmp(ext_type, "service") == 0) {
+            out->has_service_extension = true;
+        }
+    }
+    return true;
+}
+
+// Strict validator for the separate authorized Dev Desktop candidate channel.
+// ONLY permits the dedicated candidate bundle (com.sunfmin.agent.candidate) and
+// hard-rejects stable desktop, Adaptive Home, Ghostty, preview, or any other app.
+static inline bool ohhap_parse_desktop_candidate_manifest(const char *json,
+                                                          struct ohhap_manifest *out,
+                                                          char reason[OHHAP_REASON_MAX]) {
+    if (reason) reason[0] = '\0';
+    if (!json || !out) {
+        if (reason) snprintf(reason, OHHAP_REASON_MAX, "缺少有效的候选桌面 module.json 清单。");
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    const char *end = json + strlen(json);
+    const char *app_s = NULL, *app_e = NULL;
+    const char *mod_s = NULL, *mod_e = NULL;
+    if (!ohhap_json_object_span(json, end, "app", &app_s, &app_e) ||
+        !ohhap_json_object_span(json, end, "module", &mod_s, &mod_e)) {
+        if (reason) snprintf(reason, OHHAP_REASON_MAX, "候选桌面包缺少合法的 module.json 清单。");
+        return false;
+    }
+
+    char mod_type[32] = {0};
+    if (!ohhap_json_string(app_s, app_e, "bundleName", out->bundle, sizeof(out->bundle)) ||
+        !ohhap_valid_bundle_name(out->bundle) ||
+        !ohhap_json_string(mod_s, mod_e, "type", mod_type, sizeof(mod_type)) ||
+        strcmp(mod_type, "entry") != 0) {
+        if (reason) snprintf(reason, OHHAP_REASON_MAX, "候选桌面必须是主模块 HAP（entry）。");
+        return false;
+    }
+
+    if (strcmp(out->bundle, OHHAP_DESKTOP_CANDIDATE_BUNDLE) != 0) {
+        if (reason) {
+            snprintf(reason, OHHAP_REASON_MAX,
+                     "候选桌面通道仅允许包名 %s，已拦截对 %s 的替换。",
+                     OHHAP_DESKTOP_CANDIDATE_BUNDLE, out->bundle);
+        }
+        return false;
+    }
+
+    (void)ohhap_json_uint64(app_s, app_e, "versionCode", &out->version_code);
+    if (!ohhap_json_string(app_s, app_e, "versionName", out->version_name, sizeof(out->version_name))) {
+        snprintf(out->version_name, sizeof(out->version_name), "0.0.0");
+    }
+    if (!ohhap_json_string(mod_s, mod_e, "mainElement", out->main_ability, sizeof(out->main_ability))) {
+        (void)ohhap_json_string(mod_s, mod_e, "mainAbility", out->main_ability, sizeof(out->main_ability));
+    }
+    if (!out->main_ability[0]) {
+        if (reason) snprintf(reason, OHHAP_REASON_MAX, "候选桌面缺少主 Ability 入口。");
+        return false;
     }
 
     const char *ext_s = NULL, *ext_e = NULL;

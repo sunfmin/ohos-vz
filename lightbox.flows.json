@@ -302,6 +302,42 @@
           "state": "service-stopped"
         }
       ]
+    },
+    {
+      "name": "Self-modify the owned Dev Desktop after separate system authorization with automatic recovery",
+      "description": "A developer circles a Dev Desktop control or gives a natural-language prompt, reviews AI diff, regression tests, risks, and pre-proven recoverability, grants separate system authorization to try an isolated candidate desktop channel, keeps or undoes across reboots, and auto-recovers without entering a broken desktop on build failure, crash, hang, or interrupted update",
+      "steps": [
+        {
+          "name": "Circle a Dev Desktop control to start self-modification",
+          "description": "Overlay maps circled Dev Desktop controls across orientations to owned source files before invoking the model",
+          "screen": "desktop-self-update",
+          "state": "circle-select"
+        },
+        {
+          "name": "Review diff, regression status, risks, recoverability proof, and separate authorization",
+          "description": "Displays verified recoverability proof, unified diff, passing regression exit code, risks, and explicit separate system_modify authorization controls in light and dark modes",
+          "screen": "desktop-self-update",
+          "state": "separate-auth-diff"
+        },
+        {
+          "name": "Try the authorized candidate Dev Desktop with live confirmation-priority sorting",
+          "description": "Runs com.sunfmin.agent.candidate alongside independent stable com.sunfmin.agent with Keep, Undo, and Rescue controls and the live on-demand confirmation-priority task sort toggle",
+          "screen": "desktop-self-update",
+          "state": "candidate-trial-sorted"
+        },
+        {
+          "name": "Persist kept candidate Dev Desktop across portrait reboot",
+          "description": "After tapping Keep and cold-rebooting in portrait light and dark modes, the verified candidate desktop stays active while manual Undo and independent rescue remain available",
+          "screen": "desktop-self-update",
+          "state": "candidate-kept"
+        },
+        {
+          "name": "Auto-recover to verified stable desktop on failure without entering bad desktop",
+          "description": "Displays recovery banner with failure reason, before and after versions, recovery command, duration, and intact projects and accounts after launch crash, hang, or interrupted update",
+          "screen": "desktop-self-update",
+          "state": "auto-recovered-failure"
+        }
+      ]
     }
   ]
 }

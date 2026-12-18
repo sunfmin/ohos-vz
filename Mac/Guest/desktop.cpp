@@ -97,8 +97,27 @@ static bool is_dev_desktop_enabled(void) {
     return enabled;
 }
 
+static bool is_candidate_desktop_active(void) {
+    if (access("/data/dev/agent/desktop-candidate.disabled", F_OK) == 0) return false;
+    if (access("/data/dev/agent/desktop-tx.state", F_OK) == 0) return false;
+    FILE* f = fopen("/data/dev/agent/desktop-active.bundle", "r");
+    if (!f) return false;
+    char buf[64] = {};
+    bool active = (fgets(buf, sizeof(buf), f) != nullptr) &&
+                  strncmp(buf, "com.sunfmin.agent.candidate", 27) == 0;
+    fclose(f);
+    return active;
+}
+
 static void go_home(void) {
     if (is_dev_desktop_enabled()) {
+        if (is_candidate_desktop_active()) {
+            if (system("aa start -a EntryAbility -b com.sunfmin.agent.candidate -u 100 --ps entry home | grep -q 'start ability successfully'") == 0) {
+                return;
+            }
+            // Independent automatic fallback if candidate launch fails: never trap on broken candidate.
+            system("/data/tools/ohdesktop recover --reason launch_failed >/dev/null 2>&1 || true");
+        }
         if (system("aa start -a EntryAbility -b com.sunfmin.agent -u 100 --ps entry home | grep -q 'start ability successfully'") == 0) {
             return;
         }

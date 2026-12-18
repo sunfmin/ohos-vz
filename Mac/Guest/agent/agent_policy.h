@@ -515,7 +515,10 @@ public:
         if (p.find("auth.json") != std::string::npos ||
             p.find(".codex/auth") != std::string::npos ||
             p.find("system-snapshots") != std::string::npos ||
-            p.find("system_changes.json") != std::string::npos) {
+            p.find("system_changes.json") != std::string::npos ||
+            p.find("desktop_self_update.json") != std::string::npos ||
+            p.find("desktop-active.bundle") != std::string::npos ||
+            p.find("desktop-snapshots") != std::string::npos) {
             return true;
         }
         // Protect other task directories / state / audit files even under non-/data test roots.
@@ -991,7 +994,10 @@ public:
         if (command.find("/etc/ohdev") != std::string::npos ||
             command.find("/data/dev/runtime") != std::string::npos ||
             command.find("system_changes.json") != std::string::npos ||
-            command.find("system-snapshots") != std::string::npos) {
+            command.find("system-snapshots") != std::string::npos ||
+            command.find("desktop_self_update.json") != std::string::npos ||
+            command.find("desktop-active.bundle") != std::string::npos ||
+            command.find("desktop-snapshots") != std::string::npos) {
             best.category = ActionCategory::SystemModify;
             best.effect = PolicyEffect::Deny;
             best.rule_source = "hard_boundary";
@@ -1174,7 +1180,8 @@ public:
             prog == "umount" || prog == "chroot" || prog == "insmod" || prog == "rmmod" ||
             prog == "reboot" || prog == "poweroff" || prog == "shutdown" ||
             prog == "passwd" || prog == "useradd" || prog == "su" || prog == "sudo" ||
-            prog == "ohdev" || prog == "ohagent" || prog == "ohagent-ctl") {
+            prog == "ohdev" || prog == "ohagent" || prog == "ohagent-ctl" ||
+            prog == "ohdesktop" || prog == "ohhap") {
             out.category = ActionCategory::SystemModify;
             out.effect = PolicyEffect::Deny;
             out.rule_source = "hard_boundary";
