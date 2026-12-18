@@ -47,10 +47,9 @@ to `out/sieve/runs.txt`. Compiler and profiler time is excluded.
 `computation_ms` is measured inside each program using wall time.
 `process_ms` uses a monotonic clock from immediately before fork through
 wait4, including startup, output and shutdown. `cpu_ms` is user plus system
-CPU time from wait4. Treat overlapping ranges with care. The workload
-touches a 20 MB array and the VM uses 4 KiB pages. The [memory
+CPU time from wait4. Treat overlapping ranges with care. See [memory
 measurements](../../README.md#memory-speed-4k-guest-pages-on-a-16k-host)
-show how much page size can affect this workload.
+for how guest page size affects this array workload.
 
 The [recorded run](results-2026-12-15.txt) adds a second block of ten
 rounds in fixed order to the balanced block, using the very same binaries.
