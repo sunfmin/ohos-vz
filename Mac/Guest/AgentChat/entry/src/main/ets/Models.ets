@@ -6,6 +6,16 @@ export interface AuthInfo {
   version: string
 }
 
+export interface NetworkInfo {
+  online: boolean
+  mode: string
+  interface: string
+  gateway: string
+  dns_configured: boolean
+  proxy_present: boolean
+  summary_zh: string
+}
+
 export interface ProjectSummary {
   name: string
   uid: number
@@ -85,8 +95,325 @@ export interface TaskSummary {
   project_identity?: string
   repo_name: string
   branch: string
+  task_branch?: string
+  isolated_workspace?: boolean
+  coordinator_managed?: boolean
   status: string
+  running?: boolean
+  needs_human?: boolean
+  waiting_reason?: string
+  run_to_completion?: boolean
+  draining_to_pause?: boolean
+  schedule_state?: string
+  pause_reason_code?: string
+  pause_reason?: string
+  resume_hint?: string
+  queued_rounds_count?: number
   updated_at: number
+}
+
+export interface RealHardwarePowerInfo {
+  available: boolean
+  source: string
+  power_source: string
+  battery_percent: number
+  charging_status: string
+  thermal_available: boolean
+  thermal_celsius: number
+  thermal_level: string
+  suspend_supported: boolean
+  suspend_modes: string
+  wake_lock_active: boolean
+  background_execution_guaranteed: boolean
+  guarantee_note: string
+  raw_nodes: string[]
+  probed_at: number
+}
+
+export interface SimulatedPowerInfo {
+  active: boolean
+  has_power_source: boolean
+  power_source: string
+  has_battery_percent: boolean
+  battery_percent: number
+  has_low_battery_override: boolean
+  low_battery_override: boolean
+  has_thermal: boolean
+  thermal_level: string
+  thermal_celsius: number
+  screen_locked: boolean
+  system_suspended: boolean
+  last_event_note: string
+  updated_at: number
+}
+
+export interface EffectivePowerInfo {
+  telemetry_origin: string
+  screen_locked: boolean
+  system_suspended: boolean
+  power_source: string
+  battery_percent: number
+  low_battery: boolean
+  thermal_level: string
+  thermal_celsius: number
+  thermal_limited: boolean
+  background_execution_guaranteed: boolean
+  guarantee_note: string
+  summary_zh: string
+}
+
+export interface PowerPolicyInfo {
+  background_continue_enabled: boolean
+  low_battery_threshold: number
+  thermal_pause_level: string
+  lock_screen_hide_content: boolean
+}
+
+export interface PowerEventItem {
+  seq: number
+  timestamp_ms: number
+  origin: string
+  event_type: string
+  summary: string
+  power_source: string
+  battery_percent: number
+  thermal_level: string
+  screen_locked: boolean
+  system_suspended: boolean
+  affected_tasks: string[]
+  elapsed_ms: number
+}
+
+export interface LockScreenTaskSlot {
+  slot_index: number
+  slot_label: string
+  status: string
+  running: boolean
+  schedule_state: string
+  active_phase: string
+  draining_to_pause: boolean
+  run_to_completion: boolean
+  pause_reason_code: string
+  pause_reason: string
+  resume_hint: string
+  completed_steps_count: number
+  queued_rounds_count: number
+  elapsed_ms: number
+  content_redacted: boolean
+  task_id?: string
+  title?: string
+  project?: string
+}
+
+export interface LockScreenSummaryInfo {
+  privacy_hidden: boolean
+  screen_locked: boolean
+  lock_screen_hide_content: boolean
+  header: string
+  power_summary: string
+  telemetry_origin: string
+  background_execution_guaranteed: boolean
+  guarantee_note: string
+  slots: LockScreenTaskSlot[]
+}
+
+export interface PowerTaskCounts {
+  running: number
+  draining_to_pause: number
+  paused_power: number
+  paused_suspend: number
+  paused_manual: number
+  run_to_completion_count: number
+  queued_rounds_total: number
+}
+
+export interface PowerStatusInfo {
+  real_hardware: RealHardwarePowerInfo
+  simulated: SimulatedPowerInfo
+  effective: EffectivePowerInfo
+  policy: PowerPolicyInfo
+  events: PowerEventItem[]
+  lock_screen_summary: LockScreenSummaryInfo
+  task_counts?: PowerTaskCounts
+}
+
+export interface TerminalEntryItem {
+  seq: number
+  command: string
+  cwd: string
+  exit_code: number
+  output: string
+  elapsed_ms: number
+  timestamp_ms: number
+  policy_blocked: boolean
+}
+
+export interface ScreenshotRefItem {
+  path: string
+  caption: string
+  sha256: string
+  selected: boolean
+}
+
+export interface HandoffVersionItem {
+  branch: string
+  commit: string
+  release: string
+  artifact_sha256: string
+}
+
+export interface HandoffChecksItem {
+  permission_ok: boolean
+  permission_note: string
+  source_ok: boolean
+  source_note: string
+  scope_ok: boolean
+  scope_note: string
+}
+
+export interface EvidenceHandoffItem {
+  handoff_id: string
+  source_project: string
+  source_project_identity: string
+  source_task_id: string
+  target_project: string
+  target_project_identity: string
+  target_task_id: string
+  cross_project: boolean
+  screenshots: ScreenshotRefItem[]
+  repro_steps: string[]
+  version: HandoffVersionItem
+  summary: string
+  checks: HandoffChecksItem
+  status: string
+  reason: string
+  created_at: number
+  resolved_at: number
+}
+
+export interface FileConflictItem {
+  conflict_id: string
+  project: string
+  project_identity: string
+  repo_name: string
+  file_path: string
+  task_a_id: string
+  task_a_title: string
+  task_a_branch: string
+  task_b_id: string
+  task_b_title: string
+  task_b_branch: string
+  diff_a: string
+  diff_b: string
+  compare_diff: string
+  status: string
+  resolution_note: string
+  backup_path: string
+  created_at: number
+  resolved_at: number
+}
+
+export interface CoordinatorMessageItem {
+  seq: number
+  role: string
+  title: string
+  text: string
+  related_task_id: string
+  timestamp_ms: number
+}
+
+export interface RecoveryBriefItem {
+  goal: string
+  decisions: string[]
+  remaining_items: string[]
+  evidence_summary: string
+  workspace_copy_dir: string
+  task_branch: string
+  workspace_reconnected: boolean
+  auth_state_preserved: boolean
+  policy_summary: string
+  remembered_rules_count: number
+  pending_confirmations_count: number
+  completed_steps_count: number
+  replayed_commands_on_recovery: number
+}
+
+export interface CoordinatorCounts {
+  total: number
+  running: number
+  waiting_human: number
+  completed: number
+  failed: number
+  cancelled: number
+  unresolved_conflicts: number
+  pending_handoffs: number
+}
+
+export interface CoordinatorTaskCard {
+  task_id: string
+  title: string
+  goal: string
+  project: string
+  project_identity: string
+  repo_name: string
+  branch: string
+  task_branch: string
+  isolated_workspace: boolean
+  workspace_copy_dir: string
+  workspace_path: string
+  workspace_reconnected: boolean
+  terminal_id: string
+  terminal_cwd: string
+  terminal_commands_count: number
+  status: string
+  running: boolean
+  needs_human: boolean
+  waiting_reason: string
+  run_to_completion?: boolean
+  draining_to_pause?: boolean
+  schedule_state?: string
+  active_phase?: string
+  pause_reason_code?: string
+  pause_reason?: string
+  resume_hint?: string
+  queued_rounds_count?: number
+  resumed_count?: number
+  resumed_by?: string
+  elapsed_ms?: number
+  baseline_exit_code: number
+  final_exit_code: number
+  commands_run: number
+  completed_steps_count: number
+  pending_confirmations_count: number
+  attached_evidence_count: number
+  decisions_count: number
+  same_repo_peers: number
+  dispatch_kind: string
+  unresolved_conflicts_count: number
+  pending_handoffs_count: number
+  modified_files: string[]
+  real_progress_summary: string
+  recovery_brief: RecoveryBriefItem
+  updated_at: number
+}
+
+export interface CoordinatorResponse {
+  ok: boolean
+  error?: string
+  error_code?: string
+  coordinator_enabled?: boolean
+  active_task_id?: string
+  auth?: AuthInfo
+  counts?: CoordinatorCounts
+  needs_human_tasks?: CoordinatorTaskCard[]
+  tasks?: CoordinatorTaskCard[]
+  messages?: CoordinatorMessageItem[]
+  handoffs?: EvidenceHandoffItem[]
+  conflicts?: FileConflictItem[]
+  projects?: ProjectSummary[]
+  system_changes?: SystemChangeItem[]
+  power?: PowerStatusInfo
+  dispatched_task_ids?: string[]
 }
 
 export interface PolicyRules {
@@ -279,6 +606,34 @@ export interface TaskDetail {
   next_seq: number
   completed_steps_count: number
   pending_confirmations_count: number
+  run_to_completion?: boolean
+  draining_to_pause?: boolean
+  schedule_state?: string
+  active_phase?: string
+  pause_reason_code?: string
+  pause_reason?: string
+  resume_hint?: string
+  queued_rounds_count?: number
+  resumed_count?: number
+  resumed_by?: string
+  coordinator_managed?: boolean
+  isolated_workspace?: boolean
+  task_copy_id?: string
+  workspace_copy_dir?: string
+  task_branch?: string
+  goal?: string
+  decisions?: string[]
+  remaining_items?: string[]
+  waiting_reason?: string
+  needs_human?: boolean
+  terminal_id?: string
+  terminal_cwd?: string
+  terminal_history?: TerminalEntryItem[]
+  attached_evidence?: EvidenceHandoffItem[]
+  modified_files?: string[]
+  workspace_reconnected?: boolean
+  replayed_commands_on_recovery?: number
+  recovery_brief?: RecoveryBriefItem
   policy: PolicyInfo
   evidence: EvidenceInfo
   active_handoff?: SelectionHandoffInfo
@@ -293,11 +648,14 @@ export interface OverviewResponse {
   ok: boolean
   error?: string
   error_code?: string
+  coordinator_enabled?: boolean
   auth?: AuthInfo
+  network?: NetworkInfo
   active_task_id?: string
   projects?: ProjectSummary[]
   tasks?: TaskSummary[]
   system_changes?: SystemChangeItem[]
+  power?: PowerStatusInfo
 }
 
 export interface TaskResponse {
@@ -305,10 +663,27 @@ export interface TaskResponse {
   error?: string
   error_code?: string
   running?: boolean
+  coordinator_enabled?: boolean
   skipped_duplicate?: boolean
+  deferred_by_power?: boolean
+  pause_reason_code?: string
+  pause_reason?: string
+  resume_hint?: string
   task?: TaskDetail
   auth?: AuthInfo
+  power?: PowerStatusInfo
+  network?: NetworkInfo
   message?: string
+  output?: string
+  exit_code?: number
+  workspace_reconnected?: boolean
+  replayed_commands?: number
+  auth_state_preserved?: boolean
+  recovery_brief?: RecoveryBriefItem
+  conflicts?: FileConflictItem[]
+  conflict?: FileConflictItem
+  handoff?: EvidenceHandoffItem
+  entry?: TerminalEntryItem
   system_changes?: SystemChangeItem[]
 }
 

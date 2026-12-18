@@ -54,12 +54,14 @@ struct EngineEvent {
 struct EngineTurnRequest {
     std::string project;
     std::string task_id;
+    std::string task_copy_id;
     std::string workspace_host_path;
     std::string repo_subdir;   // relative subdir inside workspace (e.g. "zig-math" or ".")
     std::string policy_file;
     std::string policy_dir;
     std::string audit_file;
     std::string auth_dir;
+    std::string evidence_image_path;  // optional user-confirmed cropped region PNG
     std::string prompt;
     std::string resume_thread_id;
     std::string model;
@@ -197,8 +199,16 @@ public:
                text.find("error sending request") != std::string::npos ||
                text.find("stream disconnected") != std::string::npos ||
                text.find("dns error") != std::string::npos ||
-               text.find("timed out") != std::string::npos ||
+               text.find("failed to lookup address") != std::string::npos ||
+               text.find("Name or service not known") != std::string::npos ||
+               text.find("Temporary failure in name resolution") != std::string::npos ||
+               text.find("Could not resolve host") != std::string::npos ||
+               text.find("No route to host") != std::string::npos ||
                text.find("Network is unreachable") != std::string::npos ||
+               text.find("os error 101") != std::string::npos ||
+               text.find("os error -3") != std::string::npos ||
+               text.find("EAI_AGAIN") != std::string::npos ||
+               text.find("timed out") != std::string::npos ||
                text.find("network_drop") != std::string::npos;
     }
 
@@ -333,6 +343,10 @@ public:
             argv.push_back(ohdev_enter_bin_);
             argv.push_back("--project");
             argv.push_back(req.project);
+            if (!req.task_copy_id.empty()) {
+                argv.push_back("--task-copy");
+                argv.push_back(req.task_copy_id);
+            }
             if (!req.policy_dir.empty()) {
                 argv.push_back("--policy-dir");
                 argv.push_back(req.policy_dir);
@@ -343,6 +357,10 @@ public:
             if (!req.auth_dir.empty()) {
                 argv.push_back("--codex-auth");
                 argv.push_back(req.auth_dir);
+            }
+            if (!req.evidence_image_path.empty()) {
+                argv.push_back("--evidence-file");
+                argv.push_back(req.evidence_image_path);
             }
             if (!req.task_id.empty()) {
                 argv.push_back("--task-id");
@@ -379,6 +397,10 @@ public:
             argv.push_back("approval_policy=\"never\"");
             argv.push_back("-C");
             argv.push_back(work_dir);
+            if (!req.evidence_image_path.empty()) {
+                argv.push_back("-i");
+                argv.push_back(req.direct_exec ? req.evidence_image_path : "/run/evidence/crop.png");
+            }
             if (!req.model.empty()) {
                 argv.push_back("-m");
                 argv.push_back(req.model);

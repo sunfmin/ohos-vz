@@ -601,10 +601,12 @@ struct Home {
             this.errorDetail = ''
             this.noticeBanner = `候选版本 ${hh.candidate_release} 已在原处启动，请试用后选择保留或撤回`
           } else if (hh.trial_status === 'failed' || hh.trial_status === 'disconnected' ||
+                     hh.trial_status === 'offline' ||
                      hh.trial_status === 'stale_version' || hh.trial_status === 'interrupted') {
             this.mode = 'normal'
             this.hasBox = false
             this.errorTitle = hh.trial_status === 'stale_version' ? '版本已过期（稳定版未替换）'
+              : hh.trial_status === 'offline' ? '设备离线（稳定版未替换）'
               : hh.trial_status === 'disconnected' ? '连接中断（稳定版未替换）'
               : hh.trial_status === 'interrupted' ? '试用已中断（已恢复稳定版）'
               : '修复或测试失败（稳定版未替换）'

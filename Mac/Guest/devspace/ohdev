@@ -145,6 +145,9 @@ cmd_use() {
 
 cmd_enter() {
   require_runtime
+  if [ $# -ge 3 ] && [ "$2" = "--task" ]; then
+    exec "$RUNTIME/bin/ohdev-enter" --project "$1" --task-copy "$3" --shell
+  fi
   if [ $# -ge 1 ]; then
     exec "$RUNTIME/bin/ohdev-enter" --project "$1" --shell
   fi
@@ -153,13 +156,23 @@ cmd_enter() {
 
 cmd_exec() {
   require_runtime
-  [ $# -ge 2 ] || die "usage: ohdev exec <project> -- <command...>"
+  [ $# -ge 2 ] || die "usage: ohdev exec <project> [--task <task-id>] -- <command...>"
   name="$1"
   shift
+  task_copy=""
+  if [ "${1:-}" = "--task" ]; then
+    shift
+    [ $# -ge 1 ] || die "missing task id after --task"
+    task_copy="$1"
+    shift
+  fi
   if [ "${1:-}" = "--" ]; then
     shift
   fi
   [ $# -ge 1 ] || die "missing command for ohdev exec"
+  if [ -n "$task_copy" ]; then
+    exec "$RUNTIME/bin/ohdev-enter" --project "$name" --task-copy "$task_copy" -- "$@"
+  fi
   exec "$RUNTIME/bin/ohdev-enter" --project "$name" -- "$@"
 }
 
@@ -382,15 +395,11 @@ cmd_uninstall() {
     fi
   fi
   restart_ghostty_if_installed
-  if [ -L /data/tools/ohdev ] || [ -f /data/tools/ohdev ]; then
-    rm -f /data/tools/ohdev
-  fi
-  if [ -L /data/tools/ohapp ] || [ -f /data/tools/ohapp ]; then
-    rm -f /data/tools/ohapp
-  fi
-  if [ -L /data/tools/ohsvc ] || [ -f /data/tools/ohsvc ]; then
-    rm -f /data/tools/ohsvc
-  fi
+  for tool in ohdev ohapp ohsvc ohdev-bootd ohdev-doctor; do
+    if [ -L "/data/tools/$tool" ] || [ -f "/data/tools/$tool" ]; then
+      rm -f "/data/tools/$tool"
+    fi
+  done
   rm -rf "$RUNTIME"
   printf 'dev workspace runtime removed; projects preserved at %s\n' "$PROJECTS"
 }
@@ -407,8 +416,8 @@ usage() {
     '  remove-config <project>   Undo: remove run config/preview entry, keep repo & data' \
     '  list                      List initialized projects' \
     '  use <project>             Select active project for Ghostty terminal' \
-    '  enter [project]           Open interactive shell in project workspace' \
-    '  exec <project> -- <cmd>   Run command inside project workspace' \
+    '  enter [project [--task ID]]     Open interactive shell in project or task copy' \
+    '  exec <proj> [--task ID] -- CMD  Run command inside project or task copy' \
     '  enable                    Route Ghostty terminal to dev workspace' \
     '  disable                   Route Ghostty terminal back to debug /root/talk' \
     '  status                    Show runtime, active project, and tool versions' \

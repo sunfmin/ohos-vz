@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(captureclient)
+add_library(captureclient SHARED captureclient.cpp)
+target_compile_features(captureclient PRIVATE cxx_std_17)
+target_compile_options(captureclient PRIVATE -O2 -Wall -Wextra -Werror -Qunused-arguments)
+target_link_libraries(captureclient PUBLIC libace_napi.z.so libhilog_ndk.z.so)

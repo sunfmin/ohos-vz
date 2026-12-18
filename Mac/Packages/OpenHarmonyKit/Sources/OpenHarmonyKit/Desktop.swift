@@ -15,6 +15,7 @@ public enum Desktop {
     public static let home = "echo H >&3"
     public static let systemHome = keyPress(1)
     public static let terminal = "echo G >&3"
+    public static let capture = "echo C >&3"
     // This is the host's private command console. Leave the user's PTY alone.
     // Without line editing, the console can also work on images without stty.
     public static let quietConsole = "PS1= PS2=; set +o emacs; set +o vi; "

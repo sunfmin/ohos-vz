@@ -13,6 +13,8 @@ PID_FILE="$STATE_DIR/ohagentd.pid"
 LOG_FILE="$STATE_DIR/ohagentd.log"
 APP_SOCK="${OHAGENT_APP_SOCK:-/data/app/el2/100/base/com.sunfmin.agent/haps/entry/files/agent.sock}"
 PREVIEW_SOCK="${OHAGENT_PREVIEW_SOCK:-/data/app/el2/100/base/com.sunfmin.preview/haps/entry/files/agent.sock}"
+CAPTURE_SOCK="${OHAGENT_CAPTURE_SOCK:-/data/app/el2/100/base/com.sunfmin.capture/haps/entry/files/agent.sock}"
+SPEECH_RT="$RUNTIME/speech"
 
 die() {
   printf 'ohagent-ctl: %s\n' "$*" >&2
@@ -26,16 +28,23 @@ cmd_start() {
   chmod 0700 "$AUTH_DIR"
   if [ -s "$PID_FILE" ]; then
     pid=$(cat "$PID_FILE" 2>/dev/null || true)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    comm=""
+    if [ -n "$pid" ] && [ -r "/proc/$pid/comm" ]; then
+      IFS= read -r comm < "/proc/$pid/comm" || comm=""
+    fi
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ "$comm" = "ohagentd" ] && [ -S "$STATE_DIR/control.sock" ]; then
       printf 'ohagentd already running (pid=%s)\n' "$pid"
       return 0
     fi
-    rm -f "$PID_FILE"
+    rm -f "$PID_FILE" "$STATE_DIR/control.sock"
   fi
   "$AGENT_RT/bin/ohagentd" \
     --socket "$STATE_DIR/control.sock" \
     --app-socket "$APP_SOCK" \
     --preview-socket "$PREVIEW_SOCK" \
+    --capture-socket "$CAPTURE_SOCK" \
+    --whisper-bin "$SPEECH_RT/bin/whisper-cli" \
+    --whisper-model "$SPEECH_RT/models/ggml-base.bin" \
     --dev-root "$DEV_ROOT" \
     --state-dir "$STATE_DIR" \
     --auth-dir "$AUTH_DIR" \
@@ -69,7 +78,7 @@ cmd_stop() {
     fi
     rm -f "$PID_FILE"
   fi
-  rm -f "$STATE_DIR/control.sock" "$APP_SOCK" "$PREVIEW_SOCK"
+  rm -f "$STATE_DIR/control.sock" "$APP_SOCK" "$PREVIEW_SOCK" "$CAPTURE_SOCK"
   printf 'ohagentd stopped\n'
 }
 
@@ -99,6 +108,86 @@ cmd_status() {
   else
     printf 'selection-handoff: enabled\n'
   fi
+  if [ -f "$STATE_DIR/coordinator.disabled" ]; then
+    printf 'coordinator: disabled\n'
+  else
+    printf 'coordinator: enabled\n'
+  fi
+  if [ -f "$STATE_DIR/background_continue.disabled" ]; then
+    printf 'background-continue: disabled\n'
+  else
+    printf 'background-continue: enabled\n'
+  fi
+  if [ -f "$STATE_DIR/system-entry.disabled" ]; then
+    printf 'system-entry: disabled\n'
+  else
+    printf 'system-entry: enabled\n'
+  fi
+  if [ -f "$STATE_DIR/voice.disabled" ]; then
+    printf 'voice-asr: disabled\n'
+  else
+    printf 'voice-asr: enabled\n'
+  fi
+  if [ -x "$SPEECH_RT/bin/whisper-cli" ]; then
+    printf 'speech-engine: whisper.cpp (%s)\n' "$SPEECH_RT"
+  else
+    printf 'speech-engine: absent\n'
+  fi
+}
+
+cmd_disable_background_continue() {
+  mkdir -p "$STATE_DIR"
+  printf 'disabled\n' > "$STATE_DIR/background_continue.disabled"
+  chmod 0644 "$STATE_DIR/background_continue.disabled"
+  if [ -S "$STATE_DIR/control.sock" ] && [ -x "$AGENT_RT/bin/ohagent" ]; then
+    "$AGENT_RT/bin/ohagent" --socket "$STATE_DIR/control.sock" '{"op":"set_background_continue","enabled":false}' >/dev/null 2>&1 || true
+  fi
+  printf 'background continuation disabled (Undo); task checkpoints and manual resume preserved\n'
+}
+
+cmd_enable_background_continue() {
+  rm -f "$STATE_DIR/background_continue.disabled"
+  if [ -S "$STATE_DIR/control.sock" ] && [ -x "$AGENT_RT/bin/ohagent" ]; then
+    "$AGENT_RT/bin/ohagent" --socket "$STATE_DIR/control.sock" '{"op":"set_background_continue","enabled":true}' >/dev/null 2>&1 || true
+  fi
+  printf 'background continuation enabled\n'
+}
+
+cmd_disable_coordinator() {
+  mkdir -p "$STATE_DIR"
+  printf 'disabled\n' > "$STATE_DIR/coordinator.disabled"
+  chmod 0644 "$STATE_DIR/coordinator.disabled"
+  printf 'coordinator dispatch disabled; task workspaces and single-session entry remain recoverable\n'
+}
+
+cmd_enable_coordinator() {
+  rm -f "$STATE_DIR/coordinator.disabled"
+  printf 'coordinator dispatch enabled\n'
+}
+
+cmd_disable_system_entry() {
+  mkdir -p "$STATE_DIR"
+  printf 'disabled\n' > "$STATE_DIR/system-entry.disabled"
+  printf 'disabled\n' > "$STATE_DIR/voice.disabled"
+  chmod 0644 "$STATE_DIR/system-entry.disabled" "$STATE_DIR/voice.disabled"
+  printf 'global system capture entry and voice auth disabled; in-app selection and text chat remain active\n'
+}
+
+cmd_enable_system_entry() {
+  rm -f "$STATE_DIR/system-entry.disabled" "$STATE_DIR/voice.disabled"
+  printf 'global system capture entry and voice auth enabled\n'
+}
+
+cmd_disable_voice() {
+  mkdir -p "$STATE_DIR"
+  printf 'disabled\n' > "$STATE_DIR/voice.disabled"
+  chmod 0644 "$STATE_DIR/voice.disabled"
+  printf 'voice recording/ASR disabled; text input remains active\n'
+}
+
+cmd_enable_voice() {
+  rm -f "$STATE_DIR/voice.disabled"
+  printf 'voice recording/ASR enabled\n'
 }
 
 cmd_disable_handoff() {
@@ -138,10 +227,18 @@ case "$sub" in
   status) cmd_status ;;
   disable-handoff) cmd_disable_handoff ;;
   enable-handoff) cmd_enable_handoff ;;
+  disable-coordinator) cmd_disable_coordinator ;;
+  enable-coordinator) cmd_enable_coordinator ;;
+  disable-background-continue) cmd_disable_background_continue ;;
+  enable-background-continue) cmd_enable_background_continue ;;
+  disable-system-entry) cmd_disable_system_entry ;;
+  enable-system-entry) cmd_enable_system_entry ;;
+  disable-voice) cmd_disable_voice ;;
+  enable-voice) cmd_enable_voice ;;
   revoke-auth) cmd_revoke_auth ;;
   uninstall) cmd_uninstall ;;
   *)
-    printf 'Usage: ohagent-ctl {start|stop|restart|status|disable-handoff|enable-handoff|revoke-auth|uninstall}\n' >&2
+    printf 'Usage: ohagent-ctl {start|stop|restart|status|disable-handoff|enable-handoff|disable-coordinator|enable-coordinator|disable-background-continue|enable-background-continue|disable-system-entry|enable-system-entry|disable-voice|enable-voice|revoke-auth|uninstall}\n' >&2
     exit 2
     ;;
 esac

@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Truefit-checked offline stand-in for whisper-cli 1.9.6.
+
+Matches real `whisper-cli` CLI behavior for `--version`, missing-file exit code,
+and `-m <model> -l zh -nt -f <wav>` transcription without running neural weights
+during offline gate tests. Fault modes are selected via WHISPER_STANDIN_FAULT.
+"""
+
+import os
+from pathlib import Path
+import sys
+
+VERSION = "whisper.cpp version: 1.9.6"
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if "--version" in args:
+        print(VERSION)
+        return 0
+
+    fault = os.environ.get("WHISPER_STANDIN_FAULT", "")
+    model_path = ""
+    wav_path = ""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-m", "--model") and i + 1 < len(args):
+            model_path = args[i + 1]
+            i += 2
+            continue
+        if a in ("-f", "--file") and i + 1 < len(args):
+            wav_path = args[i + 1]
+            i += 2
+            continue
+        if a in ("-l", "--language", "-t", "--threads", "--prompt") and i + 1 < len(args):
+            i += 2
+            continue
+        i += 1
+
+    if not wav_path or not Path(wav_path).is_file():
+        print(f"error: input file not found '{wav_path}'", file=sys.stderr)
+        print("error: no input files specified", file=sys.stderr)
+        return 2
+
+    if fault == "bad_model" or not model_path or not Path(model_path).is_file():
+        print(f"error: model file not found '{model_path}'", file=sys.stderr)
+        return 3
+
+    if fault == "asr_fail":
+        print("error: whisper decode failed (injected fault)", file=sys.stderr)
+        return 1
+
+    if fault == "empty":
+        print("[BLANK_AUDIO]")
+        return 0
+
+    custom = os.environ.get("WHISPER_STANDIN_TEXT", "把导出按钮对齐到左侧")
+    print(custom)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
