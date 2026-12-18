@@ -113,6 +113,8 @@ class Page {
                 }
             }
             if (fds[1].revents && d.receive()) {
+                fbWidth.store(d.width());
+                fbHeight.store(d.height());
                 surface.show(d);
                 ready = true;
             }
@@ -121,6 +123,8 @@ class Page {
     }
 public:
     std::atomic<bool> ready{false};
+    std::atomic<unsigned> fbWidth{0};
+    std::atomic<unsigned> fbHeight{0};
     Page(uint64_t surfaceId, std::string dir) : files(std::move(dir)), id(surfaceId) {
         if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, channel)) return;
         worker = std::thread([this] {
@@ -144,6 +148,100 @@ public:
 };
 
 std::unique_ptr<Page> page;
+
+std::string get_utf8(napi_env env, napi_value v) {
+    size_t len = 0;
+    if (napi_get_value_string_utf8(env, v, nullptr, 0, &len) != napi_ok) return "";
+    std::string out(len, '\0');
+    size_t copied = 0;
+    if (napi_get_value_string_utf8(env, v, out.data(), len + 1, &copied) != napi_ok) return "";
+    out.resize(copied);
+    return out;
+}
+
+int connect_agent_unix(const std::string& path, int timeout_sec) {
+    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    timeval tv{timeout_sec, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (path.size() >= sizeof(addr.sun_path)) {
+        ::close(fd);
+        return -1;
+    }
+    std::strcpy(addr.sun_path, path.c_str());
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+napi_value request_agent(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string sock_path = (argc >= 1) ? get_utf8(env, args[0]) : "";
+    std::string payload = (argc >= 2) ? get_utf8(env, args[1]) : "";
+
+    std::string response;
+    int fd = connect_agent_unix(sock_path, 6);
+    if (fd < 0) {
+        response = "{\"ok\":false,\"error_code\":\"daemon_unreachable\","
+                   "\"error\":\"设备侧代理服务未连接，请确认 ohagentd 已启动\"}";
+    } else {
+        std::string line = payload + "\n";
+        const char* p = line.data();
+        size_t left = line.size();
+        bool write_ok = true;
+        while (left > 0) {
+            ssize_t n = ::write(fd, p, left);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                write_ok = false;
+                break;
+            }
+            p += n;
+            left -= static_cast<size_t>(n);
+        }
+        if (write_ok) {
+            char buf[4096];
+            for (;;) {
+                ssize_t n = ::read(fd, buf, sizeof(buf));
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                response.append(buf, static_cast<size_t>(n));
+                size_t nl = response.find('\n');
+                if (nl != std::string::npos) {
+                    response.resize(nl);
+                    break;
+                }
+                if (response.size() > 2 * 1024 * 1024) break;
+            }
+        }
+        ::close(fd);
+        if (response.empty()) {
+            response = "{\"ok\":false,\"error_code\":\"empty_response\","
+                       "\"error\":\"设备侧代理服务未返回响应\"}";
+        }
+    }
+
+    napi_value out;
+    napi_create_string_utf8(env, response.data(), response.size(), &out);
+    return out;
+}
+
+napi_value frame_size_fn(napi_env env, napi_callback_info) {
+    unsigned w = page ? page->fbWidth.load() : 0;
+    unsigned h = page ? page->fbHeight.load() : 0;
+    char buf[48];
+    int n = std::snprintf(buf, sizeof(buf), "%ux%u", w, h);
+    napi_value out;
+    napi_create_string_utf8(env, buf, n > 0 ? size_t(n) : 0, &out);
+    return out;
+}
 
 napi_value call(napi_env env, napi_callback_info info) {
     size_t count = 3;
@@ -178,6 +276,11 @@ napi_value init(napi_env env, napi_value exports) {
         napi_create_function(env, names[i], NAPI_AUTO_LENGTH, call, reinterpret_cast<void*>(i), &fn);
         napi_set_named_property(env, exports, names[i], fn);
     }
+    napi_value req_fn, fs_fn;
+    napi_create_function(env, "request", NAPI_AUTO_LENGTH, request_agent, nullptr, &req_fn);
+    napi_create_function(env, "frameSize", NAPI_AUTO_LENGTH, frame_size_fn, nullptr, &fs_fn);
+    napi_set_named_property(env, exports, "request", req_fn);
+    napi_set_named_property(env, exports, "frameSize", fs_fn);
     return exports;
 }
 

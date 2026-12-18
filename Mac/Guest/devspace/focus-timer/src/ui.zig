@@ -321,7 +321,7 @@ pub fn computeLayout(width_u: u32, height_u: u32, state: *const TimerState, ctx:
             .action = .toggle_run,
             .rect = pair.primary,
             .source_file = "src/ui.zig",
-            .source_line = 24,
+            .source_line = 26,
         });
         layout.addControl(.{
             .id = "reset_action",
@@ -329,7 +329,7 @@ pub fn computeLayout(width_u: u32, height_u: u32, state: *const TimerState, ctx:
             .action = .reset,
             .rect = pair.reset,
             .source_file = "src/ui.zig",
-            .source_line = 23,
+            .source_line = 25,
         });
     } else {
         // Portrait vertical stack.
@@ -377,7 +377,7 @@ pub fn computeLayout(width_u: u32, height_u: u32, state: *const TimerState, ctx:
             .action = .toggle_run,
             .rect = pair.primary,
             .source_file = "src/ui.zig",
-            .source_line = 24,
+            .source_line = 26,
         });
         layout.addControl(.{
             .id = "reset_action",
@@ -385,7 +385,7 @@ pub fn computeLayout(width_u: u32, height_u: u32, state: *const TimerState, ctx:
             .action = .reset,
             .rect = pair.reset,
             .source_file = "src/ui.zig",
-            .source_line = 23,
+            .source_line = 25,
         });
     }
 

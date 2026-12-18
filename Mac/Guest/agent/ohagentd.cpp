@@ -98,9 +98,10 @@ void serve_client(int fd, ohagent::AgentService& svc) {
 
 void usage() {
     std::fprintf(stderr,
-                 "Usage: ohagentd [--socket PATH] [--app-socket PATH] [--dev-root DIR]\n"
-                 "                [--state-dir DIR] [--auth-dir DIR] [--ohdev-enter BIN]\n"
-                 "                [--ohdev-guard BIN] [--codex-bin BIN] [--direct-exec]\n");
+                 "Usage: ohagentd [--socket PATH] [--app-socket PATH] [--preview-socket PATH]\n"
+                 "                [--dev-root DIR] [--state-dir DIR] [--auth-dir DIR]\n"
+                 "                [--ohdev-enter BIN] [--ohdev-guard BIN] [--ohapp-bin BIN]\n"
+                 "                [--codex-bin BIN] [--direct-exec]\n");
     std::exit(2);
 }
 
@@ -114,12 +115,15 @@ int main(int argc, char** argv) {
     ohagent::ServiceConfig cfg;
     std::string control_sock = "/data/dev/agent/control.sock";
     std::string app_sock = "/data/app/el2/100/base/com.sunfmin.agent/haps/entry/files/agent.sock";
+    std::string preview_sock = "/data/app/el2/100/base/com.sunfmin.preview/haps/entry/files/agent.sock";
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
             control_sock = argv[++i];
         } else if (std::strcmp(argv[i], "--app-socket") == 0 && i + 1 < argc) {
             app_sock = argv[++i];
+        } else if (std::strcmp(argv[i], "--preview-socket") == 0 && i + 1 < argc) {
+            preview_sock = argv[++i];
         } else if (std::strcmp(argv[i], "--dev-root") == 0 && i + 1 < argc) {
             cfg.dev_root = argv[++i];
         } else if (std::strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {
@@ -128,6 +132,8 @@ int main(int argc, char** argv) {
             cfg.auth_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--ohdev-enter") == 0 && i + 1 < argc) {
             cfg.ohdev_enter_bin = argv[++i];
+        } else if (std::strcmp(argv[i], "--ohapp-bin") == 0 && i + 1 < argc) {
+            cfg.ohapp_bin = argv[++i];
         } else if (std::strcmp(argv[i], "--ohdev-guard") == 0 && i + 1 < argc) {
             cfg.ohdev_guard_bin = argv[++i];
         } else if (std::strcmp(argv[i], "--codex-bin") == 0 && i + 1 < argc) {
@@ -147,24 +153,28 @@ int main(int argc, char** argv) {
     }
 
     int app_fd = -1;
-    auto try_bind_app_sock = [&]() {
-        if (app_fd >= 0 || app_sock.empty()) return;
-        size_t slash = app_sock.rfind('/');
+    int preview_fd = -1;
+    auto try_bind_client_sock = [](const std::string& path, int& fd_ref) {
+        if (fd_ref >= 0 || path.empty()) return;
+        size_t slash = path.rfind('/');
         if (slash == std::string::npos) return;
-        std::string dir = app_sock.substr(0, slash);
+        std::string dir = path.substr(0, slash);
         struct stat st {};
         if (::stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return;
-        app_fd = bind_unix_socket(app_sock, 0660, st.st_uid, st.st_gid, true);
+        fd_ref = bind_unix_socket(path, 0660, st.st_uid, st.st_gid, true);
     };
-    try_bind_app_sock();
+    try_bind_client_sock(app_sock, app_fd);
+    try_bind_client_sock(preview_sock, preview_fd);
 
     ohagent::AgentService service(cfg);
 
     while (!g_stop.load()) {
-        if (app_fd < 0) try_bind_app_sock();
+        if (app_fd < 0) try_bind_client_sock(app_sock, app_fd);
+        if (preview_fd < 0) try_bind_client_sock(preview_sock, preview_fd);
         std::vector<pollfd> pfds;
         pfds.push_back({ctrl_fd, POLLIN, 0});
         if (app_fd >= 0) pfds.push_back({app_fd, POLLIN, 0});
+        if (preview_fd >= 0) pfds.push_back({preview_fd, POLLIN, 0});
         int rc = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 500);
         if (rc < 0) {
             if (errno == EINTR) continue;
@@ -181,7 +191,9 @@ int main(int argc, char** argv) {
 
     if (ctrl_fd >= 0) ::close(ctrl_fd);
     if (app_fd >= 0) ::close(app_fd);
+    if (preview_fd >= 0) ::close(preview_fd);
     ::unlink(control_sock.c_str());
     if (!app_sock.empty()) ::unlink(app_sock.c_str());
+    if (!preview_sock.empty()) ::unlink(preview_sock.c_str());
     return 0;
 }
