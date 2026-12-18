@@ -27,6 +27,16 @@ runs one benchmark test repeatedly on a fresh VM.
 kernel_linux_6.6 in an Apple `container` (source in a case-sensitive volume);
 it is not needed for the Oniro images.
 
+## Autonomous device cold boot
+
+For host-free OpenHarmony startup (no HDC, host proxy, or root console input),
+build `vendor-autonomous.img` with `Mac/Guest/boot/prepare_vendor.py`, enable
+`ohdev-bootd enable-autonomous`, and verify with `ohdev-doctor --require-autonomous`
+or `scripts/verify-autonomous-boot.py` (which uses `ohvz --no-console-input` and
+`--no-net`). See `Mac/docs/adr/0011-autonomous-device-cold-boot.md` for the
+board-support boundary, reproducible image provisioning, and rollback to the
+Mac VM path.
+
 ## hdc from the Mac
 
 The VZ NAT network has no route from the host into the guest, so the guest dials

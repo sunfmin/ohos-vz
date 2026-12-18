@@ -154,6 +154,8 @@ int main(void) {
             go_home();
         } else if (line[0] == 'G') {
             system("aa start -a EntryAbility -b com.sunfmin.ghostty -u 100");
+        } else if (line[0] == 'C') {
+            system("/data/tools/ohcapture trigger --source shortcut >/dev/null 2>&1 &");
         } else if (line[0] == 'Q') break;
     }
     contact(0, 0, 0);

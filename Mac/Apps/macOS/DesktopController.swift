@@ -353,4 +353,5 @@ final class DesktopController: NSViewController {
     @objc func systemHome() { machine?.send(Desktop.systemHome) }
     @objc func home() { machine?.send(Desktop.home) }
     @objc func terminal() { machine?.send(Desktop.terminal) }
+    @objc func capture() { machine?.send(Desktop.capture) }
 }

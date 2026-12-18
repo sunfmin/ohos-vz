@@ -1,8 +1,8 @@
 {
   "suites": {
     "openharmony-kit": {
-      "prod_lines": 424,
-      "test_lines": 268,
+      "prod_lines": 425,
+      "test_lines": 269,
       "tests": 23,
       "failures": 0,
       "test_seconds": 0.023,
@@ -15,7 +15,7 @@
   "measured": {
     "openharmony-kit": {
       "uncovered_lines": 39,
-      "test_seconds": 0.023
+      "test_seconds": 0.028
     }
   }
 }

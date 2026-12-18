@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Build, install, or uninstall the OpenHarmony Codex Project Agent runtime."""
 
+from __future__ import annotations
+
 import argparse
 import os
 from pathlib import Path
@@ -93,6 +95,7 @@ DEV_ROOT="${{OHDEV_ROOT:-/data/dev}}"
 RUNTIME="$DEV_ROOT/runtime"
 AGENT_RT="$RUNTIME/agent"
 CODEX_RT="$RUNTIME/codex"
+SPEECH_RT="$RUNTIME/speech"
 STATE_DIR="$DEV_ROOT/agent"
 AUTH_DIR="$DEV_ROOT/auth/codex"
 
@@ -117,7 +120,8 @@ cp "$SRC_DIR/runtime/agent/bin/ohdev-guard" "$AGENT_RT/bin/ohdev-guard"
 cp "$SRC_DIR/runtime/agent/bin/ohagentd" "$AGENT_RT/bin/ohagentd"
 cp "$SRC_DIR/runtime/agent/bin/ohagent" "$AGENT_RT/bin/ohagent"
 cp "$SRC_DIR/runtime/agent/bin/ohagent-ctl" "$AGENT_RT/bin/ohagent-ctl"
-chmod 0755 "$AGENT_RT/bin/ohdev-guard" "$AGENT_RT/bin/ohagentd" "$AGENT_RT/bin/ohagent" "$AGENT_RT/bin/ohagent-ctl"
+cp "$SRC_DIR/runtime/agent/bin/ohcapture" "$AGENT_RT/bin/ohcapture"
+chmod 0755 "$AGENT_RT/bin/ohdev-guard" "$AGENT_RT/bin/ohagentd" "$AGENT_RT/bin/ohagent" "$AGENT_RT/bin/ohagent-ctl" "$AGENT_RT/bin/ohcapture"
 
 for w in {wrappers_list}; do
   ln -sf ../bin/ohdev-guard "$AGENT_RT/guard-bin/$w"
@@ -129,14 +133,24 @@ if [ -d "$SRC_DIR/runtime/codex" ]; then
   chmod -R a+rX,go-w "$CODEX_RT"
 fi
 
+if [ -d "$SRC_DIR/runtime/speech" ]; then
+  rm -rf "$SPEECH_RT"
+  cp -RP "$SRC_DIR/runtime/speech" "$SPEECH_RT"
+  chmod -R a+rX,go-w "$SPEECH_RT"
+fi
+
 chown -R 0:0 "$AGENT_RT"
 chmod -R a+rX,go-w "$AGENT_RT"
 if [ -d "$CODEX_RT" ]; then
   chown -R 0:0 "$CODEX_RT"
 fi
+if [ -d "$SPEECH_RT" ]; then
+  chown -R 0:0 "$SPEECH_RT"
+fi
 
 ln -sf "$AGENT_RT/bin/ohagent" /data/tools/ohagent
 ln -sf "$AGENT_RT/bin/ohagent-ctl" /data/tools/ohagent-ctl
+ln -sf "$AGENT_RT/bin/ohcapture" /data/tools/ohcapture
 
 if [ "${{1:-}}" != "--no-start" ]; then
   "$AGENT_RT/bin/ohagent-ctl" start
@@ -186,6 +200,22 @@ def cmd_build(args: argparse.Namespace) -> Path:
         zig_build_static(HERE / "ohagent.cpp", rt / "agent/bin/ohagent", cpp=True)
         shutil.copy2(HERE / "ohagent-ctl", rt / "agent/bin/ohagent-ctl")
         (rt / "agent/bin/ohagent-ctl").chmod(0o755)
+        shutil.copy2(HERE / "ohcapture", rt / "agent/bin/ohcapture")
+        (rt / "agent/bin/ohcapture").chmod(0o755)
+
+        speech_dir = Path(args.speech_dir) if getattr(args, "speech_dir", None) else None
+        if speech_dir and (speech_dir / "bin/whisper-cli").is_file():
+            sdst_bin = rt / "speech/bin"
+            sdst_mod = rt / "speech/models"
+            sdst_bin.mkdir(parents=True, exist_ok=True)
+            sdst_mod.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(speech_dir / "bin/whisper-cli", sdst_bin / "whisper-cli")
+            (sdst_bin / "whisper-cli").chmod(0o755)
+            models_src = speech_dir / "models"
+            if models_src.is_dir():
+                for mf in sorted(models_src.glob("ggml-*.bin")):
+                    shutil.copy2(mf, sdst_mod / mf.name)
+                    (sdst_mod / mf.name).chmod(0o644)
 
         if codex_dir:
             cdst = rt / "codex/bin"
@@ -218,6 +248,7 @@ def main() -> None:
         help="output padded tar path",
     )
     p_build.add_argument("--codex-dir", help="path to cached ARM64 codex-0.177.4 directory")
+    p_build.add_argument("--speech-dir", help="optional path to ARM64 whisper-cli + ggml model directory")
     p_build.add_argument("--no-codex", action="store_true", help="omit codex binary from bundle")
     p_build.set_defaults(func=cmd_build)
 

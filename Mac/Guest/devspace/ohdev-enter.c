@@ -254,7 +254,8 @@ static void usage(void) {
     fprintf(stderr,
             "Usage: ohdev-enter [--host-root DIR] [--project NAME] [--task-copy ID] [--mount-primary-ro]\n"
             "                   [--policy FILE | --policy-dir DIR] [--workdir DIR] [--codex-auth DIR]\n"
-            "                   [--task-id ID] [--audit-fd N] [--agent-guard] [--shell | -- CMD [ARGS...]]\n");
+            "                   [--evidence-file FILE] [--task-id ID] [--audit-fd N] [--agent-guard]\n"
+            "                   [--shell | -- CMD [ARGS...]]\n");
     _exit(2);
 }
 
@@ -267,6 +268,7 @@ int main(int argc, char **argv) {
     const char *policy_dir = NULL;
     const char *workdir_arg = NULL;
     const char *codex_auth_dir = NULL;
+    const char *evidence_file = NULL;
     const char *task_id = NULL;
     int audit_fd = -1;
     bool agent_guard = false;
@@ -297,6 +299,9 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--codex-auth") == 0) {
             if (++i >= argc) usage();
             codex_auth_dir = argv[i];
+        } else if (strcmp(argv[i], "--evidence-file") == 0) {
+            if (++i >= argc) usage();
+            evidence_file = argv[i];
         } else if (strcmp(argv[i], "--task-id") == 0) {
             if (++i >= argc) usage();
             task_id = argv[i];
@@ -603,11 +608,19 @@ int main(int argc, char **argv) {
     write_text_file(dst, etc_content, 0644);
 
     char resolv_src[PATH_MAX];
-    join_path(resolv_src, sizeof(resolv_src), host_root, "/etc/resolv.conf");
     snprintf(dst, sizeof(dst), "%s/etc/resolv.conf", mnt_dir);
-    copy_file_if_present(resolv_src, dst, 0644);
+    join_path(resolv_src, sizeof(resolv_src), host_root, "/data/dev/runtime/resolv.conf");
+    if (is_real_file(resolv_src)) {
+        copy_file_if_present(resolv_src, dst, 0644);
+    } else {
+        join_path(resolv_src, sizeof(resolv_src), host_root, "/etc/resolv.conf");
+        copy_file_if_present(resolv_src, dst, 0644);
+    }
 
     snprintf(src, sizeof(src), "%s/etc/ssl", base_root);
+    if (!is_real_dir(src)) {
+        join_path(src, sizeof(src), host_root, "/etc/ssl");
+    }
     if (is_real_dir(src)) {
         snprintf(dst, sizeof(dst), "%s/etc/ssl", mnt_dir);
         mkdir_checked(dst, 0755);
@@ -630,13 +643,17 @@ int main(int argc, char **argv) {
         die_errno("remount etc ro");
     }
 
-    // Ephemeral /run/codex-home for authorized Codex sessions (never inside /workspace).
-    // Persist only thread sessions under /home/dev/.codex-sessions so resume works across turns.
-    if (codex_auth_dir && is_real_dir(codex_auth_dir)) {
+    // Ephemeral /run/codex-home for authorized Codex sessions (never inside /workspace),
+    // and optional /run/evidence/crop.png for user-confirmed cropped selection images.
+    bool need_run_tmpfs = (codex_auth_dir && is_real_dir(codex_auth_dir)) ||
+                          (evidence_file && is_real_file(evidence_file));
+    if (need_run_tmpfs) {
         snprintf(dst, sizeof(dst), "%s/run", mnt_dir);
         if (mount("tmpfs", dst, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=32m,mode=0755") != 0) {
             die_errno("mount run tmpfs");
         }
+    }
+    if (codex_auth_dir && is_real_dir(codex_auth_dir)) {
         snprintf(dst, sizeof(dst), "%s/run/codex-home", mnt_dir);
         mkdir_checked(dst, 0700);
         if (chown(dst, (uid_t)meta.uid, (gid_t)meta.gid) != 0) die_errno("chown codex-home");
@@ -659,6 +676,13 @@ int main(int argc, char **argv) {
         char sess_target[160];
         snprintf(sess_target, sizeof(sess_target), "/home/dev/%s", sess_name);
         if (symlink(sess_target, dst) != 0) die_errno("symlink codex sessions");
+    }
+    if (evidence_file && is_real_file(evidence_file)) {
+        snprintf(dst, sizeof(dst), "%s/run/evidence", mnt_dir);
+        mkdir_checked(dst, 0700);
+        if (chown(dst, (uid_t)meta.uid, (gid_t)meta.gid) != 0) die_errno("chown evidence dir");
+        snprintf(dst, sizeof(dst), "%s/run/evidence/crop.png", mnt_dir);
+        copy_file_if_present_sized(evidence_file, dst, 0400, 8 * 1024 * 1024, (uid_t)meta.uid, (gid_t)meta.gid, true);
     }
 
     // Private /dev with allowlisted safe devices only (no hvc*, uinput, ohvz*, block/*).

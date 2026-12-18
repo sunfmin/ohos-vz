@@ -1,0 +1,16 @@
+{
+  "by": "truefit 0.1.55",
+  "cases": {
+    "missing-input": "agree",
+    "missing-model": "agree",
+    "version": "agree"
+  },
+  "date": "2026-12-18",
+  "digest": "04d37e445c767533afa5a1a41cd8d33f82962e1705c55c52e4fdf50a9ddc9ef1",
+  "inputs": {
+    "Tests/standins/whisper-standin": "8995bb429d78c2a2b920d08070cef5dc1369f906f15e0d101226700582df29a2",
+    "truefit.toml [[standin]]": "f6f3824daf0cb472b5f196588c073a1f8b0fe4fec7fc5a3f7a3cc25cf853791f"
+  },
+  "target": null,
+  "version": "whisper.cpp version: 1.9.6"
+}

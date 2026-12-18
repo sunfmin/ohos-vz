@@ -109,6 +109,7 @@ import Testing
     #expect(Desktop.bootstrap(token: "abcd").contains("C) set -- $data;") == true)
     #expect(Desktop.systemHome == "echo K 1 >&4")
     #expect(Desktop.back == "echo K 2 >&4")
+    #expect(Desktop.capture == "echo C >&3")
     #expect(Desktop.startup(token: "abcd").contains(">&4") == false)
 }
 

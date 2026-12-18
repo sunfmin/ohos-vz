@@ -389,6 +389,35 @@ struct SelectionHandoffRecord {
     }
 };
 
+struct QueuedRound {
+    std::string round_key;
+    std::string prompt;
+    std::string model;
+    bool skip_baseline = false;
+    int64_t enqueued_at = 0;
+
+    Json to_json() const {
+        Json j = Json::object();
+        j["round_key"] = round_key;
+        j["prompt"] = Redactor::redact(prompt);
+        j["model"] = model;
+        j["skip_baseline"] = skip_baseline;
+        j["enqueued_at"] = enqueued_at;
+        return j;
+    }
+
+    static QueuedRound from_json(const Json& j) {
+        QueuedRound q;
+        if (!j.is_object()) return q;
+        q.round_key = j.get_string("round_key");
+        q.prompt = j.get_string("prompt");
+        q.model = j.get_string("model");
+        q.skip_baseline = j.get_bool("skip_baseline", false);
+        q.enqueued_at = j.get_int("enqueued_at", 0);
+        return q;
+    }
+};
+
 struct TaskState {
     std::string task_id;
     std::string title;
@@ -396,14 +425,29 @@ struct TaskState {
     std::string repo_name;
     std::string branch;
     std::string base_commit;
-    std::string status = "idle";  // idle|running|waiting_confirm|waiting_conflict|waiting_handoff|completed|failed|cancelled|auth_required|disconnected
+    std::string status = "idle";  // idle|running|paused_power|paused_suspend|paused_manual|waiting_confirm|waiting_conflict|waiting_handoff|completed|failed|cancelled|auth_required|disconnected|offline
     std::string last_error;
     std::string last_prompt;
+    std::string last_turn_key;
     std::string compacted_summary;
     int compaction_count = 0;
     int64_t next_seq = 1;
     int64_t created_at = 0;
     int64_t updated_at = 0;
+
+    // Power-aware & lock-screen scheduling state (separated from screen lock & system suspend)
+    bool run_to_completion = false;
+    bool draining_to_pause = false;
+    std::string schedule_state = "active";  // active|draining_to_pause|paused_power|paused_suspend|paused_manual|completed|cancelled
+    std::string active_phase = "none";      // none|baseline_test|model_turn|verify_test|build_candidate
+    std::string pause_reason_code;          // battery_screen_locked|low_battery|thermal_limit|system_suspend|background_disabled|manual_pause
+    std::string pause_reason;
+    std::string resume_hint;
+    int64_t paused_at = 0;
+    int64_t resumed_count = 0;
+    std::string resumed_by;
+    std::vector<QueuedRound> queued_rounds;
+    std::set<std::string> submitted_round_keys;
 
     // Parallel coordinator, isolated working copy, terminal, and structured recovery state
     bool coordinator_managed = false;
@@ -467,6 +511,14 @@ struct TaskState {
 
     std::string compute_waiting_reason() const {
         if (!waiting_reason.empty()) return waiting_reason;
+        if (draining_to_pause && !pause_reason.empty()) {
+            return "正在收尾当前编译与测试，随后暂停：" + Redactor::redact(pause_reason);
+        }
+        if (status == "paused_power" || status == "paused_suspend" || status == "paused_manual") {
+            std::string base = pause_reason.empty() ? "任务已暂停（检查点已保留）" : Redactor::redact(pause_reason);
+            if (!resume_hint.empty()) base += " · 恢复方式：" + Redactor::redact(resume_hint);
+            return base;
+        }
         if (status == "waiting_confirm") {
             for (const auto& c : pending_confirmations) {
                 if (c.status == "pending") {
@@ -489,7 +541,19 @@ struct TaskState {
         return status == "waiting_confirm" || status == "waiting_conflict" ||
                status == "waiting_handoff" || status == "auth_required" ||
                status == "disconnected" || status == "failed" ||
+               status == "paused_power" || status == "paused_suspend" ||
+               status == "paused_manual" ||
                count_pending_confirmations() > 0;
+    }
+
+    bool has_round_key(const std::string& key) const {
+        if (key.empty()) return false;
+        if (completed_side_effect_keys.count(key) > 0) return true;
+        if (submitted_round_keys.count(key) > 0) return true;
+        for (const auto& q : queued_rounds) {
+            if (q.round_key == key) return true;
+        }
+        return false;
     }
 
     std::vector<std::string> compute_remaining_items() const {
@@ -549,6 +613,12 @@ struct TaskState {
         j["pending_confirmations_count"] = count_pending_confirmations();
         j["completed_steps_count"] = count_completed_steps();
         j["replayed_commands_on_recovery"] = replayed_commands_on_recovery;
+        j["schedule_state"] = schedule_state;
+        j["pause_reason_code"] = pause_reason_code;
+        j["pause_reason"] = Redactor::redact(pause_reason);
+        j["resume_hint"] = Redactor::redact(resume_hint);
+        j["run_to_completion"] = run_to_completion;
+        j["queued_rounds_count"] = static_cast<int>(queued_rounds.size());
         return j;
     }
 
@@ -829,6 +899,7 @@ struct TaskState {
         j["status"] = status;
         j["last_error"] = Redactor::redact(last_error);
         j["last_prompt"] = Redactor::redact(last_prompt);
+        j["last_turn_key"] = last_turn_key;
         j["compacted_summary"] = Redactor::redact(compacted_summary);
         j["compaction_count"] = compaction_count;
         j["next_seq"] = next_seq;
@@ -836,6 +907,23 @@ struct TaskState {
         j["updated_at"] = updated_at;
         j["completed_steps_count"] = count_completed_steps();
         j["pending_confirmations_count"] = count_pending_confirmations();
+        j["run_to_completion"] = run_to_completion;
+        j["draining_to_pause"] = draining_to_pause;
+        j["schedule_state"] = schedule_state;
+        j["active_phase"] = active_phase;
+        j["pause_reason_code"] = pause_reason_code;
+        j["pause_reason"] = Redactor::redact(pause_reason);
+        j["resume_hint"] = Redactor::redact(resume_hint);
+        j["paused_at"] = paused_at;
+        j["resumed_count"] = resumed_count;
+        j["resumed_by"] = resumed_by;
+        j["queued_rounds_count"] = static_cast<int>(queued_rounds.size());
+        Json qr_arr = Json::array();
+        for (const auto& q : queued_rounds) qr_arr.push_back(q.to_json());
+        j["queued_rounds"] = std::move(qr_arr);
+        Json srk_arr = Json::array();
+        for (const auto& k : submitted_round_keys) srk_arr.push_back(k);
+        j["submitted_round_keys"] = std::move(srk_arr);
         j["coordinator_managed"] = coordinator_managed;
         j["isolated_workspace"] = isolated_workspace;
         j["task_copy_id"] = task_copy_id;
@@ -907,11 +995,33 @@ struct TaskState {
         out.status = j.get_string("status", "idle");
         out.last_error = j.get_string("last_error");
         out.last_prompt = j.get_string("last_prompt");
+        out.last_turn_key = j.get_string("last_turn_key");
         out.compacted_summary = j.get_string("compacted_summary");
         out.compaction_count = static_cast<int>(j.get_int("compaction_count", 0));
         out.next_seq = j.get_int("next_seq", 1);
         out.created_at = j.get_int("created_at", 0);
         out.updated_at = j.get_int("updated_at", 0);
+        out.run_to_completion = j.get_bool("run_to_completion", false);
+        out.draining_to_pause = j.get_bool("draining_to_pause", false);
+        out.schedule_state = j.get_string("schedule_state", "active");
+        out.active_phase = j.get_string("active_phase", "none");
+        out.pause_reason_code = j.get_string("pause_reason_code");
+        out.pause_reason = j.get_string("pause_reason");
+        out.resume_hint = j.get_string("resume_hint");
+        out.paused_at = j.get_int("paused_at", 0);
+        out.resumed_count = j.get_int("resumed_count", 0);
+        out.resumed_by = j.get_string("resumed_by");
+        if (const Json* arr = j.get("queued_rounds")) {
+            for (const auto& item : arr->as_array()) {
+                QueuedRound q = QueuedRound::from_json(item);
+                if (!q.prompt.empty() || !q.round_key.empty()) out.queued_rounds.push_back(std::move(q));
+            }
+        }
+        if (const Json* arr = j.get("submitted_round_keys")) {
+            for (const auto& item : arr->as_array()) {
+                if (item.is_string()) out.submitted_round_keys.insert(item.as_string());
+            }
+        }
         out.coordinator_managed = j.get_bool("coordinator_managed", false);
         out.isolated_workspace = j.get_bool("isolated_workspace", false);
         out.task_copy_id = j.get_string("task_copy_id");

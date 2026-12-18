@@ -27,6 +27,18 @@ struct Socket {
         if (fd >= 0) ::close(fd);
         throw std::runtime_error("socket connect");
     }
+    static int try_connect(const std::string& path) {
+        int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (s < 0) return -1;
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        if (path.size() < sizeof(addr.sun_path)) {
+            std::strcpy(addr.sun_path, path.c_str());
+            if (!connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr))) return s;
+        }
+        ::close(s);
+        return -1;
+    }
     Socket(const Socket&) = delete;
     ~Socket() { ::close(fd); }
 };
@@ -93,52 +105,77 @@ class Page {
         Display d(rfb.fd);
         d.start();
         Surface surface(id);
-        Socket events(files+"/events.sock");
+        // Optional Mac VM bridge socket (events.sock over /dev/hvc1).
+        // On autonomous OpenHarmony devices without a host serial bridge, RFB, touch,
+        // IME, and hardware keyboard input run without events.sock.
+        int events_fd = Socket::try_connect(files+"/events.sock");
+        int probe_ticks = 0;
         std::string input;
         bool pressed=false;
-        while (!stopped) {
-            pollfd fds[]={{channel[0],POLLIN,0},{rfb.fd,POLLIN,0},{events.fd,POLLIN,0}};
-            int n=poll(fds,3,500);
-            if (n<0 && errno==EINTR) continue;
-            if (n<0) throw std::runtime_error("poll");
-            if (fds[0].revents) {
-                Event e;
-                while (recv(channel[0],&e,sizeof(e),MSG_DONTWAIT)==sizeof(e)) {
-                    if (e.type==0) return;
-                    if (e.type==1) {
-                        width=e.x; height=e.y;
-                    } else if (e.type==2 && width && height) {
-                        pressed=e.button!=0;
-                        d.pointer(e.x*int(d.width())/int(width), e.y*int(d.height())/int(height), pressed);
-                    } else if (e.type==3) d.press(e.x,e.y);
-                }
+        auto close_events = [&]() {
+            if (events_fd >= 0) {
+                ::close(events_fd);
+                events_fd = -1;
             }
-            if (fds[2].revents) {
-                char buffer[2048];
-                ssize_t got=read(events.fd,buffer,sizeof(buffer));
-                if (got<=0) throw std::runtime_error("controls");
-                input.append(buffer,got);
-                size_t i;
-                while ((i=input.find('\n'))!=std::string::npos) {
-                    unsigned sym,mods;
-                    int steps;
-                    if (sscanf(input.c_str(),"K %u %u",&sym,&mods)==2) d.press(sym,mods);
-                    if (sscanf(input.c_str(),"W %d",&steps)==1) {
-                        for (int j=0; j<std::abs(std::clamp(steps,-12,12)); ++j) {
-                            d.pointer(d.width()/2,d.height()/2,steps>0 ? 8 : 16);
-                            d.pointer(d.width()/2,d.height()/2,pressed);
-                        }
+            input.clear();
+        };
+        try {
+            while (!stopped) {
+                if (events_fd < 0 && ++probe_ticks >= 4) {
+                    probe_ticks = 0;
+                    events_fd = Socket::try_connect(files+"/events.sock");
+                }
+                pollfd fds[3]={{channel[0],POLLIN,0},{rfb.fd,POLLIN,0},{events_fd,POLLIN,0}};
+                nfds_t nfds = events_fd >= 0 ? 3 : 2;
+                int n=poll(fds,nfds,250);
+                if (n<0 && errno==EINTR) continue;
+                if (n<0) throw std::runtime_error("poll");
+                if (fds[0].revents) {
+                    Event e;
+                    while (recv(channel[0],&e,sizeof(e),MSG_DONTWAIT)==sizeof(e)) {
+                        if (e.type==0) { close_events(); return; }
+                        if (e.type==1) {
+                            width=e.x; height=e.y;
+                        } else if (e.type==2 && width && height) {
+                            pressed=e.button!=0;
+                            d.pointer(e.x*int(d.width())/int(width), e.y*int(d.height())/int(height), pressed);
+                        } else if (e.type==3) d.press(e.x,e.y);
                     }
-                    input.erase(0,i+1);
                 }
-                if (input.size()>128) throw std::runtime_error("invalid control");
+                if (events_fd >= 0 && fds[2].revents) {
+                    char buffer[2048];
+                    ssize_t got=read(events_fd,buffer,sizeof(buffer));
+                    if (got<=0) {
+                        close_events();
+                    } else {
+                        input.append(buffer,got);
+                        size_t i;
+                        while ((i=input.find('\n'))!=std::string::npos) {
+                            unsigned sym,mods;
+                            int steps;
+                            if (sscanf(input.c_str(),"K %u %u",&sym,&mods)==2) d.press(sym,mods);
+                            if (sscanf(input.c_str(),"W %d",&steps)==1) {
+                                for (int j=0; j<std::abs(std::clamp(steps,-12,12)); ++j) {
+                                    d.pointer(d.width()/2,d.height()/2,steps>0 ? 8 : 16);
+                                    d.pointer(d.width()/2,d.height()/2,pressed);
+                                }
+                            }
+                            input.erase(0,i+1);
+                        }
+                        if (input.size()>128) close_events();
+                    }
+                }
+                if (fds[1].revents && d.receive()) {
+                    surface.show(d);
+                    ready=true;
+                }
+                d.resize(width,height);
             }
-            if (fds[1].revents && d.receive()) {
-                surface.show(d);
-                ready=true;
-            }
-            d.resize(width,height);
+        } catch (...) {
+            close_events();
+            throw;
         }
+        close_events();
     }
 public:
     std::atomic<bool> ready{false};
