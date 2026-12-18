@@ -1,6 +1,0 @@
-{
-  "mark": "not",
-  "sentence": "Preserve dual microphone authorization (Mac per-session switch + guest `ohos.permission.MICROPHONE`), record via `AudioCapturer` strictly while pressed, stop/release immediately on release/cancel/hide, detect digital silence, transcribe Chinese offline on-device with static ARM64 `whisper-cli` + `ggml-base.bin`, delete temporary WAVs immediately, and always keep editable plain-text fallback.",
-  "source": "docs/adr/0009-system-capture-voice-handoff.md:12",
-  "why": "Guest-side voice capture and on-device whisper ASR; covered by Mac/Tests/Guest/system_capture_test.cpp and whisper stand-in contract"
-}
