@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Supervise recovery in `ohdev-bootd`: disable `hdcd` in `autonomous.mode`, sync gateway DNS to `/data/dev/runtime/resolv.conf`, clear stale pidfiles via `/proc/<pid>/comm`, start `ohagentd`, recover `ohapp` `tx.state` on cold boot only, start preview and Ghostty, and launch Home or AgentChat.",
+  "source": "docs/adr/0009-autonomous-device-cold-boot.md:8",
+  "why": "guest boot supervisor behavior verified by Mac/Tests/Guest/run.sh and scripts/verify-autonomous-boot.py rather than Swift OpenHarmonyKit"
+}

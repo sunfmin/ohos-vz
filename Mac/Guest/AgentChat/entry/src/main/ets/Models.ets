@@ -6,6 +6,16 @@ export interface AuthInfo {
   version: string
 }
 
+export interface NetworkInfo {
+  online: boolean
+  mode: string
+  interface: string
+  gateway: string
+  dns_configured: boolean
+  proxy_present: boolean
+  summary_zh: string
+}
+
 export interface ProjectSummary {
   name: string
   uid: number
@@ -235,6 +245,7 @@ export interface OverviewResponse {
   error?: string
   error_code?: string
   auth?: AuthInfo
+  network?: NetworkInfo
   active_task_id?: string
   projects?: ProjectSummary[]
   tasks?: TaskSummary[]
@@ -249,6 +260,7 @@ export interface TaskResponse {
   skipped_duplicate?: boolean
   task?: TaskDetail
   auth?: AuthInfo
+  network?: NetworkInfo
   message?: string
   system_changes?: SystemChangeItem[]
 }

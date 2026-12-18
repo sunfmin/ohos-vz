@@ -782,6 +782,168 @@ void test_project_permissions_isolation_scope_revoke_and_system_rollback(
     run_cmd("rm -rf '" + root + "'");
 }
 
+void test_offline_dev_and_idempotent_reconnect(const std::string& standin_bin) {
+    // 1. Unit-test native route table parser (no Mac proxy assumptions).
+    std::string iface, gw;
+    assert(ohagent::NetworkProbe::parse_default_route_from_text(
+        "Iface\tDestination\tGateway\tFlags\n"
+        "lo\t00000000\t0100007F\t0003\n"
+        "eth0\t00000000\t0140A8C0\t0003\n",
+        "", iface, gw));
+    assert(iface == "eth0" && gw == "192.168.64.1");
+    assert(!ohagent::NetworkProbe::parse_default_route_from_text(
+        "Iface\tDestination\tGateway\tFlags\n", "", iface, gw));
+
+    char tmpl[] = "/tmp/ohagent-offline-XXXXXX";
+    char* tmpdir = ::mkdtemp(tmpl);
+    assert(tmpdir != nullptr);
+    std::string root = tmpdir;
+    std::string dev_root = root + "/dev";
+    std::string state_dir = dev_root + "/agent";
+    std::string auth_dir = dev_root + "/auth/codex";
+    std::string ws_a = dev_root + "/projects/proj-off/workspace";
+    std::string repo_a = ws_a + "/zig-math";
+
+    ohagent::ensure_dir_recursive(repo_a);
+    ohagent::ensure_dir_recursive(dev_root + "/projects/proj-off/home");
+    ohagent::ensure_dir_recursive(auth_dir);
+    write_file_text(dev_root + "/projects/proj-off/meta", "name=proj-off\nuid=50011\ngid=50011\n");
+    write_file_text(repo_a + "/calc.txt", "BROKEN\n");
+    write_file_text(repo_a + "/run_test.sh",
+                    "#!/bin/sh\n"
+                    "grep -q '^FIXED$' calc.txt\n");
+    ::chmod((repo_a + "/run_test.sh").c_str(), 0755);
+
+    std::string se_log = root + "/side_effects.log";
+    ::setenv("CODEX_STANDIN_SIDE_EFFECT_LOG", se_log.c_str(), 1);
+
+    assert(run_cmd("git -C '" + repo_a + "' init -b main >/dev/null 2>&1") == 0);
+    assert(run_cmd("git -C '" + repo_a + "' config user.name Dev && git -C '" + repo_a +
+                   "' config user.email dev@local") == 0);
+    assert(run_cmd("git -C '" + repo_a + "' add . && git -C '" + repo_a +
+                   "' commit -m 'init offline repo' >/dev/null 2>&1") == 0);
+    assert(ohagent::CodexAdapter::save_api_key(auth_dir, "sk-offline-test-key-99999999"));
+
+    ohagent::ServiceConfig cfg;
+    cfg.dev_root = dev_root;
+    cfg.state_dir = state_dir;
+    cfg.auth_dir = auth_dir;
+    cfg.codex_bin = standin_bin;
+    cfg.direct_exec = true;
+
+    ::setenv("OHAGENT_NETWORK_OVERRIDE", "offline", 1);
+    {
+        ohagent::AgentService svc(cfg);
+
+        // Overview reports offline mode clearly.
+        ohagent::Json ov_req = ohagent::Json::object();
+        ov_req["op"] = "get_overview";
+        auto ov = svc.handle_request(ov_req);
+        assert(ov.get_bool("ok"));
+        assert(ov.get("network") != nullptr);
+        assert(!ov.get("network")->get_bool("online"));
+        assert(ov.get("network")->get_string("mode") == "offline");
+
+        // Select project offline and create task with baseline test.
+        ohagent::Json sel = ohagent::Json::object();
+        sel["op"] = "select_project";
+        sel["project"] = "proj-off";
+        auto sel_r = svc.handle_request(sel);
+        assert(sel_r.get_bool("ok"));
+        assert(sel_r.get_string("active_project") == "proj-off");
+
+        ohagent::Json ct = ohagent::Json::object();
+        ct["op"] = "create_task";
+        ct["project"] = "proj-off";
+        ct["task_id"] = "task-off";
+        ct["test_command"] = "sh ./run_test.sh";
+        ct["run_baseline"] = true;
+        auto ct_r = svc.handle_request(ct);
+        assert(ct_r.get_bool("ok"));
+        assert(ct_r.get("task")->get("evidence")->get_int("baseline_exit_code") == 1);
+
+        // Edit locally while offline -> refresh_git sees diff, run_local_test passes offline!
+        write_file_text(repo_a + "/calc.txt", "FIXED\n");
+        ohagent::Json rg = ohagent::Json::object();
+        rg["op"] = "refresh_git";
+        rg["task_id"] = "task-off";
+        auto rg_r = svc.handle_request(rg);
+        assert(rg_r.get_bool("ok"));
+        assert(rg_r.get("task")->get("evidence")->get_string("git_diff").find("+FIXED") != std::string::npos);
+
+        ohagent::Json lt = ohagent::Json::object();
+        lt["op"] = "run_local_test";
+        lt["task_id"] = "task-off";
+        auto lt_r = svc.handle_request(lt);
+        assert(lt_r.get_bool("ok") && lt_r.get_int("exit_code") == 0);
+
+        // Revert file so the model turn actually fixes it after reconnect.
+        write_file_text(repo_a + "/calc.txt", "BROKEN\n");
+
+        // Model request while offline fails fast with error_code="offline" and preserves state.
+        ohagent::Json sp = ohagent::Json::object();
+        sp["op"] = "send_prompt";
+        sp["task_id"] = "task-off";
+        sp["prompt"] = "修复 calc.txt";
+        auto sp_r = svc.handle_request(sp);
+        assert(!sp_r.get_bool("ok"));
+        assert(sp_r.get_string("error_code") == "offline");
+        assert(sp_r.get("task")->get_string("status") == "offline");
+        std::string saved_key = sp_r.get_string("step_key");
+        assert(!saved_key.empty());
+
+        // Retrying while STILL offline refuses without executing.
+        ohagent::Json rt_off = ohagent::Json::object();
+        rt_off["op"] = "retry_turn";
+        rt_off["task_id"] = "task-off";
+        auto rt_off_r = svc.handle_request(rt_off);
+        assert(!rt_off_r.get_bool("ok"));
+        assert(rt_off_r.get_string("error_code") == "offline");
+        assert(read_file_text(se_log).empty());
+    }
+
+    // Simulate daemon restart + network restored -> retry continues without explicit key and runs ONCE!
+    ::setenv("OHAGENT_NETWORK_OVERRIDE", "online", 1);
+    {
+        ohagent::AgentService svc2(cfg);
+        ohagent::Json rt = ohagent::Json::object();
+        rt["op"] = "retry_turn";
+        rt["task_id"] = "task-off";
+        auto rt_r = svc2.handle_request(rt);
+        assert(rt_r.get_bool("ok"));
+        svc2.wait_idle();
+
+        ohagent::Json gt = ohagent::Json::object();
+        gt["op"] = "get_task";
+        gt["task_id"] = "task-off";
+        auto gt_r = svc2.handle_request(gt);
+        assert(gt_r.get("task")->get_string("status") == "completed");
+        assert(gt_r.get("task")->get("evidence")->get_int("final_exit_code") == 0);
+        // Baseline test was NOT re-executed (only 1 baseline step with execution_count == 1).
+        int baseline_runs = 0;
+        int model_runs = 0;
+        for (const auto& s : gt_r.get("task")->get("steps")->as_array()) {
+            if (s.get_string("kind") == "baseline_test") baseline_runs += static_cast<int>(s.get_int("execution_count"));
+            if (s.get_string("kind") == "model_turn") model_runs += static_cast<int>(s.get_int("execution_count"));
+        }
+        assert(baseline_runs == 1);
+        assert(model_runs == 1);
+
+        // Calling retry_turn again after completion MUST skip duplicate execution!
+        auto dup_r = svc2.handle_request(rt);
+        assert(dup_r.get_bool("ok"));
+        assert(dup_r.get_bool("skipped_duplicate"));
+        std::string se_text = read_file_text(se_log);
+        size_t first_pos = se_text.find("exec:");
+        assert(first_pos != std::string::npos);
+        assert(se_text.find("exec:", first_pos + 5) == std::string::npos);
+    }
+
+    ::unsetenv("CODEX_STANDIN_SIDE_EFFECT_LOG");
+    ::unsetenv("OHAGENT_NETWORK_OVERRIDE");
+    run_cmd("rm -rf '" + root + "'");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -794,6 +956,7 @@ int main(int argc, char** argv) {
     if (!guard_bin.empty()) {
         test_project_permissions_isolation_scope_revoke_and_system_rollback(argv[1], guard_bin);
     }
-    std::puts("guest agent policy, redactor, idempotency, project permissions, and stand-in e2e tests passed");
+    test_offline_dev_and_idempotent_reconnect(argv[1]);
+    std::puts("guest agent policy, redactor, idempotency, project permissions, offline/reconnect, and stand-in e2e tests passed");
     return 0;
 }

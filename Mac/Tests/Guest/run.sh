@@ -45,11 +45,18 @@ clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/agent_test.cpp" -o 
 clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/selection_handoff_test.cpp" -o "$out/selection_handoff_test"
 "$out/selection_handoff_test"
 
+clang -std=c11 -Wall -Wextra -Werror -O2 "$here/autonomous_boot_test.c" -o "$out/autonomous_boot_test"
+"$out/autonomous_boot_test"
+
+clang -std=c11 -Wall -Wextra -Werror -O2 "$mac/Guest/boot/ohdev-doctor.c" -o "$out/ohdev-doctor"
+"$out/ohdev-doctor" --json --root /nonexistent >/dev/null 2>&1 || true
+
 # Check syntax of guest POSIX shell scripts without executing them.
 for script in \
 	"$mac/Guest/build.sh" \
 	"$mac/Guest/check-pointer.sh" \
 	"$mac/Guest/agent/ohagent-ctl" \
+	"$mac/Guest/boot/ohdev-bootd" \
 	"$mac/Guest/devspace/ohdev" \
 	"$mac/Guest/devspace/ohapp" \
 	"$mac/Guest/ghostty/enter" \
@@ -62,7 +69,7 @@ for script in \
 done
 
 # Check syntax of guest Python preparation scripts without writing __pycache__ into the tree.
-python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" "$mac/Guest/devspace/prepare.py" "$mac/Guest/agent/prepare.py" "$mac/Tests/standins/codex-standin" "$mac/../scripts/verify-circle-to-fix.py" <<'PY'
+python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" "$mac/Guest/boot/prepare_vendor.py" "$mac/Guest/devspace/prepare.py" "$mac/Guest/agent/prepare.py" "$mac/Tests/standins/codex-standin" "$mac/../scripts/verify-circle-to-fix.py" "$mac/../scripts/verify-autonomous-boot.py" <<'PY'
 import os
 import py_compile
 import sys
@@ -135,6 +142,19 @@ with tempfile.TemporaryDirectory() as tmp:
     mod.write_install_script(inst)
     subprocess.run(["sh", "-n", str(inst)], check=True)
 print("guest agent packaging checks passed")
+PY
+python3 -B - "$mac/Guest/boot" <<'PY'
+import importlib.util
+from pathlib import Path
+import sys
+
+boot_dir = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("boot_prepare_vendor", boot_dir / "prepare_vendor.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+cfg = mod.validate_init_cfg(boot_dir / "ohdev_boot.cfg")
+assert cfg["services"][0]["name"] == "ohdev_boot"
+print("guest boot init cfg checks passed")
 PY
 if command -v zig >/dev/null 2>&1; then
 	(cd "$mac/Guest/devspace/focus-timer" && zig build test --cache-dir "$out/focus-zig-cache")
