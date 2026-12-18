@@ -199,8 +199,16 @@ public:
                text.find("error sending request") != std::string::npos ||
                text.find("stream disconnected") != std::string::npos ||
                text.find("dns error") != std::string::npos ||
-               text.find("timed out") != std::string::npos ||
+               text.find("failed to lookup address") != std::string::npos ||
+               text.find("Name or service not known") != std::string::npos ||
+               text.find("Temporary failure in name resolution") != std::string::npos ||
+               text.find("Could not resolve host") != std::string::npos ||
+               text.find("No route to host") != std::string::npos ||
                text.find("Network is unreachable") != std::string::npos ||
+               text.find("os error 101") != std::string::npos ||
+               text.find("os error -3") != std::string::npos ||
+               text.find("EAI_AGAIN") != std::string::npos ||
+               text.find("timed out") != std::string::npos ||
                text.find("network_drop") != std::string::npos;
     }
 

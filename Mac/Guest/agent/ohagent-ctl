@@ -28,11 +28,15 @@ cmd_start() {
   chmod 0700 "$AUTH_DIR"
   if [ -s "$PID_FILE" ]; then
     pid=$(cat "$PID_FILE" 2>/dev/null || true)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    comm=""
+    if [ -n "$pid" ] && [ -r "/proc/$pid/comm" ]; then
+      IFS= read -r comm < "/proc/$pid/comm" || comm=""
+    fi
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ "$comm" = "ohagentd" ] && [ -S "$STATE_DIR/control.sock" ]; then
       printf 'ohagentd already running (pid=%s)\n' "$pid"
       return 0
     fi
-    rm -f "$PID_FILE"
+    rm -f "$PID_FILE" "$STATE_DIR/control.sock"
   fi
   "$AGENT_RT/bin/ohagentd" \
     --socket "$STATE_DIR/control.sock" \

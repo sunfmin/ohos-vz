@@ -425,9 +425,10 @@ struct TaskState {
     std::string repo_name;
     std::string branch;
     std::string base_commit;
-    std::string status = "idle";  // idle|running|paused_power|paused_suspend|paused_manual|waiting_confirm|waiting_conflict|waiting_handoff|completed|failed|cancelled|auth_required|disconnected
+    std::string status = "idle";  // idle|running|paused_power|paused_suspend|paused_manual|waiting_confirm|waiting_conflict|waiting_handoff|completed|failed|cancelled|auth_required|disconnected|offline
     std::string last_error;
     std::string last_prompt;
+    std::string last_turn_key;
     std::string compacted_summary;
     int compaction_count = 0;
     int64_t next_seq = 1;
@@ -898,6 +899,7 @@ struct TaskState {
         j["status"] = status;
         j["last_error"] = Redactor::redact(last_error);
         j["last_prompt"] = Redactor::redact(last_prompt);
+        j["last_turn_key"] = last_turn_key;
         j["compacted_summary"] = Redactor::redact(compacted_summary);
         j["compaction_count"] = compaction_count;
         j["next_seq"] = next_seq;
@@ -993,6 +995,7 @@ struct TaskState {
         out.status = j.get_string("status", "idle");
         out.last_error = j.get_string("last_error");
         out.last_prompt = j.get_string("last_prompt");
+        out.last_turn_key = j.get_string("last_turn_key");
         out.compacted_summary = j.get_string("compacted_summary");
         out.compaction_count = static_cast<int>(j.get_int("compaction_count", 0));
         out.next_seq = j.get_int("next_seq", 1);

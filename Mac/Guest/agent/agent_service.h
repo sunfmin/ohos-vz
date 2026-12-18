@@ -4,6 +4,7 @@
 #include "agent_policy.h"
 #include "codex_adapter.h"
 #include "json.h"
+#include "network_probe.h"
 #include "power_scheduler.h"
 #include "project_policy_store.h"
 #include "redactor.h"
@@ -133,6 +134,11 @@ public:
         }
         if (op == "get_overview") return op_get_overview();
         if (op == "list_projects") return op_list_projects();
+        if (op == "select_project") return op_select_project(req);
+        if (op == "refresh_git") return op_refresh_git(req);
+        if (op == "run_local_test") return op_run_local_test(req);
+        if (op == "app_action") return op_app_action(req);
+        if (op == "get_device_health") return op_get_device_health();
         if (op == "create_task") return op_create_task(req);
         if (op == "get_task") return op_get_task(req);
         if (op == "poll_events") return op_poll_events(req);
@@ -860,6 +866,7 @@ private:
         r["ok"] = true;
         r["coordinator_enabled"] = coord_store_.is_enabled();
         r["auth"] = engine_->check_auth(cfg_.auth_dir, cfg_.direct_exec).to_json();
+        r["network"] = NetworkProbe::probe(cfg_.dev_root, cfg_.auth_dir, cfg_.direct_exec).to_json();
         r["active_task_id"] = active_task_id_;
         Json projs = Json::array();
         for (const auto& p : scan_projects()) {
@@ -1060,6 +1067,7 @@ private:
         r["ok"] = true;
         r["task"] = it->second.to_json();
         r["auth"] = engine_->check_auth(cfg_.auth_dir, cfg_.direct_exec).to_json();
+        r["network"] = NetworkProbe::probe(cfg_.dev_root, cfg_.auth_dir, cfg_.direct_exec).to_json();
         r["running"] = is_task_running(tid);
         r["coordinator_enabled"] = coord_store_.is_enabled();
         r["system_changes"] = system_mgr_.to_json_array();
@@ -1090,6 +1098,7 @@ private:
         r["messages"] = std::move(msgs);
         r["evidence"] = it->second.evidence.to_json();
         r["auth"] = engine_->check_auth(cfg_.auth_dir, cfg_.direct_exec).to_json();
+        r["network"] = NetworkProbe::probe(cfg_.dev_root, cfg_.auth_dir, cfg_.direct_exec).to_json();
         r["system_changes"] = system_mgr_.to_json_array();
         return r;
     }
@@ -1100,6 +1109,7 @@ private:
                            bool skip_baseline_first = false,
                            const std::vector<QueuedRound>& extra_rounds = {}) {
         auto auth = engine_->check_auth(cfg_.auth_dir, cfg_.direct_exec);
+        auto net = NetworkProbe::probe(cfg_.dev_root, cfg_.auth_dir, cfg_.direct_exec);
         ProjectInfo proj;
         bool proj_found = false;
         std::string resume_tid;
@@ -1166,21 +1176,26 @@ private:
             if (it == tasks_.end()) return error_resp("task_not_found", "未找到任务: " + tid);
             TaskState& task = it->second;
 
-            // Strict idempotency guard across completed, running, and queued rounds.
-            if (!from_resume_queue && !turn_key.empty() && task.has_round_key(turn_key)) {
-                Json r = Json::object();
-                r["ok"] = true;
-                r["skipped_duplicate"] = true;
-                r["task"] = task.to_json();
-                r["auth"] = auth.to_json();
-                return r;
+            if (effective_prompt.empty()) effective_prompt = task.last_prompt;
+            if (!turn_key.empty()) {
+                step_key = turn_key;
+            } else if (is_retry && !task.last_turn_key.empty()) {
+                step_key = task.last_turn_key;
+            } else if (!effective_prompt.empty()) {
+                step_key = "turn:" + tid + ":" + fnv1a_hex(effective_prompt + "|" + std::to_string(epoch_ms()));
             }
-            if (from_resume_queue && !turn_key.empty() && task.has_completed_side_effect(turn_key)) {
+
+            // Strict idempotency guard across completed, running, and queued rounds.
+            bool is_dup = (!from_resume_queue && !is_retry && !step_key.empty() && task.has_round_key(step_key)) ||
+                          (!step_key.empty() && task.has_completed_side_effect(step_key));
+            if (is_dup) {
                 Json r = Json::object();
                 r["ok"] = true;
                 r["skipped_duplicate"] = true;
+                r["step_key"] = step_key;
                 r["task"] = task.to_json();
                 r["auth"] = auth.to_json();
+                r["network"] = net.to_json();
                 return r;
             }
 
@@ -1197,6 +1212,7 @@ private:
                 r["error"] = auth.summary;
                 r["task"] = task.to_json();
                 r["auth"] = auth.to_json();
+                r["network"] = net.to_json();
                 return r;
             }
 
@@ -1209,12 +1225,7 @@ private:
             }
             if (!proj_found) return error_resp("project_not_found", "项目目录不可用: " + task.project);
 
-            if (effective_prompt.empty()) effective_prompt = task.last_prompt;
             if (effective_prompt.empty()) return error_resp("empty_prompt", "请输入中文指令");
-
-            step_key = turn_key.empty()
-                           ? ("turn:" + tid + ":" + fnv1a_hex(effective_prompt + "|" + std::to_string(epoch_ms())))
-                           : turn_key;
 
             // Attach any extra queued rounds idempotently.
             for (const auto& er : extra_rounds) {
@@ -1276,9 +1287,32 @@ private:
                 return r;
             }
 
-            task.submitted_round_keys.insert(step_key);
             task.last_prompt = effective_prompt;
+            task.last_turn_key = step_key;
             if (task.goal.empty()) task.goal = effective_prompt;
+            if (!net.online) {
+                if (!is_retry) {
+                    task.add_message("user", "开发者指令", effective_prompt);
+                }
+                task.status = "offline";
+                task.last_error =
+                    "当前处于离线模式（无可用网络），无法发起模型请求；本地查看改动、编辑、编译和缓存测试不受影响，恢复网络后点击继续即可接着执行，不重复已完成步骤。";
+                task.add_message("error", "模型请求离线不可用", task.last_error,
+                                 "Network is unreachable (device offline)", 101);
+                refresh_git_evidence(task, proj);
+                active_task_id_ = tid;
+                store_.save(task);
+                Json r = Json::object();
+                r["ok"] = false;
+                r["error_code"] = "offline";
+                r["error"] = task.last_error;
+                r["step_key"] = step_key;
+                r["task"] = task.to_json();
+                r["auth"] = auth.to_json();
+                r["network"] = net.to_json();
+                return r;
+            }
+            task.submitted_round_keys.insert(step_key);
             task.status = "running";
             task.schedule_state = "active";
             task.draining_to_pause = false;
@@ -1354,6 +1388,7 @@ private:
         r["task"] = tasks_[tid].to_json();
         r["auth"] = auth.to_json();
         r["power"] = build_power_status_locked();
+        r["network"] = net.to_json();
         return r;
     }
 
@@ -3176,6 +3211,7 @@ private:
         r["running"] = any_task_running();
         r["cancelled_selections"] = cancelled_selections_;
         r["auth"] = engine_->check_auth(cfg_.auth_dir, cfg_.direct_exec).to_json();
+        r["network"] = NetworkProbe::probe(cfg_.dev_root, cfg_.auth_dir, cfg_.direct_exec).to_json();
 
         ProjectInfo proj_info;
         bool has_proj = !project.empty() && find_project_info(project, proj_info);
@@ -3385,6 +3421,7 @@ private:
         }
 
         auto auth = engine_->check_auth(cfg_.auth_dir, cfg_.direct_exec);
+        auto net = NetworkProbe::probe(cfg_.dev_root, cfg_.auth_dir, cfg_.direct_exec);
         std::string tid;
         std::string resume_tid;
         std::string test_cmd;
@@ -3428,6 +3465,26 @@ private:
                 r["error"] = auth.summary;
                 r["task"] = task.to_json();
                 r["auth"] = auth.to_json();
+                r["network"] = net.to_json();
+                return r;
+            }
+
+            if (!net.online) {
+                task.status = "offline";
+                task.last_error = "当前无网络（离线模式），无法发起圈选模型修复；稳定版未被替换，本地编译与测试仍可用。";
+                task.active_handoff.trial_status = "offline";
+                task.active_handoff.error_message = task.last_error;
+                task.active_handoff.updated_at = epoch_ms();
+                task.add_message("error", "模型请求离线不可用", task.last_error,
+                                 "Network is unreachable (device offline)", 101);
+                store_.save(task);
+                Json r = Json::object();
+                r["ok"] = false;
+                r["error_code"] = "offline";
+                r["error"] = task.last_error;
+                r["task"] = task.to_json();
+                r["auth"] = auth.to_json();
+                r["network"] = net.to_json();
                 return r;
             }
 
@@ -3685,6 +3742,188 @@ private:
         r["current"] = cur_json;
         r["scene"] = scene_json;
         if (!tid.empty() && tasks_.count(tid)) r["task"] = tasks_[tid].to_json();
+        return r;
+    }
+
+    Json op_select_project(const Json& req) {
+        std::string project = req.get_string("project");
+        if (project.empty()) return error_resp("missing_project", "请提供项目名称");
+        ProjectInfo proj;
+        if (!find_project(project, proj)) {
+            return error_resp("project_not_found", "未找到项目: " + project);
+        }
+        std::string rt_dir = cfg_.dev_root + "/runtime";
+        ensure_dir_recursive(rt_dir, 0755);
+        atomic_write_file(rt_dir + "/active-project", project + "\n", 0644);
+
+        auto auth = engine_->check_auth(cfg_.auth_dir, cfg_.direct_exec);
+        auto net = NetworkProbe::probe(cfg_.dev_root, cfg_.auth_dir, cfg_.direct_exec);
+        std::lock_guard<std::mutex> lk(mu_);
+        TaskState& task = ensure_task_for_project_locked(proj, auth);
+        refresh_git_evidence(task, proj);
+        active_task_id_ = task.task_id;
+        store_.save(task);
+
+        Json r = Json::object();
+        r["ok"] = true;
+        r["active_project"] = project;
+        r["task"] = task.to_json();
+        r["auth"] = auth.to_json();
+        r["network"] = net.to_json();
+        return r;
+    }
+
+    Json op_refresh_git(const Json& req) {
+        std::string tid;
+        ProjectInfo proj;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            tid = req.get_string("task_id", active_task_id_);
+            auto it = tasks_.find(tid);
+            if (it == tasks_.end()) return error_resp("task_not_found", "未找到任务: " + tid);
+            if (!find_project(it->second.project, proj)) {
+                return error_resp("project_not_found", "未找到项目: " + it->second.project);
+            }
+            refresh_git_evidence(it->second, proj);
+            store_.save(it->second);
+            Json r = Json::object();
+            r["ok"] = true;
+            r["task"] = it->second.to_json();
+            r["network"] = NetworkProbe::probe(cfg_.dev_root, cfg_.auth_dir, cfg_.direct_exec).to_json();
+            return r;
+        }
+    }
+
+    Json op_run_local_test(const Json& req) {
+        if (any_task_running()) {
+            return error_resp("busy", "当前任务正在执行中，请等待完成或先点击停止");
+        }
+        std::string tid;
+        std::string cmd;
+        ProjectInfo proj;
+        std::string repo_subdir;
+        std::string policy_dir;
+        std::string audit_path;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            tid = req.get_string("task_id", active_task_id_);
+            auto it = tasks_.find(tid);
+            if (it == tasks_.end()) return error_resp("task_not_found", "未找到任务: " + tid);
+            if (!find_project(it->second.project, proj)) {
+                return error_resp("project_not_found", "未找到项目: " + it->second.project);
+            }
+            cmd = trim(req.get_string("command", it->second.evidence.test_command));
+            if (cmd.empty()) cmd = proj.default_test_cmd;
+            if (cmd.empty()) return error_resp("empty_command", "未配置可执行的本地编译或测试命令");
+            auto dec = SharedPolicyEvaluator::evaluate_command(it->second.policy, cmd);
+            if (dec.effect != PolicyEffect::Allow) {
+                return error_resp("policy_blocked", dec.reason);
+            }
+            repo_subdir = it->second.repo_name;
+            policy_dir = store_.policy_dir(tid);
+            audit_path = store_.audit_path(tid);
+        }
+
+        std::string out;
+        int64_t ms = 0;
+        int rc = run_in_project(proj.name, proj.workspace_host_path, repo_subdir,
+                                policy_dir, audit_path, tid,
+                                {"/bin/sh", "-c", cmd}, out, ms, true);
+
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = tasks_.find(tid);
+        if (it == tasks_.end()) return error_resp("task_not_found", "未找到任务: " + tid);
+        TaskState& task = it->second;
+        task.evidence.final_exit_code = rc;
+        task.evidence.final_output = out;
+        task.evidence.commands_run += 1;
+        task.evidence.elapsed_ms += ms;
+        refresh_git_evidence(task, proj);
+        ingest_audit_file(task);
+        task.add_message("command",
+                         "本机离线执行: " + cmd + " (退出码 " + std::to_string(rc) + ")",
+                         out.empty() ? "(执行成功，无输出)" : out,
+                         rc == 0 ? "" : out,
+                         rc);
+        store_.save(task);
+
+        Json r = Json::object();
+        r["ok"] = (rc == 0);
+        r["exit_code"] = rc;
+        r["elapsed_ms"] = ms;
+        r["output"] = Redactor::redact(out);
+        r["task"] = task.to_json();
+        r["network"] = NetworkProbe::probe(cfg_.dev_root, cfg_.auth_dir, cfg_.direct_exec).to_json();
+        return r;
+    }
+
+    Json op_app_action(const Json& req) {
+        if (any_task_running()) {
+            return error_resp("busy", "当前任务正在执行中，请等待完成或先点击停止");
+        }
+        std::string action = req.get_string("action");
+        if (action != "build" && action != "try" && action != "keep" &&
+            action != "rollback" && action != "start" && action != "recover") {
+            return error_resp("invalid_action", "不支持的应用操作: " + action);
+        }
+        std::string project = req.get_string("project");
+        if (project.empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!active_task_id_.empty() && tasks_.count(active_task_id_)) {
+                project = tasks_[active_task_id_].project;
+            }
+        }
+        if (project.empty()) project = resolve_preview_project("");
+        if (project.empty()) return error_resp("missing_project", "未找到可用项目");
+
+        std::string out;
+        int64_t ms = 0;
+        int rc = run_ohapp({action, project}, out, ms);
+        Json cur_json, scene_json;
+        (void)load_app_current(project, cur_json);
+        (void)load_app_scene(project, scene_json);
+
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string tid = req.get_string("task_id", find_task_for_project_locked(project));
+        if (!tid.empty() && tasks_.count(tid)) {
+            TaskState& task = tasks_[tid];
+            ProjectInfo proj;
+            if (find_project(project, proj)) refresh_git_evidence(task, proj);
+            task.add_message(rc == 0 ? "progress" : "error",
+                             "应用操作 ohapp " + action + " (退出码 " + std::to_string(rc) + ")",
+                             trim(out),
+                             rc == 0 ? "" : trim(out),
+                             rc);
+            store_.save(task);
+        }
+
+        Json r = Json::object();
+        r["ok"] = (rc == 0);
+        r["action"] = action;
+        r["project"] = project;
+        r["exit_code"] = rc;
+        r["elapsed_ms"] = ms;
+        r["output"] = Redactor::redact(trim(out));
+        r["current"] = cur_json;
+        r["scene"] = scene_json;
+        r["network"] = NetworkProbe::probe(cfg_.dev_root, cfg_.auth_dir, cfg_.direct_exec).to_json();
+        if (!tid.empty() && tasks_.count(tid)) r["task"] = tasks_[tid].to_json();
+        return r;
+    }
+
+    Json op_get_device_health() {
+        Json r = Json::object();
+        r["ok"] = true;
+        r["network"] = NetworkProbe::probe(cfg_.dev_root, cfg_.auth_dir, cfg_.direct_exec).to_json();
+        r["autonomous_mode"] = is_file(cfg_.dev_root + "/runtime/autonomous.mode");
+        std::string bs_path = cfg_.state_dir + "/boot-state.json";
+        std::ifstream in(bs_path);
+        if (in) {
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            Json bs;
+            if (Json::parse(ss.str(), bs)) r["boot_state"] = bs;
+        }
         return r;
     }
 
