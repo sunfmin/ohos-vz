@@ -1,0 +1,319 @@
+#!/bin/sh
+# Loopback-only local service supervisor for full-stack Web projects on OpenHarmony.
+# Runs project processes inside isolated non-privileged ohdev (uid 50001..59999,
+# CLONE_NEWPID + CLONE_NEWNET loopback-only) and bridges 127.0.0.1:<port> locally.
+set -eu
+
+DEV_ROOT="${OHDEV_ROOT:-/data/dev}"
+RUNTIME="$DEV_ROOT/runtime"
+PROJECTS="$DEV_ROOT/projects"
+OHDEV_ENTER="$RUNTIME/bin/ohdev-enter"
+OHDEV_TC="$RUNTIME/bin/ohdev-toolchain"
+OHSVC_RUN="$RUNTIME/bin/ohsvc-run"
+
+die() {
+  printf 'ohsvc: %s\n' "$*" >&2
+  exit 1
+}
+
+require_runtime() {
+  [ -x "$OHDEV_ENTER" ] || die "ohdev-enter missing at $RUNTIME/bin"
+  [ -x "$OHSVC_RUN" ] || die "ohsvc-run missing at $RUNTIME/bin"
+}
+
+valid_name() {
+  case "$1" in
+    ''|*[!a-z0-9._-]*|*..*|-*|.*) return 1 ;;
+  esac
+  [ "${#1}" -le 64 ] || return 1
+}
+
+json_str() {
+  file="$1"
+  key="$2"
+  [ -f "$file" ] || return 0
+  sed -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$file" | head -n 1
+}
+
+json_int() {
+  file="$1"
+  key="$2"
+  [ -f "$file" ] || return 0
+  sed -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p" "$file" | head -n 1
+}
+
+service_alive() {
+  proj="$1"
+  pidfile="$PROJECTS/$proj/app/service/supervisor.pid"
+  [ -s "$pidfile" ] || return 1
+  pid=$(cat "$pidfile" 2>/dev/null || true)
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+collect_reserved_ports() {
+  skip_proj="$1"
+  ports=""
+  for sfile in "$PROJECTS"/*/app/service/state.json; do
+    [ -f "$sfile" ] || continue
+    pdir=$(dirname "$(dirname "$(dirname "$sfile")")")
+    pname=$(basename "$pdir")
+    [ "$pname" = "$skip_proj" ] && continue
+    if service_alive "$pname"; then
+      ap=$(json_int "$sfile" assigned_port)
+      [ -n "$ap" ] && ports="$ports $ap"
+    fi
+  done
+  printf '%s\n' "$ports"
+}
+
+find_port_owner() {
+  skip_proj="$1"
+  want_port="$2"
+  for sfile in "$PROJECTS"/*/app/service/state.json; do
+    [ -f "$sfile" ] || continue
+    pdir=$(dirname "$(dirname "$(dirname "$sfile")")")
+    pname=$(basename "$pdir")
+    [ "$pname" = "$skip_proj" ] && continue
+    if service_alive "$pname"; then
+      ap=$(json_int "$sfile" assigned_port)
+      if [ "$ap" = "$want_port" ]; then
+        printf '%s\n' "$pname"
+        return 0
+      fi
+    fi
+  done
+  printf '\n'
+}
+
+cmd_stop() {
+  require_runtime
+  proj="${1:-}"
+  valid_name "$proj" || die "invalid project name '$proj'"
+  sdir="$PROJECTS/$proj/app/service"
+  pidfile="$sdir/supervisor.pid"
+  if [ -s "$pidfile" ]; then
+    pid=$(cat "$pidfile" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+      i=0
+      while [ "$i" -lt 40 ]; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+        i=$((i + 1))
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+    fi
+    rm -f "$pidfile"
+  fi
+  if [ -s "$sdir/state.json.child.pid" ]; then
+    cpid=$(cat "$sdir/state.json.child.pid" 2>/dev/null || true)
+    if [ -n "$cpid" ] && kill -0 "$cpid" 2>/dev/null; then
+      kill -KILL "$cpid" 2>/dev/null || true
+    fi
+    rm -f "$sdir/state.json.child.pid"
+  fi
+  printf 'stopped service for %s\n' "$proj"
+}
+
+cmd_start() {
+  require_runtime
+  proj="${1:-}"
+  valid_name "$proj" || die "invalid project name '$proj'"
+  shift || true
+  req_port=""
+  custom_cmd=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --port) req_port="${2:-}"; shift 2 ;;
+      --cmd) custom_cmd="${2:-}"; shift 2 ;;
+      *) die "unknown option for ohsvc start: $1" ;;
+    esac
+  done
+
+  pdir="$PROJECTS/$proj"
+  [ -f "$pdir/meta" ] || die "project '$proj' not initialized"
+  uid=$(sed -n 's/^uid=//p' "$pdir/meta" | head -n 1)
+  mkdir -p "$pdir/app/state" "$pdir/app/service"
+  chown -R "$uid:$uid" "$pdir/app/state"
+  chmod 0700 "$pdir/app/state"
+  chmod 0755 "$pdir/app/service"
+
+  # Refresh profile if missing so start works directly on imported repos.
+  if [ ! -f "$pdir/profile.json" ] && [ -x "$OHDEV_TC" ]; then
+    "$OHDEV_TC" apply "$proj" "$pdir" "$RUNTIME/toolchains" "$RUNTIME/zig" >/dev/null || true
+  fi
+  prof="$pdir/profile.json"
+  subdir=$(json_str "$prof" repo_subdir)
+  [ -n "$subdir" ] || subdir="."
+  wd="/workspace"
+  [ "$subdir" = "." ] || wd="/workspace/$subdir"
+
+  if [ -z "$custom_cmd" ]; then
+    custom_cmd=$(json_str "$prof" start_command)
+  fi
+  [ -n "$custom_cmd" ] || die "no start_command detected for project '$proj'; pass --cmd '<command>'"
+
+  pref_port="$req_port"
+  if [ -z "$pref_port" ]; then
+    pref_port=$(json_int "$prof" default_port)
+  fi
+  [ -n "$pref_port" ] && [ "$pref_port" -ge 1024 ] 2>/dev/null || pref_port=3000
+
+  data_key=$(json_str "$prof" data_env_key)
+  data_path=$(json_str "$prof" data_default_path)
+  data_env=""
+  if [ -n "$data_key" ] && [ -n "$data_path" ]; then
+    data_env="${data_key}=${data_path}"
+  fi
+
+  # Stop any existing service for this project first.
+  cmd_stop "$proj" >/dev/null 2>&1 || true
+
+  reserved=$(collect_reserved_ports "$proj")
+  # shellcheck disable=SC2086
+  picked_line=$("$OHSVC_RUN" --pick-port "$pref_port" $reserved)
+  # shellcheck disable=SC2086
+  set -- $picked_line
+  assigned_port="$1"
+  conflict_owner=""
+  if [ "$assigned_port" != "$pref_port" ]; then
+    conflict_owner=$(find_port_owner "$proj" "$pref_port")
+  fi
+
+  sdir="$pdir/app/service"
+  state_file="$sdir/state.json"
+  log_file="$sdir/service.log"
+  pid_file="$sdir/supervisor.pid"
+  rm -f "$state_file"
+
+  if [ -n "$data_env" ]; then
+    "$OHSVC_RUN" \
+      --project "$proj" \
+      --state-file "$state_file" \
+      --log-file "$log_file" \
+      --ohdev-enter "$OHDEV_ENTER" \
+      --workdir "$wd" \
+      --preferred-port "$pref_port" \
+      --assigned-port "$assigned_port" \
+      --conflict-owner "$conflict_owner" \
+      --data-env "$data_env" \
+      -- sh -c "$custom_cmd" \
+      >/dev/null 2>&1 </dev/null &
+  else
+    "$OHSVC_RUN" \
+      --project "$proj" \
+      --state-file "$state_file" \
+      --log-file "$log_file" \
+      --ohdev-enter "$OHDEV_ENTER" \
+      --workdir "$wd" \
+      --preferred-port "$pref_port" \
+      --assigned-port "$assigned_port" \
+      --conflict-owner "$conflict_owner" \
+      -- sh -c "$custom_cmd" \
+      >/dev/null 2>&1 </dev/null &
+  fi
+  sup_pid=$!
+  echo "$sup_pid" > "$pid_file"
+
+  i=0
+  while [ "$i" -lt 160 ]; do
+    if ! kill -0 "$sup_pid" 2>/dev/null; then
+      break
+    fi
+    st=$(json_str "$state_file" status)
+    sp=$(json_int "$state_file" supervisor_pid)
+    if [ "$st" = "running" ] && [ "$sp" = "$sup_pid" ]; then
+      printf '%s\n' "$proj" > "$RUNTIME/active-web-preview"
+      chmod 0644 "$RUNTIME/active-web-preview"
+      cat "$state_file"
+      return 0
+    fi
+    if [ "$st" = "failed" ]; then
+      break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+
+  [ -f "$state_file" ] && cat "$state_file" >&2
+  [ -f "$log_file" ] && tail -n 40 "$log_file" >&2
+  die "service for '$proj' failed to become ready"
+}
+
+cmd_restart() {
+  proj="${1:-}"
+  shift || true
+  cmd_stop "$proj" >/dev/null 2>&1 || true
+  cmd_start "$proj" "$@"
+}
+
+cmd_status() {
+  proj="${1:-}"
+  valid_name "$proj" || die "invalid project name '$proj'"
+  state_file="$PROJECTS/$proj/app/service/state.json"
+  if [ ! -f "$state_file" ]; then
+    printf '{"project":"%s","status":"stopped","url":"","bind_host":"127.0.0.1","exposed_externally":false}\n' "$proj"
+    return 0
+  fi
+  if ! service_alive "$proj"; then
+    cur_st=$(json_str "$state_file" status)
+    if [ "$cur_st" = "running" ] || [ "$cur_st" = "starting" ]; then
+      sed 's/"status"[[:space:]]*:[[:space:]]*"[^"]*"/"status": "stopped"/' "$state_file"
+      return 0
+    fi
+  fi
+  cat "$state_file"
+}
+
+cmd_logs() {
+  proj="${1:-}"
+  valid_name "$proj" || die "invalid project name '$proj'"
+  lines="${2:-80}"
+  if [ "$lines" = "--tail" ]; then
+    lines="${3:-80}"
+  fi
+  log_file="$PROJECTS/$proj/app/service/service.log"
+  [ -f "$log_file" ] || exit 0
+  tail -n "$lines" "$log_file"
+}
+
+cmd_list() {
+  for sfile in "$PROJECTS"/*/app/service/state.json; do
+    [ -f "$sfile" ] || continue
+    pdir=$(dirname "$(dirname "$(dirname "$sfile")")")
+    pname=$(basename "$pdir")
+    st=$(json_str "$sfile" status)
+    url=$(json_str "$sfile" url)
+    if ! service_alive "$pname" && [ "$st" = "running" ]; then
+      st="stopped"
+    fi
+    printf '%-20s %-10s %s\n' "$pname" "$st" "$url"
+  done
+}
+
+usage() {
+  printf '%s\n' \
+    'Usage: ohsvc <command> [args...]' \
+    '  start <project> [--port N] [--cmd CMD]   Start loopback-only managed service' \
+    '  stop <project>                           Stop service and reap all child processes' \
+    '  restart <project> [--port N] [--cmd CMD] Restart managed service' \
+    '  status <project>                         Print service state JSON' \
+    '  logs <project> [--tail N]                Print service log tail' \
+    '  list                                     List all managed project services' >&2
+  exit 2
+}
+
+sub="${1:-}"
+[ -n "$sub" ] || usage
+shift
+case "$sub" in
+  start) cmd_start "$@" ;;
+  stop) cmd_stop "$@" ;;
+  restart) cmd_restart "$@" ;;
+  status) cmd_status "$@" ;;
+  logs) cmd_logs "$@" ;;
+  list) cmd_list "$@" ;;
+  *) usage ;;
+esac

@@ -161,7 +161,7 @@ void usage() {
                  "Usage: ohagentd [--socket PATH] [--app-socket PATH] [--preview-socket PATH]\n"
                  "                [--capture-socket PATH] [--whisper-bin BIN] [--whisper-model PATH]\n"
                  "                [--dev-root DIR] [--state-dir DIR] [--auth-dir DIR]\n"
-                 "                [--ohdev-enter BIN] [--ohdev-guard BIN] [--ohapp-bin BIN]\n"
+                 "                [--ohdev-enter BIN] [--ohdev-guard BIN] [--ohapp-bin BIN] [--ohsvc-bin BIN]\n"
                  "                [--codex-bin BIN] [--sysfs-root DIR] [--direct-exec]\n");
     std::exit(2);
 }
@@ -205,6 +205,8 @@ int main(int argc, char** argv) {
             cfg.ohdev_enter_bin = argv[++i];
         } else if (std::strcmp(argv[i], "--ohapp-bin") == 0 && i + 1 < argc) {
             cfg.ohapp_bin = argv[++i];
+        } else if (std::strcmp(argv[i], "--ohsvc-bin") == 0 && i + 1 < argc) {
+            cfg.ohsvc_bin = argv[++i];
         } else if (std::strcmp(argv[i], "--ohdev-guard") == 0 && i + 1 < argc) {
             cfg.ohdev_guard_bin = argv[++i];
         } else if (std::strcmp(argv[i], "--codex-bin") == 0 && i + 1 < argc) {

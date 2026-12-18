@@ -4,10 +4,13 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <net/if.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
@@ -214,27 +217,103 @@ static void verify_project_dir(const char *path, uid_t uid, gid_t gid) {
     if ((st.st_mode & 07777) != 0700) die_msg("project directory must have mode 0700");
 }
 
-static void resolve_exec_path(const char *cmd, bool agent_guard, char *out, size_t out_sz) {
+static void bring_up_loopback(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) die_errno("socket loopback");
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, "lo", IFNAMSIZ - 1);
+    if (ioctl(fd, SIOCGIFFLAGS, &ifr) != 0) {
+        close(fd);
+        die_errno("SIOCGIFFLAGS lo");
+    }
+    ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
+    if (ioctl(fd, SIOCSIFFLAGS, &ifr) != 0) {
+        close(fd);
+        die_errno("SIOCSIFFLAGS lo");
+    }
+    close(fd);
+}
+
+static bool parse_toolchain_env_file(const char *path,
+                                     char *tc_path_out, size_t tc_path_sz,
+                                     char *tc_lib_out, size_t tc_lib_sz,
+                                     char *goroot_out, size_t goroot_sz,
+                                     char *pyhome_out, size_t pyhome_sz) {
+    tc_path_out[0] = '\0';
+    tc_lib_out[0] = '\0';
+    goroot_out[0] = '\0';
+    pyhome_out[0] = '\0';
+    char buf[2048];
+    if (!read_small_file(path, buf, sizeof(buf))) return false;
+    char *p = buf;
+    while (*p) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        trim_whitespace(p);
+        if (strncmp(p, "TOOLCHAIN_PATH=", 15) == 0) {
+            const char *v = p + 15;
+            if (ohdev_valid_toolchain_path(v)) {
+                snprintf(tc_path_out, tc_path_sz, "%s", v);
+            }
+        } else if (strncmp(p, "TOOLCHAIN_LIB_PATH=", 19) == 0) {
+            const char *v = p + 19;
+            if (ohdev_valid_toolchain_path(v)) {
+                snprintf(tc_lib_out, tc_lib_sz, "%s", v);
+            }
+        } else if (strncmp(p, "GOROOT=", 7) == 0) {
+            const char *v = p + 7;
+            if (ohdev_valid_goroot(v)) {
+                snprintf(goroot_out, goroot_sz, "%s", v);
+            }
+        } else if (strncmp(p, "PYTHONHOME=", 11) == 0) {
+            const char *v = p + 11;
+            if (ohdev_valid_pythonhome(v)) {
+                snprintf(pyhome_out, pyhome_sz, "%s", v);
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return tc_path_out[0] != '\0' || goroot_out[0] != '\0';
+}
+
+static void resolve_exec_path(const char *cmd, bool agent_guard, const char *tc_path,
+                              char *out, size_t out_sz) {
     if (strchr(cmd, '/')) {
         int n = snprintf(out, out_sz, "%s", cmd);
         if (n < 0 || (size_t)n >= out_sz) die_msg("command path too long");
         return;
     }
-    static const char *const agent_dirs[] = {
-        "/opt/agent/guard-bin", "/opt/codex/bin", "/opt/ohsdk/bin",
-        "/opt/ohsdk/usr/lib/jvm/java-17-openjdk/bin", "/opt/ohsdk/usr/bin",
-        "/opt/dev/bin", "/opt/zig", "/usr/bin", "/bin"
-    };
+    if (agent_guard) {
+        int n = snprintf(out, out_sz, "/opt/agent/guard-bin/%s", cmd);
+        if (n > 0 && (size_t)n < out_sz && access(out, X_OK) == 0) return;
+        n = snprintf(out, out_sz, "/opt/codex/bin/%s", cmd);
+        if (n > 0 && (size_t)n < out_sz && access(out, X_OK) == 0) return;
+    }
+    if (tc_path && tc_path[0]) {
+        const char *p = tc_path;
+        while (*p) {
+            const char *colon = strchr(p, ':');
+            size_t len = colon ? (size_t)(colon - p) : strlen(p);
+            if (len > 0 && len < 200) {
+                char seg[220];
+                memcpy(seg, p, len);
+                seg[len] = '\0';
+                int n = snprintf(out, out_sz, "%s/%s", seg, cmd);
+                if (n > 0 && (size_t)n < out_sz && access(out, X_OK) == 0) return;
+            }
+            if (!colon) break;
+            p = colon + 1;
+        }
+    }
     static const char *const std_dirs[] = {
         "/opt/ohsdk/bin", "/opt/ohsdk/usr/lib/jvm/java-17-openjdk/bin",
         "/opt/ohsdk/usr/bin", "/opt/dev/bin", "/opt/zig", "/opt/codex/bin",
         "/usr/bin", "/bin"
     };
-    const char *const *dirs = agent_guard ? agent_dirs : std_dirs;
-    size_t count = agent_guard ? (sizeof(agent_dirs) / sizeof(agent_dirs[0]))
-                               : (sizeof(std_dirs) / sizeof(std_dirs[0]));
-    for (size_t i = 0; i < count; ++i) {
-        int n = snprintf(out, out_sz, "%s/%s", dirs[i], cmd);
+    for (size_t i = 0; i < sizeof(std_dirs) / sizeof(std_dirs[0]); ++i) {
+        int n = snprintf(out, out_sz, "%s/%s", std_dirs[i], cmd);
         if (n > 0 && (size_t)n < out_sz && access(out, X_OK) == 0) return;
     }
     fprintf(stderr, "ohdev-enter: command not found: %s\n", cmd);
@@ -258,7 +337,8 @@ static void usage(void) {
     fprintf(stderr,
             "Usage: ohdev-enter [--host-root DIR] [--project NAME] [--task-copy ID] [--mount-primary-ro]\n"
             "                   [--policy FILE | --policy-dir DIR] [--workdir DIR] [--codex-auth DIR]\n"
-            "                   [--evidence-file FILE] [--task-id ID] [--audit-fd N] [--agent-guard]\n"
+            "                   [--evidence-file FILE] [--task-id ID] [--audit-fd N]\n"
+            "                   [--env KEY=VAL] [--netns-loopback] [--pid-file PATH] [--agent-guard]\n"
             "                   [--shell | -- CMD [ARGS...]]\n");
     _exit(2);
 }
@@ -274,8 +354,12 @@ int main(int argc, char **argv) {
     const char *codex_auth_dir = NULL;
     const char *evidence_file = NULL;
     const char *task_id = NULL;
+    const char *pid_file = NULL;
+    const char *extra_envs[16];
+    int extra_env_count = 0;
     int audit_fd = -1;
     bool agent_guard = false;
+    bool netns_loopback = false;
     bool interactive_shell = false;
     int cmd_index = -1;
 
@@ -309,6 +393,16 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--task-id") == 0) {
             if (++i >= argc) usage();
             task_id = argv[i];
+        } else if (strcmp(argv[i], "--pid-file") == 0) {
+            if (++i >= argc) usage();
+            pid_file = argv[i];
+        } else if (strcmp(argv[i], "--env") == 0) {
+            if (++i >= argc) usage();
+            if (!ohdev_valid_extra_env(argv[i])) die_msg("invalid or disallowed --env entry");
+            if (extra_env_count >= 16) die_msg("too many --env entries");
+            extra_envs[extra_env_count++] = argv[i];
+        } else if (strcmp(argv[i], "--netns-loopback") == 0) {
+            netns_loopback = true;
         } else if (strcmp(argv[i], "--audit-fd") == 0) {
             if (++i >= argc) usage();
             uint32_t fd_val = 0;
@@ -409,11 +503,13 @@ int main(int argc, char **argv) {
     }
 
     char tools_dir[PATH_MAX], zig_dir[PATH_MAX], sources_dir[PATH_MAX], mnt_dir[PATH_MAX];
-    char codex_dir[PATH_MAX], agent_dir[PATH_MAX], ohsdk_dir[PATH_MAX];
+    char codex_dir[PATH_MAX], agent_dir[PATH_MAX], toolchains_dir[PATH_MAX], shared_cache_dir[PATH_MAX], ohsdk_dir[PATH_MAX];
     join_path(tools_dir, sizeof(tools_dir), host_root, "/data/dev/runtime/tools/usr");
     join_path(zig_dir, sizeof(zig_dir), host_root, "/data/dev/runtime/zig");
     join_path(codex_dir, sizeof(codex_dir), host_root, "/data/dev/runtime/codex");
     join_path(agent_dir, sizeof(agent_dir), host_root, "/data/dev/runtime/agent");
+    join_path(toolchains_dir, sizeof(toolchains_dir), host_root, "/data/dev/runtime/toolchains");
+    join_path(shared_cache_dir, sizeof(shared_cache_dir), host_root, "/data/dev/cache");
     join_path(ohsdk_dir, sizeof(ohsdk_dir), host_root, "/data/dev/runtime/ohsdk");
     join_path(sources_dir, sizeof(sources_dir), host_root, "/data/dev/sources");
     join_path(mnt_dir, sizeof(mnt_dir), host_root, "/data/dev/runtime/.mnt");
@@ -422,10 +518,28 @@ int main(int argc, char **argv) {
     if (!is_real_dir(mnt_dir)) die_msg("runtime mountpoint missing");
     bool has_ohsdk = is_real_dir(ohsdk_dir);
 
+    char tc_env_rel[PATH_MAX], tc_env_path[PATH_MAX];
+    char tc_path[512] = "";
+    char tc_lib_path[512] = "";
+    char tc_goroot[200] = "";
+    char tc_pyhome[200] = "";
+    snprintf(tc_env_rel, sizeof(tc_env_rel), "/data/dev/projects/%s/toolchain.env", project);
+    join_path(tc_env_path, sizeof(tc_env_path), host_root, tc_env_rel);
+    if (!parse_toolchain_env_file(tc_env_path, tc_path, sizeof(tc_path),
+                                  tc_lib_path, sizeof(tc_lib_path),
+                                  tc_goroot, sizeof(tc_goroot),
+                                  tc_pyhome, sizeof(tc_pyhome))) {
+        char def_bin[PATH_MAX];
+        snprintf(def_bin, sizeof(def_bin), "%s/default/bin", toolchains_dir);
+        if (is_real_dir(def_bin)) {
+            snprintf(tc_path, sizeof(tc_path), "/opt/toolchains/default/bin");
+        }
+    }
+
     const char *caller_term = getenv("TERM");
-    char env_storage[48][256];
-    char *envp[48];
-    int env_count = ohdev_build_env(project, caller_term, env_storage, 48, envp);
+    char env_storage[80][256];
+    char *envp[80];
+    int env_count = ohdev_build_env(project, caller_term, env_storage, 80, envp);
     if (env_count < 0) {
         die_msg("failed to construct clean environment");
     }
@@ -440,12 +554,6 @@ int main(int argc, char **argv) {
         env_count++;
     }
     if (has_ohsdk) {
-        for (int ei = 0; ei < env_count; ++ei) {
-            if (strncmp(envp[ei], "PATH=", 5) == 0) {
-                snprintf(env_storage[ei], 256,
-                         "PATH=/opt/ohsdk/bin:/opt/ohsdk/usr/lib/jvm/java-17-openjdk/bin:/opt/ohsdk/usr/bin:/opt/dev/bin:/opt/zig:/usr/bin:/bin");
-            }
-        }
         static const char *const kOhSdkEnv[] = {
             "JAVA_HOME=/opt/ohsdk/usr/lib/jvm/java-17-openjdk",
             "NODE_HOME=/opt/ohsdk/usr",
@@ -458,23 +566,38 @@ int main(int argc, char **argv) {
             "NODE_ICU_DATA=/opt/ohsdk/usr/share/icu/78.3",
             "TZ=UTC",
         };
-        for (size_t oi = 0; oi < sizeof(kOhSdkEnv) / sizeof(kOhSdkEnv[0]) && env_count + 1 < 48; ++oi) {
+        for (size_t oi = 0; oi < sizeof(kOhSdkEnv) / sizeof(kOhSdkEnv[0]) && env_count + 1 < 76; ++oi) {
             snprintf(env_storage[env_count], 256, "%s", kOhSdkEnv[oi]);
             envp[env_count] = env_storage[env_count];
             env_count++;
         }
     }
+    // Build PATH honoring per-project toolchain selection and optional OHOS SDK while keeping agent guard first.
+    {
+        char full_path[512];
+        const char *guard_pfx = agent_guard ? "/opt/agent/guard-bin:/opt/codex/bin:" : "";
+        const char *ohsdk_seg = has_ohsdk ? "/opt/ohsdk/bin:/opt/ohsdk/usr/lib/jvm/java-17-openjdk/bin:/opt/ohsdk/usr/bin:" : "";
+        if (tc_path[0]) {
+            snprintf(full_path, sizeof(full_path), "PATH=%s%s:%s/opt/dev/bin:/opt/zig:/usr/bin:/bin",
+                     guard_pfx, tc_path, ohsdk_seg);
+        } else if (agent_guard || has_ohsdk) {
+            snprintf(full_path, sizeof(full_path), "PATH=%s%s/opt/dev/bin:/opt/zig:/usr/bin:/bin",
+                     guard_pfx, ohsdk_seg);
+        } else {
+            full_path[0] = '\0';
+        }
+        if (full_path[0]) {
+            for (int ei = 0; ei < env_count; ++ei) {
+                if (strncmp(envp[ei], "PATH=", 5) == 0) {
+                    snprintf(env_storage[ei], 256, "%s", full_path);
+                    break;
+                }
+            }
+        }
+    }
     if (agent_guard) {
         for (int ei = 0; ei < env_count; ++ei) {
-            if (strncmp(envp[ei], "PATH=", 5) == 0) {
-                if (has_ohsdk) {
-                    snprintf(env_storage[ei], 256,
-                             "PATH=/opt/agent/guard-bin:/opt/codex/bin:/opt/ohsdk/bin:/opt/ohsdk/usr/lib/jvm/java-17-openjdk/bin:/opt/ohsdk/usr/bin:/opt/dev/bin:/opt/zig:/usr/bin:/bin");
-                } else {
-                    snprintf(env_storage[ei], 256,
-                             "PATH=/opt/agent/guard-bin:/opt/codex/bin:/opt/dev/bin:/opt/zig:/usr/bin:/bin");
-                }
-            } else if (strncmp(envp[ei], "SHELL=", 6) == 0) {
+            if (strncmp(envp[ei], "SHELL=", 6) == 0) {
                 snprintf(env_storage[ei], 256, "SHELL=/opt/agent/guard-bin/ohdev-sh");
             }
         }
@@ -492,6 +615,51 @@ int main(int argc, char **argv) {
             env_count++;
         }
     }
+    // Per-project isolated dependency/build caches inside /home/dev/.cache.
+    {
+        static const char *const kCacheEnvs[] = {
+            "XDG_CACHE_HOME=/home/dev/.cache",
+            "NPM_CONFIG_CACHE=/home/dev/.cache/npm",
+            "GOPATH=/home/dev/.cache/go",
+            "GOMODCACHE=/home/dev/.cache/go/mod",
+            "GOCACHE=/home/dev/.cache/go/build",
+            "GOTOOLCHAIN=local",
+            "PIP_CACHE_DIR=/home/dev/.cache/pip",
+            "CARGO_HOME=/home/dev/.cache/cargo",
+        };
+        for (size_t ci = 0; ci < sizeof(kCacheEnvs) / sizeof(kCacheEnvs[0]) && env_count < 74; ++ci) {
+            snprintf(env_storage[env_count], 256, "%s", kCacheEnvs[ci]);
+            envp[env_count] = env_storage[env_count];
+            env_count++;
+        }
+        if (tc_goroot[0] && env_count < 74) {
+            snprintf(env_storage[env_count], 256, "GOROOT=%s", tc_goroot);
+            envp[env_count] = env_storage[env_count];
+            env_count++;
+        }
+        if (tc_pyhome[0] && env_count < 74) {
+            snprintf(env_storage[env_count], 256, "PYTHONHOME=%s", tc_pyhome);
+            envp[env_count] = env_storage[env_count];
+            env_count++;
+        }
+        if (tc_lib_path[0]) {
+            bool merged_ld = false;
+            for (int ei = 0; ei < env_count; ++ei) {
+                if (strncmp(envp[ei], "LD_LIBRARY_PATH=", 16) == 0) {
+                    char prev[256];
+                    snprintf(prev, sizeof(prev), "%s", env_storage[ei] + 16);
+                    snprintf(env_storage[ei], 256, "LD_LIBRARY_PATH=/usr/lib:/lib:%s:%s", tc_lib_path, prev);
+                    merged_ld = true;
+                    break;
+                }
+            }
+            if (!merged_ld && env_count < 74) {
+                snprintf(env_storage[env_count], 256, "LD_LIBRARY_PATH=/usr/lib:/lib:%s", tc_lib_path);
+                envp[env_count] = env_storage[env_count];
+                env_count++;
+            }
+        }
+    }
     if (codex_auth_dir) {
         snprintf(env_storage[env_count], 256, "CODEX_HOME=/run/codex-home");
         envp[env_count] = env_storage[env_count];
@@ -501,7 +669,7 @@ int main(int argc, char **argv) {
         snprintf(proxy_path, sizeof(proxy_path), "%s/proxy", codex_auth_dir);
         if (read_small_file(proxy_path, proxy_buf, sizeof(proxy_buf))) {
             trim_whitespace(proxy_buf);
-            if (valid_proxy_url(proxy_buf) && env_count + 8 < 48) {
+            if (valid_proxy_url(proxy_buf) && env_count + 8 < 78) {
                 static const char *const kProxyKeys[] = {
                     "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"
                 };
@@ -519,6 +687,11 @@ int main(int argc, char **argv) {
             }
         }
     }
+    for (int ei = 0; ei < extra_env_count && env_count < 79; ++ei) {
+        snprintf(env_storage[env_count], 256, "%s", extra_envs[ei]);
+        envp[env_count] = env_storage[env_count];
+        env_count++;
+    }
     envp[env_count] = NULL;
 
     close_extra_fds(audit_fd);
@@ -526,8 +699,8 @@ int main(int argc, char **argv) {
     // Non-interactive commands isolate PID namespace as well. Interactive TTY
     // sessions keep the controlling PTY's session/pgid intact while mounting a
     // hidepid=2 /proc so job control, Ctrl-C, and SIGWINCH work seamlessly.
-    bool use_pidns = !interactive_shell || !isatty(0);
-    int unshare_flags = CLONE_NEWNS | (use_pidns ? CLONE_NEWPID : 0);
+    bool use_pidns = !interactive_shell || !isatty(0) || netns_loopback;
+    int unshare_flags = CLONE_NEWNS | (use_pidns ? CLONE_NEWPID : 0) | (netns_loopback ? CLONE_NEWNET : 0);
     if (unshare(unshare_flags) != 0) die_errno("unshare");
 
     if (use_pidns) {
@@ -542,6 +715,11 @@ int main(int argc, char **argv) {
         if (child < 0) die_errno("fork");
         if (child > 0) {
             g_child_pid = child;
+            if (pid_file && pid_file[0]) {
+                char pid_buf[32];
+                snprintf(pid_buf, sizeof(pid_buf), "%ld\n", (long)child);
+                write_text_file(pid_file, pid_buf, 0644);
+            }
             int status = 0;
             while (waitpid(child, &status, 0) < 0) {
                 if (errno == EINTR) continue;
@@ -554,6 +732,10 @@ int main(int argc, char **argv) {
         signal(SIGTERM, SIG_DFL);
         signal(SIGHUP, SIG_DFL);
         signal(SIGINT, SIG_DFL);
+    }
+
+    if (netns_loopback) {
+        bring_up_loopback();
     }
 
     if (mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
@@ -569,7 +751,8 @@ int main(int argc, char **argv) {
 
     char dst[PATH_MAX], src[PATH_MAX];
     const char *skeleton[] = {
-        "bin", "lib", "usr", "opt", "opt/dev", "opt/zig", "opt/codex", "opt/agent", "opt/ohsdk",
+        "bin", "lib", "usr", "opt", "opt/dev", "opt/zig", "opt/codex", "opt/agent",
+        "opt/toolchains", "opt/cache", "opt/ohsdk",
         "etc", "dev", "proc", "run", "tmp", "home", "home/dev", "workspace"
     };
     for (size_t i = 0; i < sizeof(skeleton) / sizeof(skeleton[0]); ++i) {
@@ -595,6 +778,14 @@ int main(int argc, char **argv) {
     if (is_real_dir(agent_dir)) {
         snprintf(dst, sizeof(dst), "%s/opt/agent", mnt_dir);
         bind_mount(agent_dir, dst, true);
+    }
+    if (is_real_dir(toolchains_dir)) {
+        snprintf(dst, sizeof(dst), "%s/opt/toolchains", mnt_dir);
+        bind_mount(toolchains_dir, dst, true);
+    }
+    if (is_real_dir(shared_cache_dir)) {
+        snprintf(dst, sizeof(dst), "%s/opt/cache", mnt_dir);
+        bind_mount(shared_cache_dir, dst, true);
     }
     if (has_ohsdk) {
         snprintf(dst, sizeof(dst), "%s/opt/ohsdk", mnt_dir);
@@ -770,7 +961,7 @@ int main(int argc, char **argv) {
 
     // Private writable /tmp (exec allowed for compiler temporary test runners).
     snprintf(dst, sizeof(dst), "%s/tmp", mnt_dir);
-    if (mount("tmpfs", dst, "tmpfs", MS_NOSUID | MS_NODEV, "size=256m,mode=1777") != 0) {
+    if (mount("tmpfs", dst, "tmpfs", MS_NOSUID | MS_NODEV, "size=512m,mode=1777") != 0) {
         die_errno("mount tmp");
     }
 
@@ -831,7 +1022,7 @@ int main(int argc, char **argv) {
         die_errno("exec shell");
     } else {
         char resolved[PATH_MAX];
-        resolve_exec_path(argv[cmd_index], agent_guard, resolved, sizeof(resolved));
+        resolve_exec_path(argv[cmd_index], agent_guard, tc_path, resolved, sizeof(resolved));
         execve(resolved, &argv[cmd_index], envp);
         die_errno(resolved);
     }

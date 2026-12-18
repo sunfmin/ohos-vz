@@ -50,6 +50,9 @@ clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/agent_test.cpp" -o 
 clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/selection_handoff_test.cpp" -o "$out/selection_handoff_test"
 "$out/selection_handoff_test"
 
+clang++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread "$here/fullstack_test.cpp" -o "$out/fullstack_test"
+"$out/fullstack_test" "$mac/Tests/standins/codex-standin" "$out/ohdev-guard"
+
 clang -std=c11 -Wall -Wextra -Werror -O2 "$here/autonomous_boot_test.c" -o "$out/autonomous_boot_test"
 "$out/autonomous_boot_test"
 
@@ -76,6 +79,7 @@ for script in \
 	"$mac/Guest/agent/ohcapture" \
 	"$mac/Guest/boot/ohdev-bootd" \
 	"$mac/Guest/devspace/ohdev" \
+	"$mac/Guest/devspace/ohsvc" \
 	"$mac/Guest/devspace/ohapp" \
 	"$mac/Guest/devspace/ohhap" \
 	"$mac/Guest/ghostty/enter" \
@@ -88,7 +92,7 @@ for script in \
 done
 
 # Check syntax of guest Python preparation scripts without writing __pycache__ into the tree.
-python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" "$mac/Guest/boot/prepare_vendor.py" "$mac/Guest/devspace/prepare.py" "$mac/Guest/devspace/prepare_ohsdk.py" "$mac/Guest/agent/prepare.py" "$mac/Tests/standins/codex-standin" "$mac/Tests/standins/whisper-standin" "$mac/../scripts/verify-circle-to-fix.py" "$mac/../scripts/verify-coordinator-handoff.py" "$mac/../scripts/verify-dev-desktop.py" "$mac/../scripts/verify-system-capture-voice.py" "$mac/../scripts/verify-autonomous-boot.py" "$mac/../scripts/verify-lockscreen-power.py" "$mac/../scripts/verify-native-arkui.py" <<'PY'
+python3 -B - "$out" "$mac/Guest/Audio/prepare.py" "$mac/Guest/Launcher/prepare.py" "$mac/Guest/boot/prepare_vendor.py" "$mac/Guest/devspace/prepare.py" "$mac/Guest/devspace/prepare-toolchains.py" "$mac/Guest/devspace/prepare_ohsdk.py" "$mac/Guest/agent/prepare.py" "$mac/Tests/standins/codex-standin" "$mac/Tests/standins/whisper-standin" "$mac/../scripts/verify-circle-to-fix.py" "$mac/../scripts/verify-coordinator-handoff.py" "$mac/../scripts/verify-dev-desktop.py" "$mac/../scripts/verify-system-capture-voice.py" "$mac/../scripts/verify-autonomous-boot.py" "$mac/../scripts/verify-lockscreen-power.py" "$mac/../scripts/verify-native-arkui.py" "$mac/../scripts/verify-fullstack.py" <<'PY'
 import os
 import py_compile
 import sys

@@ -52,6 +52,7 @@ cmd_start() {
     --auth-dir "$AUTH_DIR" \
     --ohdev-enter "$RUNTIME/bin/ohdev-enter" \
     --ohapp-bin "$RUNTIME/bin/ohapp" \
+    --ohsvc-bin "$RUNTIME/bin/ohsvc" \
     --codex-bin /opt/codex/bin/codex \
     >"$LOG_FILE" 2>&1 &
   echo $! > "$PID_FILE"
