@@ -87,3 +87,25 @@ private func submit(_ commands: [UInt32], context: UInt32 = 1) -> [UInt32] {
     #expect(owners.isRendered(51))
     #expect(owners.scalingPass == nil)
 }
+
+@Test func destroyedViewsAndSurfacesDoNotBindOldResources() {
+    var owners = VirglSurfaces()
+    owners.create(70)
+    owners.create(71)
+
+    // Create view handle 1 -> 70 and surface handle 2 -> 71, then destroy both via DESTROY_OBJECT (op 3).
+    let setup: [UInt32] = [0x20601, 1, 70, 0x20801, 2, 71]
+    #expect(owners.uploads(for: submit(setup)) == [])
+
+    let destroyAndUse: [UInt32] = [
+        0x10603, 1,             // DESTROY_OBJECT sampler view 1
+        0x10803, 2,             // DESTROY_OBJECT surface 2
+        0x3000a, 1, 0, 1,       // SET_SAMPLER_VIEWS using destroyed view 1
+        0x30005, 1, 0, 2,       // SET_FRAMEBUFFER_STATE using destroyed surface 2
+        0x8                     // DRAW_VBO
+    ]
+    var written = [UInt32]()
+    #expect(owners.uploads(for: submit(destroyAndUse), willWrite: { written.append($0) }) == [])
+    #expect(written.isEmpty)
+    #expect(owners.isRendered(71) == false)
+}
