@@ -10,6 +10,10 @@
     {
       "screen": "dev-desktop",
       "reason": "dev-desktop names the OpenHarmony on-device conversation-first developer desktop product surface, not a viewport size variant"
+    },
+    {
+      "screen": "desktop-self-update",
+      "reason": "desktop-self-update names the authorized Dev Desktop self-modification and auto-recovery flow, not a viewport size variant"
     }
   ]
 }
