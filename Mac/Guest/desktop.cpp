@@ -87,6 +87,25 @@ static void resize(int width, int height, int density) {
     fflush(stdout);
 }
 
+static bool is_dev_desktop_enabled(void) {
+    if (access("/data/dev/agent/dev-desktop.disabled", F_OK) == 0) return false;
+    FILE* f = fopen("/data/dev/agent/dev-desktop.mode", "r");
+    if (!f) return false;
+    char buf[16] = {};
+    bool enabled = (fgets(buf, sizeof(buf), f) != nullptr) && strncmp(buf, "dev", 3) == 0;
+    fclose(f);
+    return enabled;
+}
+
+static void go_home(void) {
+    if (is_dev_desktop_enabled()) {
+        if (system("aa start -a EntryAbility -b com.sunfmin.agent -u 100 --ps entry home | grep -q 'start ability successfully'") == 0) {
+            return;
+        }
+    }
+    system("aa start -a EntryAbility -b com.sunfmin.desktop -u 100 | grep -q 'start ability successfully' || uitest uiInput keyEvent Home");
+}
+
 int main(void) {
     fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) { perror("uinput"); return 1; }
@@ -132,7 +151,7 @@ int main(void) {
             contact(0, 0, 0);
             resize(x, y, density);
         } else if (line[0] == 'H') {
-            system("aa start -a EntryAbility -b com.sunfmin.desktop -u 100 | grep -q 'start ability successfully' || uitest uiInput keyEvent Home");
+            go_home();
         } else if (line[0] == 'G') {
             system("aa start -a EntryAbility -b com.sunfmin.ghostty -u 100");
         } else if (line[0] == 'Q') break;

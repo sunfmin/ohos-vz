@@ -12,6 +12,7 @@ AUTH_DIR="${OHAGENT_AUTH_DIR:-$DEV_ROOT/auth/codex}"
 PID_FILE="$STATE_DIR/ohagentd.pid"
 LOG_FILE="$STATE_DIR/ohagentd.log"
 APP_SOCK="${OHAGENT_APP_SOCK:-/data/app/el2/100/base/com.sunfmin.agent/haps/entry/files/agent.sock}"
+APP_PREVIEW_SOCK="${OHAGENT_APP_PREVIEW_SOCK:-/data/app/el2/100/base/com.sunfmin.agent/haps/entry/files/preview.sock}"
 PREVIEW_SOCK="${OHAGENT_PREVIEW_SOCK:-/data/app/el2/100/base/com.sunfmin.preview/haps/entry/files/agent.sock}"
 
 die() {
@@ -35,6 +36,7 @@ cmd_start() {
   "$AGENT_RT/bin/ohagentd" \
     --socket "$STATE_DIR/control.sock" \
     --app-socket "$APP_SOCK" \
+    --agent-preview-socket "$APP_PREVIEW_SOCK" \
     --preview-socket "$PREVIEW_SOCK" \
     --dev-root "$DEV_ROOT" \
     --state-dir "$STATE_DIR" \
@@ -68,7 +70,7 @@ cmd_stop() {
     fi
     rm -f "$PID_FILE"
   fi
-  rm -f "$STATE_DIR/control.sock" "$APP_SOCK" "$PREVIEW_SOCK"
+  rm -f "$STATE_DIR/control.sock" "$APP_SOCK" "$APP_PREVIEW_SOCK" "$PREVIEW_SOCK"
   printf 'ohagentd stopped\n'
 }
 
@@ -102,6 +104,48 @@ cmd_status() {
     printf 'coordinator: disabled\n'
   else
     printf 'coordinator: enabled\n'
+  fi
+  if [ -f "$STATE_DIR/dev-desktop.disabled" ]; then
+    printf 'dev-desktop: disabled\n'
+  else
+    printf 'dev-desktop: enabled\n'
+  fi
+}
+
+cmd_disable_dev_desktop() {
+  mkdir -p "$STATE_DIR"
+  printf 'disabled\n' > "$STATE_DIR/dev-desktop.disabled"
+  printf 'classic\n' > "$STATE_DIR/dev-desktop.mode"
+  chmod 0644 "$STATE_DIR/dev-desktop.disabled" "$STATE_DIR/dev-desktop.mode"
+  if [ -S "$STATE_DIR/control.sock" ] && [ -x "$AGENT_RT/bin/ohagent" ]; then
+    "$AGENT_RT/bin/ohagent" --socket "$STATE_DIR/control.sock" '{"op":"set_dev_desktop_mode","enabled":false}' >/dev/null 2>&1 || true
+  fi
+  printf 'dev-desktop disabled (Undo); adaptive Home restored while tasks and projects remain intact\n'
+}
+
+cmd_enable_dev_desktop() {
+  mkdir -p "$STATE_DIR"
+  rm -f "$STATE_DIR/dev-desktop.disabled"
+  printf 'dev\n' > "$STATE_DIR/dev-desktop.mode"
+  chmod 0644 "$STATE_DIR/dev-desktop.mode"
+  if [ -S "$STATE_DIR/control.sock" ] && [ -x "$AGENT_RT/bin/ohagent" ]; then
+    "$AGENT_RT/bin/ohagent" --socket "$STATE_DIR/control.sock" '{"op":"set_dev_desktop_mode","enabled":true}' >/dev/null 2>&1 || true
+  fi
+  printf 'dev-desktop enabled; swipe-up and Home enter Coordinator conversation\n'
+}
+
+cmd_keyboard() {
+  mode="${1:-}"
+  case "$mode" in
+    attach|connected) st="connected" ;;
+    detach|disconnected) st="disconnected" ;;
+    auto) st="auto" ;;
+    *) die "Usage: ohagent-ctl keyboard {attach|detach|auto}" ;;
+  esac
+  if [ -S "$STATE_DIR/control.sock" ] && [ -x "$AGENT_RT/bin/ohagent" ]; then
+    "$AGENT_RT/bin/ohagent" --socket "$STATE_DIR/control.sock" "{\"op\":\"set_keyboard_state\",\"state\":\"$st\"}"
+  else
+    die "ohagentd not running at $STATE_DIR/control.sock"
   fi
 }
 
@@ -156,10 +200,13 @@ case "$sub" in
   enable-handoff) cmd_enable_handoff ;;
   disable-coordinator) cmd_disable_coordinator ;;
   enable-coordinator) cmd_enable_coordinator ;;
+  disable-dev-desktop) cmd_disable_dev_desktop ;;
+  enable-dev-desktop) cmd_enable_dev_desktop ;;
+  keyboard) cmd_keyboard "${2:-}" ;;
   revoke-auth) cmd_revoke_auth ;;
   uninstall) cmd_uninstall ;;
   *)
-    printf 'Usage: ohagent-ctl {start|stop|restart|status|disable-handoff|enable-handoff|disable-coordinator|enable-coordinator|revoke-auth|uninstall}\n' >&2
+    printf 'Usage: ohagent-ctl {start|stop|restart|status|disable-handoff|enable-handoff|disable-coordinator|enable-coordinator|disable-dev-desktop|enable-dev-desktop|keyboard|revoke-auth|uninstall}\n' >&2
     exit 2
     ;;
 esac

@@ -468,3 +468,151 @@ export interface DiffLineItem {
   text: string
   kind: string
 }
+
+export interface TaskUiSessionItem {
+  task_id: string
+  draft_text: string
+  draft_cursor: number
+  editor_file: string
+  editor_buffer: string
+  editor_dirty: boolean
+  editor_cursor: number
+  terminal_input: string
+  terminal_cursor: number
+  active_panel: string
+  updated_at?: number
+}
+
+export interface DesktopStateItem {
+  dev_desktop_enabled: boolean
+  last_boot_id: string
+  current_boot_id: string
+  cold_boot: boolean
+  entry_view_mode: string
+  last_view_mode: string
+  active_task_id: string
+  keyboard_override: string
+  keyboard_connected: boolean
+  keyboard_source: string
+  network_offline: boolean
+  tiled_mode: boolean
+  open_panes: string[]
+  saved_panes: string[]
+  focused_pane: string
+  preview_project: string
+  task_sessions?: Record<string, TaskUiSessionItem>
+  updated_at: number
+}
+
+export interface ActivePtyInfo {
+  task_id: string
+  alive: boolean
+  pid: number
+  last_exit_code: number
+}
+
+export interface PreviewInfoItem {
+  project: string
+  supported: boolean
+  running: boolean
+  pid: number
+  socket_ready: boolean
+  active_role: string
+  active_release: string
+  stable_release: string
+  candidate_release: string
+  clock: string
+  timer_status: string
+}
+
+export interface DesktopStateResponse {
+  ok: boolean
+  error?: string
+  message?: string
+  desktop?: DesktopStateItem
+  dev_desktop_enabled?: boolean
+  cold_boot?: boolean
+  entry_view_mode?: string
+  keyboard_connected?: boolean
+  keyboard_source?: string
+  network_offline?: boolean
+  active_pty?: ActivePtyInfo
+  preview?: PreviewInfoItem
+}
+
+export interface WorkspaceFileItem {
+  path: string
+  size: number
+  modified: boolean
+}
+
+export interface FileListResponse {
+  ok: boolean
+  error?: string
+  task_id?: string
+  project?: string
+  files?: WorkspaceFileItem[]
+}
+
+export interface FileReadResponse {
+  ok: boolean
+  error?: string
+  task_id?: string
+  project?: string
+  path?: string
+  content?: string
+  size?: number
+}
+
+export interface FileWriteResponse {
+  ok: boolean
+  error?: string
+  error_code?: string
+  task_id?: string
+  path?: string
+  size?: number
+  git_diff?: string
+  git_status?: string
+  task?: TaskDetail
+}
+
+export interface PtyStatusResponse {
+  ok: boolean
+  error?: string
+  error_code?: string
+  task_id?: string
+  alive?: boolean
+  pid?: number
+  output?: string
+  output_seq?: number
+  last_exit_code?: number
+  exit_code?: number
+  finished?: boolean
+  command_output?: string
+  elapsed_ms?: number
+  blocked?: boolean
+  needs_confirmation?: boolean
+  task?: TaskDetail
+}
+
+export interface PreviewInfoResponse {
+  ok: boolean
+  error?: string
+  task_id?: string
+  preview?: PreviewInfoItem
+}
+
+export interface QuickAppEntry {
+  id: string
+  title: string
+  subtitle: string
+  bundle: string
+  ability: string
+}
+
+export interface ShortcutHintItem {
+  keys: string
+  title: string
+  desc: string
+  action: string
+}

@@ -8,6 +8,11 @@ export interface Palette {
   accent: string
   accentBg: string
   accentText: string
+  focusRing: string
+  focusBg: string
+  kbdBg: string
+  kbdBorder: string
+  kbdText: string
   ok: string
   okBg: string
   warn: string
@@ -22,6 +27,8 @@ export interface Palette {
   diffHunkBg: string
 }
 
+export const MONO_FONT: string = 'monospace'
+
 export const LIGHT_PALETTE: Palette = {
   bg: '#F3F5F9',
   surface: '#FFFFFF',
@@ -32,6 +39,11 @@ export const LIGHT_PALETTE: Palette = {
   accent: '#1C5ED6',
   accentBg: '#E6F0FF',
   accentText: '#1447A6',
+  focusRing: '#1C5ED6',
+  focusBg: '#F0F6FF',
+  kbdBg: '#E8EEF8',
+  kbdBorder: '#C3D0E5',
+  kbdText: '#2A3A55',
   ok: '#127A43',
   okBg: '#E5F7EC',
   warn: '#9A5B00',
@@ -56,6 +68,11 @@ export const DARK_PALETTE: Palette = {
   accent: '#4E8CFF',
   accentBg: '#192E54',
   accentText: '#9AC0FF',
+  focusRing: '#69A0FF',
+  focusBg: '#172540',
+  kbdBg: '#232F46',
+  kbdBorder: '#3C4D6E',
+  kbdText: '#CFD9EC',
   ok: '#3DD68C',
   okBg: '#123325',
   warn: '#F5B841',
