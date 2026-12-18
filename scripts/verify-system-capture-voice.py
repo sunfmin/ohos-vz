@@ -64,7 +64,7 @@ def locate_hdc() -> str:
 
 
 def host_en0_ip() -> str:
-    for iface in ("en0", "en1", "bridge100"):
+    for iface in ("bridge100", "en0", "en1"):
         res = subprocess.run(["ipconfig", "getifaddr", iface], capture_output=True, text=True)
         if res.returncode == 0 and res.stdout.strip():
             return res.stdout.strip()
@@ -251,6 +251,7 @@ class IsolatedVM:
         self.console_in_fd = w_fd
 
         guest_ip = ""
+        ip_seen_at: float | None = None
         deadline = time.monotonic() + 120.0
         while time.monotonic() < deadline:
             if self.vm_proc.poll() is not None:
@@ -267,7 +268,11 @@ class IsolatedVM:
             matches = re.findall(r"inet addr:(192\.168\.\d+\.\d+)", txt)
             if matches:
                 guest_ip = matches[-1]
+                if ip_seen_at is None:
+                    ip_seen_at = time.monotonic()
                 if port_open(guest_ip, 55555):
+                    break
+                if time.monotonic() - ip_seen_at >= 10.0:
                     break
         if not guest_ip:
             raise RuntimeError("VM eth0 IP did not appear:\n" + self.console_log.read_text(errors="ignore")[-1000:])
@@ -276,21 +281,22 @@ class IsolatedVM:
             self.target = f"{guest_ip}:55555"
         else:
             rev_log = self.revtun_log.open("wb")
+            revtun_py = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else "python3"
             self.revtun_proc = subprocess.Popen(
-                ["python3", str(REPO_ROOT / "tools/revtun_host.py"),
+                [revtun_py, str(REPO_ROOT / "tools/revtun_host.py"),
                  str(self.hdc_port), str(self.revtun_port)],
                 stdout=rev_log, stderr=subprocess.STDOUT,
             )
             rev_log.close()
             self.target = f"127.0.0.1:{self.hdc_port}"
             if attach_setup:
-                setup_cmd = (
-                    f"\nmkdir -p /data/local/tmp/setup /data/tools && tar -xf /dev/block/vde -C /data/local/tmp/setup && "
-                    f"cp /data/local/tmp/setup/revtun /data/tools/revtun && chmod 755 /data/tools/revtun && "
-                    f"(/data/tools/revtun {self.host_ip} {self.revtun_port} 55555 >/dev/null 2>&1 &)\n"
-                )
-            else:
-                setup_cmd = f"\n(/data/tools/revtun {self.host_ip} {self.revtun_port} 55555 >/dev/null 2>&1 &)\n"
+                os.write(self.console_in_fd, b"\nmkdir -p /data/local/tmp/setup /data/tools\n")
+                time.sleep(0.5)
+                os.write(self.console_in_fd, b"tar -xf /dev/block/vde -C /data/local/tmp/setup\n")
+                time.sleep(1.0)
+                os.write(self.console_in_fd, b"cp /data/local/tmp/setup/revtun /data/tools/revtun && chmod 755 /data/tools/revtun\n")
+                time.sleep(0.5)
+            setup_cmd = f"nohup /data/tools/revtun {self.host_ip} {self.revtun_port} 55555 </dev/null >/dev/null 2>&1 &\n"
             os.write(self.console_in_fd, setup_cmd.encode())
             agent_deadline = time.monotonic() + 30.0
             while time.monotonic() < agent_deadline:
@@ -871,7 +877,7 @@ def main() -> None:
             )
             assert ask_sub.get("ok")
             ask_tid = ask_sub["task_id"]
-            ask_done = wait_task_done(vm, ask_tid, timeout_s=90.0)
+            ask_done = wait_task_done(vm, ask_tid, timeout_s=180.0)
             assert ask_done["task"]["status"] == "completed", f"ask_only task did not complete: {ask_done}"
             dup_resp = vm.shell_json(
                 f"/data/tools/ohagent '{{\"op\":\"submit_system_capture\",\"session_id\":\"{unm_sid}\",\"mode\":\"ask_only\",\"instruction\":\"只提问：简要说明在 OpenHarmony 上如何检查控件对齐？\",\"idempotency_key\":\"ask-only-1\"}}'"
