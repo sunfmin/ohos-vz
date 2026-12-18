@@ -266,6 +266,42 @@
           "state": "failure-rejected"
         }
       ]
+    },
+    {
+      "name": "Develop and inspect a full-stack Web service on OpenHarmony",
+      "description": "A developer imports an existing full-stack Web repo inside the non-privileged workspace, monitors loopback service status and logs, opens the live local page in the on-device browser, circles an element to fix with Codex, and handles service failures safely",
+      "steps": [
+        {
+          "name": "Inspect service status, pinned toolchains, and live logs",
+          "description": "The dialogue shows the loopback URL, port conflict resolution, pinned project toolchains, live service logs, and a one-tap jump to the on-device browser",
+          "screen": "fullstack-web",
+          "state": "service-logs"
+        },
+        {
+          "name": "Use the live full-stack Web app in the on-device browser",
+          "description": "The on-device ArkWeb browser renders the local React frontend backed by the local Express API and persistent SQLite database",
+          "screen": "fullstack-web",
+          "state": "browser-live"
+        },
+        {
+          "name": "Circle a Web DOM element to prepare a targeted fix",
+          "description": "Drawing on the live Web page highlights the selected DOM element, resolves its in-repo source file locally, and opens the cancellable Chinese instruction preview",
+          "screen": "fullstack-web",
+          "state": "circle-selection"
+        },
+        {
+          "name": "Verify the updated live Web service and keep or roll back",
+          "description": "After real Codex edits, unit tests, and automatic service restart, the browser shows the updated greeting while preserving SQLite items alongside Keep, Rerun, and Undo controls",
+          "screen": "fullstack-web",
+          "state": "updated-candidate"
+        },
+        {
+          "name": "Surface stopped or failed service diagnostics clearly",
+          "description": "When the local service stops or fails, the browser displays a readable diagnostic card with inline log inspection and one-tap restart",
+          "screen": "fullstack-web",
+          "state": "service-stopped"
+        }
+      ]
     }
   ]
 }

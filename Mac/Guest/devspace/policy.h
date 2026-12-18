@@ -249,4 +249,100 @@ static inline int ohdev_build_env(const char *project, const char *term,
     return i;
 }
 
+// Validate a colon-separated list of sandbox toolchain bin directories.
+// Every segment must lie strictly under /opt/toolchains/ or /opt/zig with no "..".
+static inline bool ohdev_valid_toolchain_path(const char *path) {
+    if (!path || !path[0]) return false;
+    size_t len = strlen(path);
+    if (len >= 512) return false;
+    const char *p = path;
+    int segs = 0;
+    while (*p) {
+        const char *colon = strchr(p, ':');
+        size_t slen = colon ? (size_t)(colon - p) : strlen(p);
+        if (slen == 0 || slen >= 160) return false;
+        bool ok_prefix =
+            (slen > 16 && strncmp(p, "/opt/toolchains/", 16) == 0) ||
+            (slen == 8 && strncmp(p, "/opt/zig", 8) == 0);
+        if (!ok_prefix) return false;
+        for (size_t i = 0; i < slen; ++i) {
+            unsigned char c = (unsigned char)p[i];
+            if (!(isalnum(c) || c == '/' || c == '.' || c == '-' || c == '_')) return false;
+            if (c == '.' && i + 1 < slen && p[i + 1] == '.') return false;
+        }
+        segs++;
+        if (segs > 12) return false;
+        if (!colon) break;
+        p = colon + 1;
+        if (!*p) return false;
+    }
+    return segs > 0;
+}
+
+static inline bool ohdev_valid_goroot(const char *path) {
+    if (!path || !path[0]) return false;
+    size_t len = strlen(path);
+    if (len <= 19 || len >= 180) return false;
+    if (strncmp(path, "/opt/toolchains/go/", 19) != 0) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)path[i];
+        if (!(isalnum(c) || c == '/' || c == '.' || c == '-' || c == '_')) return false;
+        if (c == '.' && i + 1 < len && path[i + 1] == '.') return false;
+    }
+    return true;
+}
+
+static inline bool ohdev_valid_pythonhome(const char *path) {
+    if (!path || !path[0]) return false;
+    size_t len = strlen(path);
+    if (len <= 23 || len >= 180) return false;
+    if (strncmp(path, "/opt/toolchains/python/", 23) != 0) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)path[i];
+        if (!(isalnum(c) || c == '/' || c == '.' || c == '-' || c == '_')) return false;
+        if (c == '.' && i + 1 < len && path[i + 1] == '.') return false;
+    }
+    return true;
+}
+
+// Validate an explicit --env KEY=VAL entry against the safe service/build whitelist.
+static inline bool ohdev_valid_extra_env(const char *kv) {
+    if (!kv || !kv[0]) return false;
+    size_t len = strlen(kv);
+    if (len >= 240) return false;
+    const char *eq = strchr(kv, '=');
+    if (!eq || eq == kv) return false;
+    size_t klen = (size_t)(eq - kv);
+    const char *val = eq + 1;
+
+    static const char *const kAllowedKeys[] = {
+        "PORT", "HOST", "NODE_ENV", "SQLITE_DB_LOCATION", "DATABASE_URL",
+        "APP_DATA_DIR", "GOPROXY", "NPM_CONFIG_REGISTRY", "NPM_CONFIG_OFFLINE",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    };
+    bool key_ok = false;
+    for (size_t i = 0; i < sizeof(kAllowedKeys) / sizeof(kAllowedKeys[0]); ++i) {
+        if (strlen(kAllowedKeys[i]) == klen && strncmp(kv, kAllowedKeys[i], klen) == 0) {
+            key_ok = true;
+            break;
+        }
+    }
+    if (!key_ok) return false;
+
+    for (const char *p = val; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20 || c == 0x7f || c == ';' || c == '`' || c == '$') return false;
+    }
+    if (klen == 18 && strncmp(kv, "SQLITE_DB_LOCATION", 18) == 0) {
+        if (!(ohdev_canonical_within("/app/state", val) ||
+              ohdev_canonical_within("/workspace", val) ||
+              ohdev_canonical_within("/tmp", val))) {
+            return false;
+        }
+        if (strstr(val, "..") != NULL) return false;
+    }
+    return true;
+}
+
 #endif

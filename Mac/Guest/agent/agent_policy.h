@@ -546,6 +546,7 @@ public:
     static bool is_allowed_readonly_runtime_path(const std::string& p) {
         static const char* const kAllowedRo[] = {
             "/bin", "/usr", "/lib", "/opt/dev", "/opt/zig", "/opt/codex",
+            "/opt/toolchains", "/opt/cache",
             "/sources", "/dev/null", "/dev/zero", "/dev/urandom", "/dev/random",
             "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/fd", "/proc/self"
         };
