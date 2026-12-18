@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Verified: Node 22/26, Go 1.24/1.27, Python 3.12 + SQLite 3.49, native sqlite3, Vite/React musl, Zig 0.16. Unsupported: Docker builds, glibc-only prebuilds, Rust/Cargo and Node 18 (missing-toolchain hints).",
+  "source": "docs/adr/0014-fullstack-web-workspace-and-device-browser.md:25",
+  "why": "compatibility matrix and unsupported scope note in ADR Limits and Measurements"
+}

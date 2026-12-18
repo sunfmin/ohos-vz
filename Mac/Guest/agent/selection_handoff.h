@@ -471,10 +471,15 @@ public:
         while ((ent = ::readdir(dir)) != nullptr) {
             std::string name = ent->d_name;
             if (name == "." || name == ".." || name == ".git" ||
-                name == ".zig-cache" || name == "zig-out") {
+                name == ".zig-cache" || name == "zig-out" ||
+                name == "node_modules" || name == "dist" || name == ".venv" ||
+                name == "__pycache__" || name == "target") {
                 continue;
             }
             std::string child_rel = rel.empty() ? name : (rel + "/" + name);
+            if (child_rel == "backend/src/static" || child_rel == "server/src/static") {
+                continue;
+            }
             std::string child_full = root + "/" + child_rel;
             struct stat st {};
             if (::lstat(child_full.c_str(), &st) != 0) continue;

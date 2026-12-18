@@ -46,6 +46,7 @@ import {
   PowerStatusInfo,
   PreviewInfoItem,
   PreviewInfoResponse,
+  ProjectProfileInfo,
   ProjectSummary,
   PtyStatusResponse,
   QuickAppEntry,
@@ -56,6 +57,9 @@ import {
   TaskResponse,
   TaskSummary,
   TaskUiSessionItem,
+  ToolchainItem,
+  WebServiceInfo,
+  WebServiceResponse,
   WorkspaceFileItem,
 } from './Models'
 import { DARK_PALETTE, LIGHT_PALETTE, MONO_FONT, Palette } from './Theme'
@@ -126,6 +130,7 @@ struct Home {
   @State private showPolicyModal: boolean = false
   @State private showConflictsModal: boolean = false
   @State private showPowerModal: boolean = false
+  @State private showServiceModal: boolean = false
   @State private showAuthSheet: boolean = false
   @State private showSelfModModal: boolean = false
   @State private showDesktopSelectOverlay: boolean = false
@@ -142,6 +147,12 @@ struct Home {
   @State private selDragCurX: number = 0
   @State private selDragCurY: number = 0
   @State private selDragging: boolean = false
+
+  // Full-stack Web service state
+  @State private webService: WebServiceInfo | null = null
+  @State private projectProfile: ProjectProfileInfo | null = null
+  @State private serviceLogs: string = ''
+  @State private serviceNotice: string = ''
 
   // Coordinator & Task state
   @State private coordCounts: CoordinatorCounts = {
@@ -851,10 +862,18 @@ struct Home {
         this.showPowerModal = true
         this.showPolicyModal = false
         this.showConflictsModal = false
+        this.showServiceModal = false
+      } else if (p === 'service') {
+        this.showServiceModal = true
+        this.showPowerModal = false
+        this.showPolicyModal = false
+        this.showConflictsModal = false
+        if (this.task) this.refreshWebService(this.task.project)
       } else if (p === 'board') {
         this.showPowerModal = false
         this.showPolicyModal = false
         this.showConflictsModal = false
+        this.showServiceModal = false
       } else if (p === 'policy') {
         this.showPolicyModal = true
       } else if (p === 'conflicts') {
@@ -1022,8 +1041,80 @@ struct Home {
       if (resp.system_changes) this.systemChanges = resp.system_changes
       if (resp.power) this.powerStatus = resp.power
       this.running = resp.running === true
+      if (this.task) {
+        this.refreshWebService(this.task.project)
+      }
     } catch {
       this.daemonError = '读取任务失败'
+    }
+  }
+
+  private refreshWebService(projectName: string): void {
+    if (!projectName) return
+    try {
+      const raw = this.callDaemon(JSON.stringify({
+        op: 'get_web_service',
+        project: projectName,
+        tail: 80,
+      }))
+      const resp = JSON.parse(raw) as WebServiceResponse
+      if (resp.ok) {
+        this.webService = resp.service ?? null
+        this.projectProfile = resp.profile ?? null
+        this.serviceLogs = resp.logs_tail ?? ''
+      }
+    } catch {
+      // ignore if project has no web service yet
+    }
+  }
+
+  private controlWebService(op: string): void {
+    if (!this.task) return
+    this.serviceNotice = ''
+    try {
+      const raw = this.callDaemon(JSON.stringify({
+        op: op,
+        project: this.task.project,
+      }))
+      const resp = JSON.parse(raw) as WebServiceResponse
+      if (resp.service) this.webService = resp.service
+      if (resp.profile) this.projectProfile = resp.profile
+      if (resp.logs_tail !== undefined) this.serviceLogs = resp.logs_tail
+      if (!resp.ok) {
+        this.serviceNotice = resp.error ?? '服务操作失败'
+      } else {
+        this.serviceNotice = op === 'stop_web_service'
+          ? '已停止本地服务并清理全部子进程'
+          : `本地服务已就绪：${resp.service?.url ?? ''}`
+      }
+    } catch {
+      this.serviceNotice = '连接设备服务控制器失败'
+    }
+  }
+
+  private openDeviceBrowser(): void {
+    const project = this.task?.project ?? ''
+    const url = this.webService?.url ?? 'http://127.0.0.1:3000'
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext
+      const params: Record<string, Object> = {
+        'mode': 'web',
+        'project': project,
+        'url': url,
+        'theme': this.isDark() ? 'dark' : 'light',
+      }
+      if (this.task) {
+        params['taskId'] = this.task.task_id
+      }
+      ctx.startAbility({
+        bundleName: 'com.sunfmin.preview',
+        abilityName: 'EntryAbility',
+        parameters: params,
+      }).catch(() => {
+        this.serviceNotice = '打开设备内浏览器失败'
+      })
+    } catch {
+      this.serviceNotice = '无法调用设备内浏览器'
     }
   }
 
@@ -1512,13 +1603,15 @@ struct Home {
         break
       case 'escape':
         if (this.showShortcutsModal || this.showAppsDrawer || this.showTaskSwitcher ||
-          this.showPolicyModal || this.showConflictsModal || this.showPowerModal || this.showAuthSheet) {
+          this.showPolicyModal || this.showConflictsModal || this.showPowerModal ||
+          this.showServiceModal || this.showAuthSheet) {
           this.showShortcutsModal = false
           this.showAppsDrawer = false
           this.showTaskSwitcher = false
           this.showPolicyModal = false
           this.showConflictsModal = false
           this.showPowerModal = false
+          this.showServiceModal = false
           this.showAuthSheet = false
         } else if (this.tiledMode) {
           this.setTilingExplicit(false, [])
@@ -2389,6 +2482,34 @@ struct Home {
           .padding({ left: 10, right: 10 })
           .keyboardShortcut('k', [ModifierKey.CTRL], () => this.executeShortcutAction('open_switcher'))
           .onClick(() => { this.showTaskSwitcher = true })
+
+        if (this.task) {
+          Button('服务日志')
+            .id('btn_tool_service')
+            .height(30)
+            .fontSize(11)
+            .fontColor(this.webService?.status === 'running' ? this.palette().ok : this.palette().text)
+            .backgroundColor(this.webService?.status === 'running' ? this.palette().okBg : this.palette().surfaceAlt)
+            .borderRadius(15)
+            .padding({ left: 10, right: 10 })
+            .onClick(() => {
+              this.showServiceModal = true
+              if (this.task) this.refreshWebService(this.task.project)
+            })
+        }
+
+        if (this.webService && this.webService.url.length > 0) {
+          Button('设备浏览器')
+            .id('btn_header_open_browser')
+            .height(30)
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFFF')
+            .backgroundColor(this.palette().accent)
+            .borderRadius(15)
+            .padding({ left: 10, right: 10 })
+            .onClick(() => this.openDeviceBrowser())
+        }
 
         if (this.task) {
           Button('授权审计')
@@ -4110,6 +4231,237 @@ struct Home {
     }
   }
 
+  @Builder
+  webServiceOverlay() {
+    if (this.showServiceModal) {
+      Column() {
+        Column({ space: 10 }) {
+          Row({ space: 8 }) {
+            Text('本地服务、工具链与日志')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.palette().text)
+              .layoutWeight(1)
+            Text(this.webService?.status === 'running' ? '运行中'
+              : this.webService?.status === 'failed' ? '启动失败' : '已停止')
+              .id('badge_service_status')
+              .fontSize(11)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.webService?.status === 'running' ? this.palette().ok
+                : this.webService?.status === 'failed' ? this.palette().danger : this.palette().textMuted)
+              .backgroundColor(this.webService?.status === 'running' ? this.palette().okBg
+                : this.webService?.status === 'failed' ? this.palette().dangerBg : this.palette().surfaceAlt)
+              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              .borderRadius(8)
+            Button('关闭')
+              .id('btn_close_service_modal')
+              .height(28)
+              .fontSize(11)
+              .fontColor(this.palette().text)
+              .backgroundColor(this.palette().surfaceAlt)
+              .borderRadius(8)
+              .onClick(() => { this.showServiceModal = false })
+          }
+          .width('100%')
+
+          Scroll() {
+            Column({ space: 10 }) {
+              Column({ space: 6 }) {
+                if (this.webService && this.webService.url.length > 0) {
+                  Text(`地址：${this.webService.url}（默认仅本机 127.0.0.1，不对外暴露）`)
+                    .id('text_service_url')
+                    .fontSize(12)
+                    .fontFamily(MONO_FONT)
+                    .fontColor(this.palette().accentText)
+                  if (this.webService.port_conflict_resolved) {
+                    Text(`端口避让：偏好端口 ${this.webService.preferred_port} 已被 ${this.webService.conflict_owner || '其他项目'} 占用，自动分配 ${this.webService.assigned_port}`)
+                      .id('text_port_conflict')
+                      .fontSize(11)
+                      .fontColor(this.palette().warn)
+                      .backgroundColor(this.palette().warnBg)
+                      .padding(6)
+                      .borderRadius(6)
+                      .width('100%')
+                  }
+                } else {
+                  Text('当前项目未启动本地 Web 服务。导入或准备全栈项目后可在此启动并查看日志。')
+                    .fontSize(12)
+                    .fontColor(this.palette().textMuted)
+                }
+
+                if (this.webService && this.webService.last_error && this.webService.last_error.length > 0) {
+                  Text(`服务错误：${this.webService.last_error}`)
+                    .id('text_service_error')
+                    .fontSize(11)
+                    .fontColor(this.palette().danger)
+                    .backgroundColor(this.palette().dangerBg)
+                    .padding(6)
+                    .borderRadius(6)
+                    .width('100%')
+                }
+
+                if (this.serviceNotice.length > 0) {
+                  Text(this.serviceNotice)
+                    .fontSize(11)
+                    .fontColor(this.palette().accentText)
+                    .width('100%')
+                }
+
+                Row({ space: 6 }) {
+                  Button(this.webService?.status === 'running' ? '重跑服务' : '启动服务')
+                    .id('btn_service_start_or_restart')
+                    .height(34)
+                    .layoutWeight(1)
+                    .fontSize(12)
+                    .fontColor('#FFFFFF')
+                    .backgroundColor(this.palette().accent)
+                    .borderRadius(8)
+                    .onClick(() => this.controlWebService(
+                      this.webService?.status === 'running' ? 'restart_web_service' : 'start_web_service'))
+                  Button('停止')
+                    .id('btn_service_stop')
+                    .height(34)
+                    .fontSize(12)
+                    .fontColor(this.palette().danger)
+                    .backgroundColor(this.palette().dangerBg)
+                    .borderRadius(8)
+                    .padding({ left: 12, right: 12 })
+                    .onClick(() => this.controlWebService('stop_web_service'))
+                  Button('打开设备浏览器')
+                    .id('btn_open_device_browser')
+                    .height(34)
+                    .layoutWeight(1)
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor('#FFFFFF')
+                    .backgroundColor(this.palette().ok)
+                    .borderRadius(8)
+                    .onClick(() => this.openDeviceBrowser())
+                }
+                .width('100%')
+              }
+              .alignItems(HorizontalAlign.Start)
+              .width('100%')
+              .padding(12)
+              .backgroundColor(this.palette().surfaceAlt)
+              .borderRadius(10)
+
+              if (this.projectProfile !== null) {
+                Column({ space: 6 }) {
+                  Text(`工具链与依赖（${this.projectProfile.stack_summary || this.projectProfile.kind}）`)
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.palette().text)
+                  if (this.projectProfile.lockfiles.length > 0) {
+                    Text(`锁文件：${this.projectProfile.lockfiles.join(', ')}`)
+                      .fontSize(11)
+                      .fontFamily(MONO_FONT)
+                      .fontColor(this.palette().textMuted)
+                  }
+                  ForEach(this.projectProfile.toolchains, (tc: ToolchainItem) => {
+                    Row({ space: 6 }) {
+                      Text(`${tc.lang} (${tc.spec})`)
+                        .fontSize(11)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(this.palette().text)
+                        .layoutWeight(1)
+                      Text(tc.satisfied ? `已就绪 ${tc.resolved}` : '缺失')
+                        .fontSize(11)
+                        .fontColor(tc.satisfied ? this.palette().ok : this.palette().danger)
+                        .backgroundColor(tc.satisfied ? this.palette().okBg : this.palette().dangerBg)
+                        .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                        .borderRadius(6)
+                    }
+                    .width('100%')
+                  }, (tc: ToolchainItem) => `${tc.lang}-${tc.spec}-${tc.resolved}`)
+
+                  if (this.projectProfile.missing_deps.length > 0) {
+                    Column({ space: 4 }) {
+                      Text('缺少依赖提示')
+                        .fontSize(12)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(this.palette().danger)
+                      ForEach(this.projectProfile.missing_deps, (md: string, idx: number) => {
+                        Text(md)
+                          .fontSize(11)
+                          .fontColor(this.palette().text)
+                          .width('100%')
+                      }, (md: string, idx: number) => `md-${idx}`)
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .width('100%')
+                    .padding(8)
+                    .backgroundColor(this.palette().dangerBg)
+                    .borderRadius(8)
+                  }
+                }
+                .alignItems(HorizontalAlign.Start)
+                .width('100%')
+                .padding(12)
+                .backgroundColor(this.palette().surfaceAlt)
+                .borderRadius(10)
+              }
+
+              Column({ space: 6 }) {
+                Row() {
+                  Text('服务实时日志')
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.palette().text)
+                    .layoutWeight(1)
+                  Button('刷新日志')
+                    .id('btn_refresh_service_logs')
+                    .height(28)
+                    .fontSize(11)
+                    .fontColor(this.palette().text)
+                    .backgroundColor(this.palette().surface)
+                    .borderRadius(8)
+                    .onClick(() => { if (this.task) this.refreshWebService(this.task.project) })
+                }
+                .width('100%')
+
+                Scroll() {
+                  Text(this.serviceLogs.length > 0 ? this.serviceLogs : '(尚无服务输出日志)')
+                    .id('text_service_logs')
+                    .fontSize(11)
+                    .fontFamily(MONO_FONT)
+                    .fontColor(this.palette().text)
+                    .width('100%')
+                }
+                .width('100%')
+                .constraintSize({ minHeight: 120, maxHeight: 260 })
+                .padding(8)
+                .backgroundColor(this.palette().codeBg)
+                .borderRadius(8)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .width('100%')
+              .padding(12)
+              .backgroundColor(this.palette().surfaceAlt)
+              .borderRadius(10)
+            }
+            .width('100%')
+          }
+          .align(Alignment.TopStart)
+          .layoutWeight(1)
+          .width('100%')
+          .scrollBar(BarState.Auto)
+        }
+        .width('92%')
+        .constraintSize({ maxWidth: 680, maxHeight: '88%' })
+        .padding(14)
+        .backgroundColor(this.palette().surface)
+        .border({ width: 1, color: this.palette().border })
+        .borderRadius(14)
+      }
+      .width('100%')
+      .height('100%')
+      .justifyContent(FlexAlign.Center)
+      .alignItems(HorizontalAlign.Center)
+      .backgroundColor('#88000000')
+    }
+  }
+
   // ---- Lock-Screen Privacy Shield & Power-Aware Scheduling Overlay ----
 
   @Builder
@@ -5090,6 +5442,7 @@ struct Home {
         this.powerSchedulingOverlay()
         this.selfModifyOverlay()
         this.desktopSelectOverlay()
+        this.webServiceOverlay()
       }
     }
     .width('100%')

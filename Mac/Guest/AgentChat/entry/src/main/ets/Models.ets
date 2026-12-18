@@ -27,8 +27,67 @@ export interface ProjectSummary {
   branch: string
   head_commit: string
   default_test_cmd: string
+  kind?: string
+  has_web_service?: boolean
+  service_status?: string
+  service_url?: string
   remembered_rules_count?: number
   repo_policy_active?: boolean
+}
+
+export interface ToolchainItem {
+  lang: string
+  spec: string
+  source_file: string
+  resolved: string
+  satisfied: boolean
+  diagnostic_zh?: string
+  remediation?: string
+}
+
+export interface ProjectProfileInfo {
+  project: string
+  kind: string
+  stack_summary: string
+  package_manager: string
+  lockfiles: string[]
+  toolchains: ToolchainItem[]
+  missing_deps: string[]
+  test_command: string
+  start_command: string
+  default_port: number
+  has_web_service: boolean
+  ready: boolean
+}
+
+export interface WebServiceInfo {
+  project: string
+  status: string
+  url: string
+  bind_host: string
+  exposed_externally: boolean
+  preferred_port: number
+  assigned_port: number
+  internal_port?: number
+  port_conflict_resolved: boolean
+  conflict_owner?: string
+  supervisor_pid?: number
+  child_pid?: number
+  command?: string
+  exit_code?: number
+  last_error?: string
+}
+
+export interface WebServiceResponse {
+  ok: boolean
+  error?: string
+  error_code?: string
+  project?: string
+  running_turn?: boolean
+  service?: WebServiceInfo
+  profile?: ProjectProfileInfo
+  logs_tail?: string
+  task?: TaskDetail
 }
 
 export interface TaskSummary {

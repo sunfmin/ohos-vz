@@ -57,6 +57,7 @@ cmd_start() {
     --ohdev-enter "$RUNTIME/bin/ohdev-enter" \
     --ohapp-bin "$RUNTIME/bin/ohapp" \
     --ohdesktop-bin "$RUNTIME/bin/ohdesktop" \
+    --ohsvc-bin "$RUNTIME/bin/ohsvc" \
     --codex-bin /opt/codex/bin/codex \
     >"$LOG_FILE" 2>&1 &
   echo $! > "$PID_FILE"

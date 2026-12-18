@@ -10,12 +10,123 @@ PROJECTS="$DEV_ROOT/projects"
 OHDEV="$RUNTIME/bin/ohdev"
 OHHAP_CTL="$RUNTIME/bin/ohhap-ctl"
 OHSDK="$RUNTIME/ohsdk"
+HDC_BIN="${OHHAP_HDC_BIN:-$OHSDK/bin/hdc}"
+HDC_SERVER="${OHHAP_HDC_SERVER:-127.0.0.1:18710}"
+HDC_TARGET="${OHHAP_HDC_TARGET:-127.0.0.1:55555}"
+HDC_HOME="${OHHAP_HDC_HOME:-$RUNTIME/.hdc-home}"
+OHHAP_BM_MODE=""
 DESKTOP_BUNDLE="com.sunfmin.desktop"
 DESKTOP_FILES="${OHHAP_DESKTOP_FILES:-/data/app/el2/100/base/${DESKTOP_BUNDLE}/haps/entry/files}"
 
 die() {
   printf 'ohhap: %s\n' "$*" >&2
   exit 1
+}
+
+sh_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+find_hdc_bin() {
+  if [ -x "$HDC_BIN" ]; then
+    printf '%s' "$HDC_BIN"
+    return 0
+  fi
+  if [ -x /data/tools/hdc ]; then
+    printf '%s' /data/tools/hdc
+    return 0
+  fi
+  return 1
+}
+
+ensure_hdc_loopback() {
+  hdc_exe=$(find_hdc_bin) || return 1
+  mkdir -p "$HDC_HOME"
+  chmod 0700 "$HDC_HOME" 2>/dev/null || true
+  attempt=0
+  while [ "$attempt" -lt 4 ]; do
+    out=$(HOME="$HDC_HOME" "$hdc_exe" -s "$HDC_SERVER" tconn "$HDC_TARGET" 2>&1 || true)
+    case "$out" in
+      *"Connect OK"*|*"repeat operation"*)
+        return 0
+        ;;
+    esac
+    attempt=$((attempt + 1))
+    sleep 0.5
+  done
+  return 1
+}
+
+detect_ohos_bm_mode() {
+  if [ -n "$OHHAP_BM_MODE" ]; then
+    return 0
+  fi
+  if [ "${OHHAP_FORCE_HDC_LOOPBACK:-0}" = "1" ]; then
+    if ensure_hdc_loopback; then
+      OHHAP_BM_MODE="hdc-loopback"
+    else
+      OHHAP_BM_MODE="unavailable"
+    fi
+    return 0
+  fi
+  if command -v bm >/dev/null 2>&1; then
+    probe=$(bm dump -a 2>&1 || true)
+    if [ -n "$probe" ]; then
+      case "$probe" in
+        *"failed to get information"*|error:*) ;;
+        *)
+          OHHAP_BM_MODE="direct"
+          return 0
+          ;;
+      esac
+    fi
+  fi
+  if ensure_hdc_loopback; then
+    OHHAP_BM_MODE="hdc-loopback"
+  else
+    OHHAP_BM_MODE="direct"
+  fi
+}
+
+run_via_hdc_loopback() {
+  hdc_exe=$(find_hdc_bin) || die "ARM64 loopback hdc missing at $HDC_BIN"
+  ensure_hdc_loopback || die "cannot connect ARM64 loopback hdc to $HDC_TARGET (is hdcd running?)"
+  quoted=""
+  for arg in "$@"; do
+    q=$(sh_quote "$arg")
+    if [ -z "$quoted" ]; then
+      quoted="$q"
+    else
+      quoted="$quoted $q"
+    fi
+  done
+  tmp_out="/data/local/tmp/ohhap-hdc-$$.out"
+  cr=$(printf '\r')
+  HOME="$HDC_HOME" "$hdc_exe" -s "$HDC_SERVER" -t "$HDC_TARGET" shell \
+    "$quoted; printf '\n__OHHAP_RC=%d__\n' \$?" 2>&1 | sed "s/${cr}\$//" > "$tmp_out" || true
+  rc=$(sed -n 's/^__OHHAP_RC=\([0-9][0-9]*\)__$/\1/p' "$tmp_out" | tail -n 1)
+  sed '/^__OHHAP_RC=[0-9][0-9]*__$/d' "$tmp_out"
+  rm -f "$tmp_out"
+  [ -n "$rc" ] || rc=1
+  return "$rc"
+}
+
+run_bm() {
+  detect_ohos_bm_mode
+  if [ "$OHHAP_BM_MODE" = "hdc-loopback" ]; then
+    run_via_hdc_loopback bm "$@"
+  else
+    bm "$@"
+  fi
+}
+
+run_aa() {
+  detect_ohos_bm_mode
+  if [ "$OHHAP_BM_MODE" = "hdc-loopback" ]; then
+    run_via_hdc_loopback aa "$@"
+  else
+    aa "$@"
+  fi
 }
 
 require_runtime() {
@@ -125,8 +236,8 @@ publish_single_tile() {
   mv -f "$tile_tmp" "$tile_dst"
 
   # Refresh adaptive Home launcher if installed.
-  if bm dump -n "$DESKTOP_BUNDLE" >/dev/null 2>&1; then
-    aa start -b "$DESKTOP_BUNDLE" -a EntryAbility --ps refreshTiles yes >/dev/null 2>&1 || true
+  if run_bm dump -n "$DESKTOP_BUNDLE" >/dev/null 2>&1; then
+    run_aa start -b "$DESKTOP_BUNDLE" -a EntryAbility --ps refreshTiles yes >/dev/null 2>&1 || true
   fi
 }
 
@@ -134,8 +245,8 @@ remove_single_tile() {
   bundle="$1"
   [ -d "$DESKTOP_FILES" ] || return 0
   rm -f "$DESKTOP_FILES/${bundle}.tile"
-  if bm dump -n "$DESKTOP_BUNDLE" >/dev/null 2>&1; then
-    aa start -b "$DESKTOP_BUNDLE" -a EntryAbility --ps refreshTiles yes >/dev/null 2>&1 || true
+  if run_bm dump -n "$DESKTOP_BUNDLE" >/dev/null 2>&1; then
+    run_aa start -b "$DESKTOP_BUNDLE" -a EntryAbility --ps refreshTiles yes >/dev/null 2>&1 || true
   fi
 }
 
@@ -234,7 +345,7 @@ install_verified_hap_on_device() {
   # Check if bundle is currently installed; refuse preinstalled system apps.
   existing_dump="/data/local/tmp/ohhap-pre-${proj}-$$.dump"
   installed=0
-  if bm dump -n "$bundle" > "$existing_dump" 2>/dev/null; then
+  if run_bm dump -n "$bundle" > "$existing_dump" 2>/dev/null; then
     if grep -q '"bundleName"' "$existing_dump" 2>/dev/null; then
       installed=1
       "$OHHAP_CTL" check-bm-dump "$bundle" "$existing_dump" >/dev/null
@@ -257,7 +368,7 @@ install_verified_hap_on_device() {
     fi
   fi
   # shellcheck disable=SC2086
-  bm install $bm_flags "$tmp_hap" > "$bm_out" 2>&1 || true
+  run_bm install $bm_flags "$tmp_hap" > "$bm_out" 2>&1 || true
   rm -f "$tmp_hap"
 
   if ! "$OHHAP_CTL" check-bm-install "$service_flag" "$bm_out" >/dev/null; then
@@ -268,7 +379,7 @@ install_verified_hap_on_device() {
   rm -f "$bm_out"
 
   post_dump="/data/local/tmp/ohhap-post-${proj}-$$.dump"
-  bm dump -n "$bundle" > "$post_dump" 2>&1 || die "bm dump failed for $bundle after install"
+  run_bm dump -n "$bundle" > "$post_dump" 2>&1 || die "bm dump failed for $bundle after install"
   dev_kv=$("$OHHAP_CTL" check-bm-dump "$bundle" "$post_dump")
   rm -f "$post_dump"
 
@@ -288,7 +399,7 @@ install_verified_hap_on_device() {
       )
     fi
     if [ -z "$label" ]; then
-      label=$(bm dump -l -n "$bundle" 2>/dev/null | head -n 1 | sed 's/\r$//' || true)
+      label=$(run_bm dump -l -n "$bundle" 2>/dev/null | head -n 1 | sed 's/\r$//' || true)
     fi
     case "$label" in
       ''|error:*|*:$bundle*|*$bundle:*) label="$bundle" ;;
@@ -311,6 +422,15 @@ cmd_doctor() {
   printf 'aa: %s\n' "$(command -v aa || printf missing)"
   printf 'uitest: %s\n' "$(command -v uitest || printf missing)"
   printf 'snapshot_display: %s\n' "$(command -v snapshot_display || printf missing)"
+  printf 'system_ark_aot_compiler: %s\n' "$(command -v ark_aot_compiler || printf missing)"
+  if hdc_exe=$(find_hdc_bin 2>/dev/null); then
+    cr=$(printf '\r')
+    printf 'hdc: %s (%s)\n' "$hdc_exe" "$("$hdc_exe" -v 2>&1 | sed "s/${cr}/ /g" | head -n 1)"
+  else
+    printf 'hdc: missing\n'
+  fi
+  detect_ohos_bm_mode
+  printf 'bm_session_mode: %s (target=%s)\n' "$OHHAP_BM_MODE" "$HDC_TARGET"
   printf '=== Non-Privileged ARM64 Sandbox (ohdev) ===\n'
   "$OHDEV" exec "$proj" -- sh -eu -c '
     printf "uid=%s arch=%s\n" "$(id -u)" "$(uname -m)"
@@ -322,14 +442,55 @@ cmd_doctor() {
     /opt/ohsdk/sdk/default/openharmony/ets/build-tools/ets-loader/bin/ark/build/bin/es2abc --module /tmp/ohhap_doctor.ts --output /tmp/ohhap_doctor.abc
     printf "es2abc=ok (%s bytes)\n" "$(wc -c < /tmp/ohhap_doctor.abc)"
     rm -f /tmp/ohhap_doctor.ts /tmp/ohhap_doctor.abc
+    if [ -x /opt/ohsdk/bin/hdc ]; then
+      printf "hdc=%s\n" "$(/opt/ohsdk/bin/hdc -v 2>&1 | sed "s/\r/ /g" | head -n 1)"
+    else
+      printf "hdc=missing\n"
+    fi
     test -f /opt/ohsdk/sdk/default/openharmony/toolchains/lib/app_packing_tool.jar && printf "app_packing_tool.jar=present\n"
     test -f /opt/ohsdk/sdk/default/openharmony/toolchains/lib/hap-sign-tool.jar && printf "hap-sign-tool.jar=present\n"
     test -f /opt/ohsdk/hvigor/hvigor/bin/hvigor.js && printf "hvigor.js=present\n"
     test -f /opt/ohsdk/hvigor/hvigor-ohos-plugin/node_modules/oxc-resolver/resolver.linux-arm64-musl.node && printf "oxc-resolver-arm64-musl=present\n"
+    NDK="/opt/ohsdk/sdk/default/openharmony/native"
+    if [ -x "$NDK/llvm/bin/clang" ] && [ -f "$NDK/sysroot/usr/include/napi/native_api.h" ]; then
+      printf "ndk_clang=%s\n" "$("$NDK/llvm/bin/clang" --version 2>&1 | head -n 1)"
+      printf "ndk_clangxx=%s\n" "$("$NDK/llvm/bin/clang++" --version 2>&1 | head -n 1)"
+      printf "ndk_lld=%s\n" "$("$NDK/llvm/bin/ld.lld" --version 2>&1 | head -n 1)"
+      printf "ndk_cmake=%s\n" "$("$NDK/build-tools/cmake/bin/cmake" --version 2>&1 | head -n 1)"
+      printf "ndk_ninja=%s\n" "$("$NDK/build-tools/cmake/bin/ninja" --version 2>&1 | head -n 1)"
+      cat > /tmp/ohhap_doctor_napi.cpp <<EOF
+#include <napi/native_api.h>
+#include <string>
+extern "C" napi_value OhhapDoctorInit(napi_env env, napi_value exports) {
+  std::string msg = "ok";
+  napi_value val = nullptr;
+  napi_create_string_utf8(env, msg.c_str(), msg.size(), &val);
+  napi_set_named_property(env, exports, "status", val);
+  return exports;
+}
+EOF
+      "$NDK/llvm/bin/clang++" --target=aarch64-linux-ohos --sysroot="$NDK/sysroot" \
+        -shared -fPIC --rtlib=compiler-rt -fuse-ld=lld -lunwind \
+        /tmp/ohhap_doctor_napi.cpp -lace_napi.z -o /tmp/libohhap_doctor_napi.so
+      printf "ndk_napi_so=ok (%s bytes)\n" "$(wc -c < /tmp/libohhap_doctor_napi.so)"
+      rm -f /tmp/ohhap_doctor_napi.cpp /tmp/libohhap_doctor_napi.so
+    else
+      printf "ndk=not-installed (build with prepare_ohsdk.py build --with-ndk)\n"
+    fi
   '
-  printf '=== Upstream Non-ARM64 Optional SDK Gaps ===\n'
-  printf 'official-ohos-sdk-linux-prebuilt: x86_64-only (mitigated by static ARM64 restool/es2abc/syscap_tool builds)\n'
-  printf 'optional-gaps: ark_aot_compiler (AOT), panda_guard (obfuscation), previewer (IDE UI), native-ndk-clang (C++ NAPI)\n'
+  printf '=== Optional ARM64 SDK Status ===\n'
+  printf 'arm64-core: restool, es2abc, syscap_tool, nodejs, openjdk17, hvigor\n'
+  if [ -x "$OHSDK/bin/hdc" ]; then
+    printf 'arm64-loopback-hdc: present (%s -> %s)\n' "$OHSDK/bin/hdc" "$HDC_TARGET"
+  else
+    printf 'arm64-loopback-hdc: missing\n'
+  fi
+  if [ -x "$OHSDK/sdk/default/openharmony/native/llvm/bin/clang" ]; then
+    printf 'arm64-ndk: present (clang/clang++/ld.lld/cmake/ninja + API 26 aarch64-linux-ohos sysroot)\n'
+  else
+    printf 'arm64-ndk: optional (not staged in this bundle)\n'
+  fi
+  printf 'remaining-upstream-gaps: host ark_aot_compiler (LLVM/Maple AOT; device may ship /system/bin/ark_aot_compiler), panda_guard (obfuscation), previewer (desktop IDE simulator, N/A on device)\n'
 }
 
 cmd_init() {
@@ -529,11 +690,11 @@ build_and_install() {
 
   # Launch the installed ability cleanly.
   if [ -n "$main_ab" ]; then
-    aa force-stop "$bundle" >/dev/null 2>&1 || true
+    run_aa force-stop "$bundle" >/dev/null 2>&1 || true
     if [ "$as_candidate" = "1" ]; then
-      aa start -b "$bundle" -a "$main_ab" --ps trialBanner "$rel_id (v$ver_name)" --ps failureBanner none >/dev/null 2>&1 || true
+      run_aa start -b "$bundle" -a "$main_ab" --ps trialBanner "$rel_id (v$ver_name)" --ps failureBanner none >/dev/null 2>&1 || true
     else
-      aa start -b "$bundle" -a "$main_ab" --ps trialBanner none --ps failureBanner none >/dev/null 2>&1 || true
+      run_aa start -b "$bundle" -a "$main_ab" --ps trialBanner none --ps failureBanner none >/dev/null 2>&1 || true
     fi
   fi
 
@@ -582,7 +743,7 @@ cmd_keep() {
   main_ab=$(parse_kv_value main_ability "$manifest_kv")
   post_dump="/data/local/tmp/ohhap-keep-${proj}-$$.dump"
   dev_uid="0"; app_id="none"
-  if bm dump -n "$bundle" > "$post_dump" 2>/dev/null; then
+  if run_bm dump -n "$bundle" > "$post_dump" 2>/dev/null; then
     dev_kv=$("$OHHAP_CTL" check-bm-dump "$bundle" "$post_dump" 2>/dev/null || true)
     dev_uid=$(parse_kv_value uid "$dev_kv")
     app_id=$(parse_kv_value app_id "$dev_kv")
@@ -593,7 +754,7 @@ cmd_keep() {
   "$OHHAP_CTL" write-scene "$app_dir" "$uid" "$bundle" "$ver_code" "$ver_name" "$signer_sha" "$dev_uid" "$app_id"
   "$OHHAP_CTL" tx-clear "$app_dir"
   if [ -n "$bundle" ] && [ -n "$main_ab" ]; then
-    aa start -b "$bundle" -a "$main_ab" --ps trialBanner none --ps failureBanner none >/dev/null 2>&1 || true
+    run_aa start -b "$bundle" -a "$main_ab" --ps trialBanner none --ps failureBanner none >/dev/null 2>&1 || true
   fi
   printf 'kept candidate as stable: %s (bundle=%s versionName=%s)\n' "$promoted" "$bundle" "$ver_name"
 }
@@ -625,8 +786,8 @@ reinstall_release_by_id() {
 
   "$OHHAP_CTL" write-scene "$app_dir" "$uid" "$bundle" "$ver_code" "$ver_name" "$signer_sha" "$dev_uid" "$app_id"
   if [ -n "$main_ab" ]; then
-    aa force-stop "$bundle" >/dev/null 2>&1 || true
-    aa start -b "$bundle" -a "$main_ab" --ps trialBanner none --ps failureBanner none >/dev/null 2>&1 || true
+    run_aa force-stop "$bundle" >/dev/null 2>&1 || true
+    run_aa start -b "$bundle" -a "$main_ab" --ps trialBanner none --ps failureBanner none >/dev/null 2>&1 || true
   fi
 }
 
@@ -712,7 +873,7 @@ cmd_launch() {
   shift || true
   bundle=$(recorded_bundle "$proj")
   [ -n "$bundle" ] || bundle="com.sunfmin.ohoslab"
-  aa start -b "$bundle" -a EntryAbility "$@"
+  run_aa start -b "$bundle" -a EntryAbility "$@"
 }
 
 cmd_uninstall_app() {
@@ -725,15 +886,18 @@ cmd_uninstall_app() {
       die "refusing to uninstall protected bundle $bundle"
       ;;
   esac
-  aa force-stop "$bundle" >/dev/null 2>&1 || true
-  bm uninstall -n "$bundle" >/dev/null 2>&1 || true
+  run_aa force-stop "$bundle" >/dev/null 2>&1 || true
+  run_bm uninstall -n "$bundle" >/dev/null 2>&1 || true
   remove_single_tile "$bundle"
   printf 'uninstalled dedicated test app %s and removed its desktop tile (projects and protected apps preserved)\n' "$bundle"
 }
 
 cmd_uninstall_toolchain() {
-  rm -rf "$OHSDK"
-  rm -f /data/tools/ohhap "$RUNTIME/bin/ohhap" "$RUNTIME/bin/ohhap-ctl" "$RUNTIME/base/usr/share/icu"
+  if hdc_exe=$(find_hdc_bin 2>/dev/null); then
+    HOME="$HDC_HOME" "$hdc_exe" -s "$HDC_SERVER" kill >/dev/null 2>&1 || true
+  fi
+  rm -rf "$OHSDK" "$HDC_HOME"
+  rm -f /data/tools/ohhap /data/tools/hdc "$RUNTIME/bin/ohhap" "$RUNTIME/bin/ohhap-ctl" "$RUNTIME/base/usr/share/icu"
   printf 'removed optional ARM64 OpenHarmony SDK toolchain; projects at %s and protected apps preserved\n' "$PROJECTS"
 }
 

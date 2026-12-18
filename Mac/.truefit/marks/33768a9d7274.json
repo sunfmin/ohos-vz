@@ -1,0 +1,6 @@
+{
+  "mark": "not",
+  "sentence": "Bundle multi-version ARM64 musl toolchains via `Mac/Guest/devspace/prepare-toolchains.py` (Node 22.24.0/26.15.0 with local node-gyp headers, Go 1.24.13/1.27.5, Python 3.12.16, gcc 15.2/g++/make/sqlite3, Zig 0.16.0) read-only at `/opt/toolchains`.",
+  "source": "docs/adr/0014-fullstack-web-workspace-and-device-browser.md:7",
+  "why": "guest ARM64 musl toolchain bundling and read-only mount enforced by Mac/Tests/Guest/fullstack_test.cpp and scripts/verify-fullstack.py rather than Swift OpenHarmonyKit"
+}
