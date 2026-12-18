@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Truefit-checked offline stand-in for codex-cli 0.177.4.
+"""Truefit-checked offline stand-in for codex-cli 0.178.0.
 
 Matches real `codex` CLI behavior for `--version`, `login status`, and `exec --json`
 without network calls or model spend. Fault modes are selected via CODEX_STANDIN_FAULT.
@@ -9,9 +9,23 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 
-VERSION = "codex-cli 0.177.4"
+VERSION = "codex-cli 0.178.0"
+
+
+def warn_if_codex_home_in_temp() -> None:
+    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).resolve()
+    temp_dir = Path(tempfile.gettempdir()).resolve()
+    if codex_home == temp_dir or temp_dir in codex_home.parents:
+        print(
+            "WARNING: proceeding, even though we could not create PATH aliases: "
+            f'Cannot create Codex helper binaries because CODEX_HOME resolves to "{codex_home}" '
+            f'under the system temporary directory "{temp_dir}". '
+            "Set CODEX_HOME to an existing writable directory outside the system temporary directory.",
+            file=sys.stderr,
+        )
 
 
 def has_valid_auth() -> tuple[bool, str]:
@@ -43,6 +57,7 @@ def emit(obj: dict) -> None:
 
 
 def cmd_login(args: list[str]) -> int:
+    warn_if_codex_home_in_temp()
     if args and args[0] == "status":
         ok, method = has_valid_auth()
         if not ok:
@@ -55,8 +70,9 @@ def cmd_login(args: list[str]) -> int:
 
 
 def cmd_exec(args: list[str]) -> int:
+    warn_if_codex_home_in_temp()
     if not sys.stdin.isatty():
-        print("Reading additional input from stdin...", file=sys.stderr)
+        print("Reading additional input from stdin. Close stdin to start the turn.", file=sys.stderr)
     fault = os.environ.get("CODEX_STANDIN_FAULT", "")
     ok, _ = has_valid_auth()
     if not ok:
