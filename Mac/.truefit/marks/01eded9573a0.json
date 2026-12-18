@@ -1,6 +1,6 @@
 {
   "mark": "not",
   "sentence": "Crop only the selected sub-region via ImageKit, unlink the temp full frame immediately, reject default full-screen uploads, filter layout text inside the crop, exclude passwords and Ghostty history, and mount only the confirmed crop via `ohdev-enter --evidence-file`.",
-  "source": "docs/adr/0009-system-capture-voice-handoff.md:10",
+  "source": "docs/adr/0010-system-capture-voice-handoff.md:10",
   "why": "Guest-side system capture / voice behavior tested in Mac/Tests/Guest/system_capture_test.cpp and scripts/verify-system-capture-voice.py"
 }

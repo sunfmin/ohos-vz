@@ -16,6 +16,10 @@ export default class EntryAbility extends UIAbility {
     if (typeof panel === 'string' && panel.length > 0) {
       AppStorage.setOrCreate('requestedPanel', panel)
     }
+    const mode = want.parameters?.['mode']
+    if (mode === 'coordinator' || mode === 'task') {
+      AppStorage.setOrCreate('requestedMode', mode)
+    }
     const openAuth = want.parameters?.['openAuth']
     if (openAuth === 'yes') {
       AppStorage.setOrCreate('requestedAuthOpen', 1)

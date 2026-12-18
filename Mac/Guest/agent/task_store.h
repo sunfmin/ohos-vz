@@ -2,6 +2,7 @@
 #define OHAGENT_TASK_STORE_H
 
 #include "agent_policy.h"
+#include "coordinator.h"
 #include "json.h"
 #include "redactor.h"
 
@@ -395,7 +396,7 @@ struct TaskState {
     std::string repo_name;
     std::string branch;
     std::string base_commit;
-    std::string status = "idle";  // idle|running|waiting_confirm|completed|failed|cancelled|auth_required|disconnected
+    std::string status = "idle";  // idle|running|waiting_confirm|waiting_conflict|waiting_handoff|completed|failed|cancelled|auth_required|disconnected
     std::string last_error;
     std::string last_prompt;
     std::string compacted_summary;
@@ -403,6 +404,26 @@ struct TaskState {
     int64_t next_seq = 1;
     int64_t created_at = 0;
     int64_t updated_at = 0;
+
+    // Parallel coordinator, isolated working copy, terminal, and structured recovery state
+    bool coordinator_managed = false;
+    bool isolated_workspace = false;
+    std::string task_copy_id;
+    std::string workspace_copy_dir;
+    std::string task_branch;
+    std::string goal;
+    std::vector<std::string> decisions;
+    std::vector<std::string> remaining_items;
+    std::string waiting_reason;
+    std::string terminal_id;
+    std::string terminal_cwd;
+    std::vector<TerminalEntry> terminal_history;
+    std::vector<EvidenceHandoffRecord> attached_evidence;
+    std::vector<std::string> modified_files;
+    bool workspace_reconnected = false;
+    int64_t last_interrupt_at = 0;
+    int64_t replayed_commands_on_recovery = 0;
+
     PolicyConfig policy;
     ExecutionEvidence evidence;
     SelectionHandoffRecord active_handoff;
@@ -412,6 +433,124 @@ struct TaskState {
     std::vector<PendingConfirmation> pending_confirmations;
     std::vector<Json> audit_log;
     std::set<std::string> completed_side_effect_keys;
+
+    void add_decision(const std::string& decision) {
+        std::string safe = Redactor::redact(decision);
+        if (safe.empty()) return;
+        for (const auto& existing : decisions) {
+            if (existing == safe) return;
+        }
+        decisions.push_back(std::move(safe));
+        if (decisions.size() > 64) {
+            decisions.erase(decisions.begin());
+        }
+    }
+
+    void add_terminal_entry(const std::string& command, const std::string& cwd,
+                            int exit_code, const std::string& output,
+                            int64_t elapsed_ms, bool blocked = false) {
+        TerminalEntry e;
+        e.seq = static_cast<int64_t>(terminal_history.size()) + 1;
+        e.command = Redactor::redact(command);
+        e.cwd = cwd;
+        e.exit_code = exit_code;
+        e.output = Redactor::redact(output);
+        e.elapsed_ms = elapsed_ms;
+        e.timestamp_ms = epoch_ms();
+        e.policy_blocked = blocked;
+        terminal_history.push_back(std::move(e));
+        if (terminal_history.size() > 80) {
+            terminal_history.erase(terminal_history.begin());
+        }
+        updated_at = epoch_ms();
+    }
+
+    std::string compute_waiting_reason() const {
+        if (!waiting_reason.empty()) return waiting_reason;
+        if (status == "waiting_confirm") {
+            for (const auto& c : pending_confirmations) {
+                if (c.status == "pending") {
+                    return "等待人工授权确认：[" + c.category_zh + "] " + Redactor::redact(c.command);
+                }
+            }
+            return "等待人工授权确认";
+        }
+        if (status == "waiting_conflict") return "同文件存在冲突改动，等待人工查看差异并选择保留方案";
+        if (status == "waiting_handoff") return "跨项目证据转交等待人工确认权限、来源与范围";
+        if (status == "auth_required") return "缺少 Codex 授权凭据，请配置后继续";
+        if (status == "disconnected") return "会话意外中断，原工作区与已完成步骤已保留，等待人工确认恢复";
+        if (status == "failed") {
+            return last_error.empty() ? "任务执行失败，等待人工干预或重试" : ("执行失败：" + Redactor::redact(last_error));
+        }
+        return "";
+    }
+
+    bool needs_human_attention() const {
+        return status == "waiting_confirm" || status == "waiting_conflict" ||
+               status == "waiting_handoff" || status == "auth_required" ||
+               status == "disconnected" || status == "failed" ||
+               count_pending_confirmations() > 0;
+    }
+
+    std::vector<std::string> compute_remaining_items() const {
+        std::vector<std::string> out = remaining_items;
+        for (const auto& c : pending_confirmations) {
+            if (c.status == "pending") {
+                std::string item = "待确认授权 [" + c.category_zh + "]：" + Redactor::redact(c.command);
+                if (std::find(out.begin(), out.end(), item) == out.end()) out.push_back(item);
+            }
+        }
+        for (const auto& s : steps) {
+            if (s.status == "interrupted" || s.status == "failed") {
+                std::string item = "未完成步骤(" + s.status + ")：" + Redactor::redact(s.title);
+                if (std::find(out.begin(), out.end(), item) == out.end()) out.push_back(item);
+            }
+        }
+        if (status == "idle" && out.empty()) {
+            out.push_back("等待启动或输入下一步指令");
+        }
+        return out;
+    }
+
+    std::string build_evidence_summary() const {
+        std::ostringstream ss;
+        ss << "分支 " << (task_branch.empty() ? branch : task_branch);
+        if (evidence.baseline_exit_code >= 0 || evidence.final_exit_code >= 0) {
+            ss << " · 测试退出码 " << evidence.baseline_exit_code << "->" << evidence.final_exit_code;
+        }
+        ss << " · 改动文件 " << modified_files.size() << " 个";
+        if (!attached_evidence.empty()) {
+            size_t shots = 0;
+            for (const auto& h : attached_evidence) shots += h.screenshots.size();
+            ss << " · 已交接证据 " << attached_evidence.size() << " 组(" << shots << " 张截图)";
+        }
+        if (!terminal_history.empty()) {
+            ss << " · 独立终端命令 " << terminal_history.size() << " 条";
+        }
+        return Redactor::redact(ss.str());
+    }
+
+    Json build_recovery_brief() const {
+        Json j = Json::object();
+        j["goal"] = Redactor::redact(goal.empty() ? (last_prompt.empty() ? title : last_prompt) : goal);
+        Json dec = Json::array();
+        for (const auto& d : decisions) dec.push_back(Redactor::redact(d));
+        j["decisions"] = std::move(dec);
+        Json rem = Json::array();
+        for (const auto& r : compute_remaining_items()) rem.push_back(Redactor::redact(r));
+        j["remaining_items"] = std::move(rem);
+        j["evidence_summary"] = build_evidence_summary();
+        j["workspace_copy_dir"] = workspace_copy_dir;
+        j["task_branch"] = task_branch.empty() ? branch : task_branch;
+        j["workspace_reconnected"] = workspace_reconnected;
+        j["auth_state_preserved"] = true;
+        j["policy_summary"] = policy.build_summary_zh();
+        j["remembered_rules_count"] = policy.active_remembered_count();
+        j["pending_confirmations_count"] = count_pending_confirmations();
+        j["completed_steps_count"] = count_completed_steps();
+        j["replayed_commands_on_recovery"] = replayed_commands_on_recovery;
+        return j;
+    }
 
     bool has_completed_side_effect(const std::string& key) const {
         return completed_side_effect_keys.count(key) > 0;
@@ -599,61 +738,75 @@ struct TaskState {
 
     // Compact verbose message stream while strictly preserving:
     // 1. All completed_side_effect_keys & completed steps (never re-executed)
-    // 2. All pending_confirmations (never dropped or auto-executed)
-    // 3. Execution evidence & codex thread_id
+    // 2. All pending_confirmations, remembered policy rules, and trusted project authorization state
+    // 3. Structured recovery brief (goal, decisions, remaining items, evidence) & codex thread_id
     void compact_context(size_t keep_recent = 4) {
-        if (messages.size() <= keep_recent) {
-            compaction_count += 1;
-            add_message("compaction", "上下文已压缩",
-                        "已保留 " + std::to_string(count_completed_steps()) +
-                            " 个已完成步骤与 " + std::to_string(count_pending_confirmations()) +
-                            " 项待确认操作，不重复执行已有副作用。");
-            return;
-        }
-        size_t cut = messages.size() - keep_recent;
+        size_t cut = (messages.size() > keep_recent) ? (messages.size() - keep_recent) : 0;
         std::ostringstream summary;
         if (!compacted_summary.empty()) {
             summary << compacted_summary << "\n";
         }
+        std::string eff_goal = goal.empty() ? (last_prompt.empty() ? title : last_prompt) : goal;
+        auto rem_items = compute_remaining_items();
         summary << "压缩轮次 #" << (compaction_count + 1)
-                << "：归档 " << cut << " 条消息，已完成步骤=" << count_completed_steps()
-                << "，待确认=" << count_pending_confirmations();
+                << "｜归档 " << cut << " 条消息"
+                << "｜目标：" << eff_goal
+                << "｜已做决定(" << decisions.size() << ")";
+        if (!decisions.empty()) {
+            summary << "：" << decisions.back();
+        }
+        summary << "｜剩余事项(" << rem_items.size() << ")";
+        if (!rem_items.empty()) {
+            summary << "：" << rem_items.front();
+        }
+        summary << "｜证据：" << build_evidence_summary()
+                << "｜授权状态保留：记住规则=" << policy.active_remembered_count()
+                << "，待确认=" << count_pending_confirmations()
+                << "，策略=" << policy.build_summary_zh();
         if (evidence.baseline_exit_code >= 0 || evidence.final_exit_code >= 0) {
-            summary << "，测试退出码=" << evidence.baseline_exit_code
+            summary << "｜测试退出码=" << evidence.baseline_exit_code
                     << "->" << evidence.final_exit_code;
         }
         compacted_summary = Redactor::redact(summary.str());
-        std::vector<ChatMessage> tail(messages.begin() + static_cast<ptrdiff_t>(cut), messages.end());
-        messages = std::move(tail);
+        if (cut > 0) {
+            std::vector<ChatMessage> tail(messages.begin() + static_cast<ptrdiff_t>(cut), messages.end());
+            messages = std::move(tail);
+        }
         compaction_count += 1;
-        add_message("compaction", "上下文已压缩",
-                    "已归档 " + std::to_string(cut) + " 条历史流式消息；保留 " +
-                        std::to_string(count_completed_steps()) + " 个已完成步骤和 " +
-                        std::to_string(count_pending_confirmations()) +
-                        " 项待确认状态，不会重复执行有副作用的操作。");
+        add_message("compaction", "上下文已压缩（授权与恢复摘要完整保留）",
+                    "已归档 " + std::to_string(cut) + " 条历史流式消息；完整保留目标、已做决定(" +
+                        std::to_string(decisions.size()) + ")、剩余事项(" + std::to_string(rem_items.size()) +
+                        ")、证据、项目授权规则(" + std::to_string(policy.active_remembered_count()) +
+                        ")、已完成步骤(" + std::to_string(count_completed_steps()) + ")和待确认(" +
+                        std::to_string(count_pending_confirmations()) + ")，不会重复执行有副作用的操作。");
     }
 
-    // Recover cleanly after restart or disconnect: running steps become interrupted,
-    // completed steps and pending confirmations stay intact.
+    // Recover cleanly after restart or forced interrupt: running steps become interrupted,
+    // completed steps, pending confirmations, and workspace binding stay intact; zero old commands replayed.
     void recover_after_restart() {
+        replayed_commands_on_recovery = 0;
         bool had_running = false;
         for (auto& s : steps) {
             if (s.status == "running") {
                 s.status = "interrupted";
-                if (s.raw_error.empty()) s.raw_error = "进程重启或连接中断，已保留先前完成的步骤";
+                if (s.raw_error.empty()) s.raw_error = "进程强制中断或重启，已保留先前完成的步骤与原工作区，旧命令不重发";
                 s.updated_at = epoch_ms();
                 had_running = true;
             }
         }
         if (status == "running" || had_running) {
+            last_interrupt_at = epoch_ms();
             status = (count_pending_confirmations() > 0) ? "waiting_confirm" : "disconnected";
             if (last_error.empty()) {
-                last_error = "会话在执行期间中断，已保留已完成步骤和待确认状态，可安全恢复。";
+                last_error = "会话在执行期间强制中断，已重连原工作区并保留目标、已做决定、剩余事项、证据与授权状态，旧命令未重发。";
             }
-            add_message("progress", "恢复现场",
-                        "重新加载任务：已完成 " + std::to_string(count_completed_steps()) +
+            waiting_reason = compute_waiting_reason();
+            add_message("progress", "恢复现场（旧命令未重发）",
+                        "重新加载任务并重连原工作区(" +
+                            (workspace_copy_dir.empty() ? evidence.workspace_path : workspace_copy_dir) +
+                            ")：已完成 " + std::to_string(count_completed_steps()) +
                             " 步，待确认 " + std::to_string(count_pending_confirmations()) +
-                            " 项；未自动重放任何有副作用的步骤。");
+                            " 项；未自动重放任何旧命令或副作用步骤。");
         }
         if (active_handoff.trial_status == "running" ||
             active_handoff.trial_status == "building_candidate") {
@@ -683,6 +836,35 @@ struct TaskState {
         j["updated_at"] = updated_at;
         j["completed_steps_count"] = count_completed_steps();
         j["pending_confirmations_count"] = count_pending_confirmations();
+        j["coordinator_managed"] = coordinator_managed;
+        j["isolated_workspace"] = isolated_workspace;
+        j["task_copy_id"] = task_copy_id;
+        j["workspace_copy_dir"] = workspace_copy_dir;
+        j["task_branch"] = task_branch.empty() ? branch : task_branch;
+        j["goal"] = Redactor::redact(goal);
+        Json dec_arr = Json::array();
+        for (const auto& d : decisions) dec_arr.push_back(Redactor::redact(d));
+        j["decisions"] = std::move(dec_arr);
+        Json rem_arr = Json::array();
+        for (const auto& r : compute_remaining_items()) rem_arr.push_back(Redactor::redact(r));
+        j["remaining_items"] = std::move(rem_arr);
+        j["waiting_reason"] = Redactor::redact(compute_waiting_reason());
+        j["needs_human"] = needs_human_attention();
+        j["terminal_id"] = terminal_id;
+        j["terminal_cwd"] = terminal_cwd;
+        Json term_arr = Json::array();
+        for (const auto& te : terminal_history) term_arr.push_back(te.to_json());
+        j["terminal_history"] = std::move(term_arr);
+        Json evh_arr = Json::array();
+        for (const auto& eh : attached_evidence) evh_arr.push_back(eh.to_json());
+        j["attached_evidence"] = std::move(evh_arr);
+        Json mf_arr = Json::array();
+        for (const auto& mf : modified_files) mf_arr.push_back(mf);
+        j["modified_files"] = std::move(mf_arr);
+        j["workspace_reconnected"] = workspace_reconnected;
+        j["last_interrupt_at"] = last_interrupt_at;
+        j["replayed_commands_on_recovery"] = replayed_commands_on_recovery;
+        j["recovery_brief"] = build_recovery_brief();
         j["policy"] = policy.to_json();
         j["evidence"] = evidence.to_json();
         j["active_handoff"] = active_handoff.to_json();
@@ -730,6 +912,42 @@ struct TaskState {
         out.next_seq = j.get_int("next_seq", 1);
         out.created_at = j.get_int("created_at", 0);
         out.updated_at = j.get_int("updated_at", 0);
+        out.coordinator_managed = j.get_bool("coordinator_managed", false);
+        out.isolated_workspace = j.get_bool("isolated_workspace", false);
+        out.task_copy_id = j.get_string("task_copy_id");
+        out.workspace_copy_dir = j.get_string("workspace_copy_dir");
+        out.task_branch = j.get_string("task_branch");
+        out.goal = j.get_string("goal");
+        if (const Json* arr = j.get("decisions")) {
+            for (const auto& item : arr->as_array()) {
+                if (item.is_string() && !item.as_string().empty()) out.decisions.push_back(item.as_string());
+            }
+        }
+        if (const Json* arr = j.get("remaining_items")) {
+            for (const auto& item : arr->as_array()) {
+                if (item.is_string() && !item.as_string().empty()) out.remaining_items.push_back(item.as_string());
+            }
+        }
+        out.waiting_reason = j.get_string("waiting_reason");
+        out.terminal_id = j.get_string("terminal_id");
+        out.terminal_cwd = j.get_string("terminal_cwd");
+        if (const Json* arr = j.get("terminal_history")) {
+            for (const auto& item : arr->as_array()) out.terminal_history.push_back(TerminalEntry::from_json(item));
+        }
+        if (const Json* arr = j.get("attached_evidence")) {
+            for (const auto& item : arr->as_array()) {
+                EvidenceHandoffRecord eh = EvidenceHandoffRecord::from_json(item);
+                if (!eh.handoff_id.empty()) out.attached_evidence.push_back(std::move(eh));
+            }
+        }
+        if (const Json* arr = j.get("modified_files")) {
+            for (const auto& item : arr->as_array()) {
+                if (item.is_string() && !item.as_string().empty()) out.modified_files.push_back(item.as_string());
+            }
+        }
+        out.workspace_reconnected = j.get_bool("workspace_reconnected", false);
+        out.last_interrupt_at = j.get_int("last_interrupt_at", 0);
+        out.replayed_commands_on_recovery = j.get_int("replayed_commands_on_recovery", 0);
         if (const Json* p = j.get("policy")) PolicyConfig::from_json(*p, out.policy);
         if (const Json* e = j.get("evidence")) out.evidence = ExecutionEvidence::from_json(*e);
         if (const Json* h = j.get("active_handoff")) {

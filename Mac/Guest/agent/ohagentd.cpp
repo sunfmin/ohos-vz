@@ -11,12 +11,14 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
 namespace {
 
 std::atomic<bool> g_stop{false};
+std::atomic<int> g_active_clients{0};
 
 void handle_signal(int) {
     g_stop.store(true);
@@ -201,9 +203,19 @@ int main(int argc, char** argv) {
         for (const auto& p : pfds) {
             if (p.revents & POLLIN) {
                 int cfd = ::accept(p.fd, nullptr, nullptr);
-                if (cfd >= 0) serve_client(cfd, service);
+                if (cfd >= 0) {
+                    g_active_clients.fetch_add(1);
+                    std::thread([cfd, &service]() {
+                        serve_client(cfd, service);
+                        g_active_clients.fetch_sub(1);
+                    }).detach();
+                }
             }
         }
+    }
+
+    for (int i = 0; i < 40 && g_active_clients.load() > 0; ++i) {
+        ::usleep(50000);
     }
 
     if (ctrl_fd >= 0) ::close(ctrl_fd);

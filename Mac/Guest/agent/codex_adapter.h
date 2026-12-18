@@ -54,6 +54,7 @@ struct EngineEvent {
 struct EngineTurnRequest {
     std::string project;
     std::string task_id;
+    std::string task_copy_id;
     std::string workspace_host_path;
     std::string repo_subdir;   // relative subdir inside workspace (e.g. "zig-math" or ".")
     std::string policy_file;
@@ -334,6 +335,10 @@ public:
             argv.push_back(ohdev_enter_bin_);
             argv.push_back("--project");
             argv.push_back(req.project);
+            if (!req.task_copy_id.empty()) {
+                argv.push_back("--task-copy");
+                argv.push_back(req.task_copy_id);
+            }
             if (!req.policy_dir.empty()) {
                 argv.push_back("--policy-dir");
                 argv.push_back(req.policy_dir);

@@ -1,6 +1,6 @@
 {
   "mark": "not",
   "sentence": "**Always-on mic or cloud ASR**: breaks silence guarantees and adds cost.",
-  "source": "docs/adr/0009-system-capture-voice-handoff.md:18",
+  "source": "docs/adr/0010-system-capture-voice-handoff.md:18",
   "why": "Guest-side system capture / voice behavior tested in Mac/Tests/Guest/system_capture_test.cpp and scripts/verify-system-capture-voice.py"
 }

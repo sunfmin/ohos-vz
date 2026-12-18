@@ -103,6 +103,11 @@ cmd_status() {
   else
     printf 'selection-handoff: enabled\n'
   fi
+  if [ -f "$STATE_DIR/coordinator.disabled" ]; then
+    printf 'coordinator: disabled\n'
+  else
+    printf 'coordinator: enabled\n'
+  fi
   if [ -f "$STATE_DIR/system-entry.disabled" ]; then
     printf 'system-entry: disabled\n'
   else
@@ -118,6 +123,18 @@ cmd_status() {
   else
     printf 'speech-engine: absent\n'
   fi
+}
+
+cmd_disable_coordinator() {
+  mkdir -p "$STATE_DIR"
+  printf 'disabled\n' > "$STATE_DIR/coordinator.disabled"
+  chmod 0644 "$STATE_DIR/coordinator.disabled"
+  printf 'coordinator dispatch disabled; task workspaces and single-session entry remain recoverable\n'
+}
+
+cmd_enable_coordinator() {
+  rm -f "$STATE_DIR/coordinator.disabled"
+  printf 'coordinator dispatch enabled\n'
 }
 
 cmd_disable_system_entry() {
@@ -182,6 +199,8 @@ case "$sub" in
   status) cmd_status ;;
   disable-handoff) cmd_disable_handoff ;;
   enable-handoff) cmd_enable_handoff ;;
+  disable-coordinator) cmd_disable_coordinator ;;
+  enable-coordinator) cmd_enable_coordinator ;;
   disable-system-entry) cmd_disable_system_entry ;;
   enable-system-entry) cmd_enable_system_entry ;;
   disable-voice) cmd_disable_voice ;;
@@ -189,7 +208,7 @@ case "$sub" in
   revoke-auth) cmd_revoke_auth ;;
   uninstall) cmd_uninstall ;;
   *)
-    printf 'Usage: ohagent-ctl {start|stop|restart|status|disable-handoff|enable-handoff|disable-system-entry|enable-system-entry|disable-voice|enable-voice|revoke-auth|uninstall}\n' >&2
+    printf 'Usage: ohagent-ctl {start|stop|restart|status|disable-handoff|enable-handoff|disable-coordinator|enable-coordinator|disable-system-entry|enable-system-entry|disable-voice|enable-voice|revoke-auth|uninstall}\n' >&2
     exit 2
     ;;
 esac

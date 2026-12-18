@@ -94,6 +94,36 @@
       ]
     },
     {
+      "name": "Coordinate parallel Agent tasks and hand off evidence on OpenHarmony",
+      "description": "A developer dispatches same-repo and cross-repo parallel Agent tasks from the Coordinator, enters any Agent with its own isolated copy and terminal, resolves same-file conflicts and validated cross-project evidence handoffs, and recovers cleanly after forced interruption",
+      "steps": [
+        {
+          "name": "Dispatch and monitor parallel tasks from the Coordinator",
+          "description": "The Coordinator surfaces tasks waiting on human decisions with explicit reasons alongside real-time progress, same-repo and cross-repo badges, and per-task controls",
+          "screen": "coordinator",
+          "state": "parallel-board"
+        },
+        {
+          "name": "Resolve same-file conflicts and validated cross-project handoffs",
+          "description": "Conflicting edits display real unified diffs and explicit preservation choices without silent overwrites, while cross-project evidence handoffs validate source, scope, and permission before delivery",
+          "screen": "coordinator",
+          "state": "conflict-and-handoff"
+        },
+        {
+          "name": "Take over an individual Agent and its isolated terminal",
+          "description": "Entering any Agent shows its isolated branch, dedicated terminal, real test exit codes, git diff, recovery brief, and a one-tap return to the Coordinator",
+          "screen": "coordinator",
+          "state": "task-takeover"
+        },
+        {
+          "name": "Recover cleanly after forced interrupt or Coordinator disable",
+          "description": "After forced interruption or Undo disabling Coordinator dispatch, tasks reconnect to their original isolated workspaces with zero replayed commands and preserved authorization state",
+          "screen": "coordinator",
+          "state": "failure-recovered"
+        }
+      ]
+    },
+    {
       "name": "Capture a region and speak Chinese from any OpenHarmony app",
       "description": "A developer triggers the system capture entry via touch, pen, or shortcut from any app, crops only the selected region, speaks or types Chinese instructions, confirms recipient project or ask-only routing, and returns to the original app",
       "steps": [
