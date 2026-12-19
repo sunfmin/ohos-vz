@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# agent-xcode skeleton 40, 9951d9e4a1e767c3: agent-xcode upgrade rewrites this file while the hash matches the rest of it; delete this line to keep your edits.
+# agent-xcode skeleton 41, 9951d9e4a1e767c3: agent-xcode upgrade rewrites this file while the hash matches the rest of it; delete this line to keep your edits.
 # The definition of "may land" for OpenHarmony: the same for a person and for
 # factorium (`agent-xcode help hand-in`). It signs nothing and needs no
 # account (`agent-xcode help build-and-test`).
