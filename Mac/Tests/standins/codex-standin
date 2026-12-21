@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Truefit-checked offline stand-in for codex-cli 0.178.0.
+"""Truefit-checked offline stand-in for codex-cli 0.179.0.
 
 Matches real `codex` CLI behavior for `--version`, `login status`, and `exec --json`
 without network calls or model spend. Fault modes are selected via CODEX_STANDIN_FAULT.
@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "codex-cli 0.178.0"
+VERSION = "codex-cli 0.179.0"
 
 
 def warn_if_codex_home_in_temp() -> None:
