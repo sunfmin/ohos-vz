@@ -7,7 +7,7 @@ with = []
 # Made in a subdirectory of a repository, which keeps what a repository has
 # one of: its gate, factorium.toml, the fits' baselines and rolesmith.toml.
 in_repo = true
-skeleton = 41
+skeleton = 42
 
 [[departure]]
 rule = "gcd"

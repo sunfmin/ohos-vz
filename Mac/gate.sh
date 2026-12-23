@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# agent-xcode skeleton 41, 9951d9e4a1e767c3: agent-xcode upgrade rewrites this file while the hash matches the rest of it; delete this line to keep your edits.
+# agent-xcode skeleton 42, 103b66df117e4292: agent-xcode upgrade rewrites this file while the hash matches the rest of it; delete this line to keep your edits.
 # The definition of "may land" for OpenHarmony: the same for a person and for
 # factorium (`agent-xcode help hand-in`). It signs nothing and needs no
 # account (`agent-xcode help build-and-test`).
@@ -38,6 +38,15 @@ if [ -z "$truefit_version" ] || [ "$oldest" != "$truefit_needed" ]; then
 	echo "gate: the gate runs \`truefit check\`, which needs truefit $truefit_needed or newer, and this PATH has ${truefit_version:+truefit }${truefit_version:-no truefit}: \`brew upgrade sunfmin/tap/truefit\` (\`brew install sunfmin/tap/truefit\` where it is missing), then run the gate again" >&2
 	exit 1
 fi
+# The package's tests are built first, so truefit.toml's `tests_limit` judges
+# the listing of them, not a compile as long as the host is loaded. They are
+# built as that listing builds them, with coverage or without: SwiftPM compiles
+# the package again when the two differ.
+coverage=
+if grep -q '^tests = .*--enable-code-coverage' truefit.toml; then
+	coverage=--enable-code-coverage
+fi
+swift build --quiet --build-tests $coverage --package-path Packages/OpenHarmonyKit
 truefit check
 
 # The package's tests on the host; the root's `slimfit check` holds them to

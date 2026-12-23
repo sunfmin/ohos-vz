@@ -1,4 +1,4 @@
-// agent-xcode skeleton 41, 2770285834e36cef: agent-xcode upgrade rewrites this file while the hash matches the rest of it; delete this line to keep your edits.
+// agent-xcode skeleton 42, 2770285834e36cef: agent-xcode upgrade rewrites this file while the hash matches the rest of it; delete this line to keep your edits.
 import AgentXcodeRenderTesting
 import CoreGraphics
 import Testing
