@@ -1,16 +1,16 @@
 {
-  "by": "truefit 0.1.56",
+  "by": "truefit 0.1.57",
   "cases": {
     "exec-no-auth": "agree",
     "login-status-no-auth": "agree",
     "version": "agree"
   },
-  "date": "2026-12-21",
-  "digest": "7f4d769521b5b1ab17c2b286af4a5027c9f2384422a0d325211ce3e3b1f1626c",
+  "date": "2026-12-24",
+  "digest": "6949332069a2eeee21c6bc0bfe0369b67766fc7c7faa34b183c5e5ae58502b7f",
   "inputs": {
-    "Tests/standins/codex-standin": "0c2243da5b4a2c2fd90427a2255f1a16a592ff574a29009b75340533765069dd",
+    "Tests/standins/codex-standin": "9e9569522b1192a60275f9cfa0f2afe871f9a240bc3104f069550e965f7d5b4f",
     "truefit.toml [[standin]]": "b2a3bdd6d511452616fabf61215dbab754e62f1fb1a37c69899f50b4f6dbba6f"
   },
   "target": null,
-  "version": "codex-cli 0.179.0"
+  "version": "codex-cli 0.180.0"
 }
